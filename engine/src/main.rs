@@ -802,7 +802,10 @@ fn generate_cli(path: &str, msg: &str, max_new: usize, effort: &str) -> Result<(
                 if groups.iter().any(|g| g.0 == e) {
                     continue;
                 }
-                let k = 1 + (step(&mut seed) as usize) % ntok.min(2);
+                let k = match std::env::var("LMX_EXPBENCH_K").ok().and_then(|v| v.parse::<usize>().ok()) {
+                    Some(k) => k.clamp(1, ntok),
+                    None => 1 + (step(&mut seed) as usize) % ntok.min(2),
+                };
                 groups.push((e, (0..k).map(|j| ((e + j) % ntok, 0.1)).collect()));
             }
             groups.sort_by_key(|g| g.0);

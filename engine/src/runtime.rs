@@ -2127,6 +2127,9 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         if let Some(r) = st.model.g.prof_report() {
             ipc::log("info", r);
         }
+        if std::env::var("LMX_DECSTATS").is_ok() {
+            ipc::log("info", format!("decode stats: {}", st.model.take_stats(out.n as usize)));
+        }
     }
     drop(gpu_guard);
     if let Some(lead) = strayed {
@@ -2299,7 +2302,9 @@ pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>,
     if noted {
         messages.insert(0, ChatMessage::new("system", &plain_note(&engine, params.effort, params.plain)));
     }
+    let mut style_at = usize::MAX;
     if engine.deep.is_none() && !(client.is_some() && engine.tok.lfm_tools) {
+        style_at = noted as usize;
         messages.insert(noted as usize, ChatMessage::new("system", tools::STYLE));
     }
     let mut ids = match tokenizer::chat_prompt_with(&engine.tok, &messages, params.effort, client.as_deref()) {
@@ -2313,7 +2318,13 @@ pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>,
         tokenizer::close_think(&engine.tok, &mut ids);
         params.effort = Effort::Off;
     }
-    let base = if noted { plain_base(&engine, params.effort) } else { Vec::new() };
+    let base = if noted {
+        plain_base(&engine, params.effort)
+    } else {
+        // Cache the fixed tools/effort header and our style system message as a reusable KV/state base.
+        let bn = if style_at == 0 { 1 } else { 0 };
+        tokenizer::chat_prompt_full(&engine.tok, &messages[..bn], params.effort, client.as_deref(), false).unwrap_or_default()
+    };
     let base_len = if ids.starts_with(&base) { base.len() } else { 0 };
     if params.name && engine.deep.is_none() {
         name_chat(&engine, &id, &messages, params.effort, client.as_deref(), base_len, stop_with(&cancel));

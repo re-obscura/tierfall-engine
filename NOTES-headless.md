@@ -236,3 +236,16 @@
   WS codebook table = 64 regs / 33 KB / 141 ms; WG256/384 = 80 regs / 140-144 ms; sequential gate/up = 83 regs / 164 ms.
   Kept generic `moen_gu`. `moen_down_k3` (kind3 compile-time specialization) = 64 regs, binary 106 -> 16 KB, ~0.5-1 ms
   win per 27 tokens, output bit-identical; kept.
+- **Headless API prefix cache for the fixed tools/STYLE header (big TTFT/tool win).**
+  `runtime::generate` only passed a cached base for plain prompts; tool requests re-prefilled the whole ~340-token tools schema +
+  STYLE system message on every request. Now it builds a base prompt from the tools/effort header + our inserted STYLE system
+  message and passes its token length to `turn_once`, which prefills it once, snapshots via `mark_base` and restores it for
+  later requests (`prepare` -> `restore_base`) while still reusing longer live/snap conversation prefixes when available.
+  Cold prefill with tools (phase script, max_tokens=1): code 1.79 -> 0.42 s, explain 1.56 -> 0.41, agent 2.01 -> 0.59,
+  copy 2.00 -> 0.56, tool 1.42 -> 0.37 s. API 5-scenario (prof_api, default 512K/m200): code 42.0 -> 51.9 tok/s,
+  agent 15.2 -> 27.0, copy 24.9 -> 46.2, tool 14.1 -> 29.8; explain 31.5 -> 31.0 (decode-dominated, noise).
+  Smoke (tool_call, exact 339-char write_file, SSE) PASS; tests 52/52.
+- **CPU expert multi-token batching**: `dot_k_multi` now processes 8 tokens per weight decode and tails 5-7 in one pass
+  (previously repeated 4-token passes, re-decoding weights). CPU expert bench (`LMX_EXPBENCH=13x20 LMX_EXPBENCH_K=13`)
+  3.30 -> 2.75 ms/layer (~20%); k=6 0.94 ms for 14 experts. Decode k=1-2 is memory-bound and unchanged. Dev knobs:
+  `LMX_EXPBENCH_K`, `LMX_DECSTATS`, `LMX_LATE_SHARE`, `LMX_LATE_CAP`, `LMX_LAG`, `LMX_SWAPMOST`, `LMX_SHARE` (defaults unchanged).

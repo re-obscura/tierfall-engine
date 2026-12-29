@@ -136,11 +136,19 @@ pub fn dot_k_multi(ty: u32, row: &[u8], qxs: &[&Q8K], out: &mut [f32]) {
     let n = qxs.len();
     let mut i = 0;
     unsafe {
-        while i + 4 <= n {
+        while i + 8 <= n {
+            out[i..i + 8].copy_from_slice(&dispatch_k!(ty, 8, row, [qxs[i], qxs[i + 1], qxs[i + 2], qxs[i + 3], qxs[i + 4], qxs[i + 5], qxs[i + 6], qxs[i + 7]]));
+            i += 8;
+        }
+        while i + 4 <= n && n - i < 5 {
             out[i..i + 4].copy_from_slice(&dispatch_k!(ty, 4, row, [qxs[i], qxs[i + 1], qxs[i + 2], qxs[i + 3]]));
             i += 4;
         }
         match n - i {
+            7 => out[i..i + 7].copy_from_slice(&dispatch_k!(ty, 7, row, [qxs[i], qxs[i + 1], qxs[i + 2], qxs[i + 3], qxs[i + 4], qxs[i + 5], qxs[i + 6]])),
+            6 => out[i..i + 6].copy_from_slice(&dispatch_k!(ty, 6, row, [qxs[i], qxs[i + 1], qxs[i + 2], qxs[i + 3], qxs[i + 4], qxs[i + 5]])),
+            5 => out[i..i + 5].copy_from_slice(&dispatch_k!(ty, 5, row, [qxs[i], qxs[i + 1], qxs[i + 2], qxs[i + 3], qxs[i + 4]])),
+            4 => out[i..i + 4].copy_from_slice(&dispatch_k!(ty, 4, row, [qxs[i], qxs[i + 1], qxs[i + 2], qxs[i + 3]])),
             3 => out[i..i + 3].copy_from_slice(&dispatch_k!(ty, 3, row, [qxs[i], qxs[i + 1], qxs[i + 2]])),
             2 => out[i..i + 2].copy_from_slice(&dispatch_k!(ty, 2, row, [qxs[i], qxs[i + 1]])),
             1 => out[i] = dispatch_k!(ty, 1, row, [qxs[i]])[0],
