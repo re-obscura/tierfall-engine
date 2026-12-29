@@ -2322,11 +2322,26 @@ pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>,
     let base = if noted {
         plain_base(&engine, params.effort)
     } else {
-        // Cache the fixed tools/effort header and our style system message as a reusable KV/state base.
-        let bn = if style_at == 0 { 1 } else { 0 };
-        tokenizer::chat_prompt_full(&engine.tok, &messages[..bn], params.effort, client.as_deref(), false).unwrap_or_default()
+        // Cache the fixed tools/effort header, our style system message, and the client's leading
+        // system messages (OpenCode's big system prompt) as a reusable KV/state base. Fall back to
+        // the header-only base if the client system message is not a prefix of the full prompt.
+        let mut bn = if style_at == 0 { 1 } else { 0 };
+        if style_at == 0 {
+            while bn < messages.len() && (messages[bn].role == "system" || messages[bn].role == "developer") {
+                bn += 1;
+            }
+        }
+        let full = tokenizer::chat_prompt_full(&engine.tok, &messages[..bn], params.effort, client.as_deref(), false).unwrap_or_default();
+        if bn > 1 && !ids.starts_with(&full) {
+            tokenizer::chat_prompt_full(&engine.tok, &messages[..1], params.effort, client.as_deref(), false).unwrap_or_default()
+        } else {
+            full
+        }
     };
     let base_len = if ids.starts_with(&base) { base.len() } else { 0 };
+    if std::env::var("LMX_APIDBG").is_ok() {
+        ipc::log("info", format!("api prompt {} tokens, cached base {} tokens", ids.len(), base_len));
+    }
     if params.name && engine.deep.is_none() {
         name_chat(&engine, &id, &messages, params.effort, client.as_deref(), base_len, stop_with(&cancel));
     }
