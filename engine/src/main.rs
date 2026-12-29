@@ -29,6 +29,7 @@ mod leash;
 mod runtime;
 mod simd;
 mod tokenizer;
+mod telemetry;
 mod tuner;
 mod tts;
 mod whisper;
@@ -149,7 +150,11 @@ fn unload(s: &mut State) -> bool {
     for flag in s.gens.values() {
         flag.store(true, Ordering::Relaxed);
     }
-    s.model.take().is_some()
+    let had = s.model.take().is_some();
+    if had {
+        crate::telemetry::set_unloaded();
+    }
+    had
 }
 
 const DEFAULT_CONTEXT: usize = 32768;

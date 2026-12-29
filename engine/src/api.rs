@@ -46,6 +46,7 @@ pub fn run(port: u16, model: Option<&str>, context: usize, idle_secs: u64, varia
         std::process::exit(1);
     }
     crate::pool::init(crate::compute_threads());
+    crate::telemetry::start_sampler();
     let api = Arc::new(Api::new(model, context, variant));
     crate::lock(&api.state).idle_unload_secs = idle_secs;
     crate::spawn_idle_watch(Arc::clone(&api.state));
@@ -232,7 +233,7 @@ fn route(stream: &mut TcpStream, api: &Arc<Api>) -> Result<(), Fail> {
     let Some(mut req) = read_head(stream)? else { return Ok(()) };
     check_local(&req)?;
     let (method, allow) = match req.path.as_str() {
-        "/health" | "/v1/models" => ("GET", "Allow: GET\r\n"),
+        "/health" | "/v1/models" | "/stats" | "/v1/stats" => ("GET", "Allow: GET\r\n"),
         "/v1/chat/completions" => ("POST", "Allow: POST\r\n"),
         _ => return Err(fail(404, format!("there is no {}", req.path))),
     };
@@ -242,6 +243,7 @@ fn route(stream: &mut TcpStream, api: &Arc<Api>) -> Result<(), Fail> {
     match req.path.as_str() {
         "/health" => respond(stream, 200, "", r#"{"status":"ok"}"#),
         "/v1/models" => respond(stream, 200, "", &models_json()),
+        "/stats" | "/v1/stats" => respond(stream, 200, "Access-Control-Allow-Origin: *\r\n", &crate::telemetry::snapshot_json(api.context)),
         _ => {
             if read_body(stream, &mut req)? {
                 chat(stream, &req.body, api)?;
@@ -288,6 +290,7 @@ struct Ask {
     temp: Option<f64>,
     top_p: Option<f64>,
     stream: bool,
+    effort: tokenizer::Effort,
     tools: Option<Tools>,
 }
 
@@ -321,8 +324,25 @@ fn ask_of(body: &Json) -> Result<Ask, Fail> {
         temp: num("temperature")?,
         top_p: num("top_p")?,
         stream: field(body, "stream", "true or false", Json::as_bool)?.unwrap_or(false),
+        effort: effort_of(body)?,
         tools: tools_of(body)?,
     })
+}
+
+/// OpenAI's `reasoning_effort` field, mapped onto the Qwen4 effort levels the engine uses.
+fn effort_of(body: &Json) -> Result<tokenizer::Effort, Fail> {
+    let raw = match body.get("reasoning_effort") {
+        None | Some(Json::Null) => return Ok(tokenizer::Effort::Off),
+        Some(Json::Str(s)) => s.as_str(),
+        Some(_) => return Err(fail(400, "'reasoning_effort' must be a string")),
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "off" | "none" | "disabled" => Ok(tokenizer::Effort::Off),
+        "low" | "minimal" => Ok(tokenizer::Effort::Low),
+        "medium" | "high" | "default" => Ok(tokenizer::Effort::High),
+        "xhigh" | "max" => Ok(tokenizer::Effort::XHigh),
+        _ => Err(fail(400, format!("unsupported reasoning_effort '{raw}'; use off, low, high or xhigh"))),
+    }
 }
 
 /// OpenAI messages -> internal ChatMessage. OpenAI sends content as string or
@@ -351,6 +371,7 @@ fn messages_of(body: &Json) -> Result<Vec<ChatMessage>, Fail> {
             Some(_) => return Err(fail(400, "'content' must be a string or a list of text parts")),
         };
         let mut cm = ChatMessage::new(role, content);
+        cm.reasoning = m.str_of("reasoning_content").or_else(|| m.str_of("reasoning")).unwrap_or("").to_string();
         let mut ids = Vec::new();
         for c in m.get("tool_calls").and_then(|c| c.as_arr()).unwrap_or(&[]) {
             let Some(func) = c.get("function") else { continue };
@@ -587,6 +608,9 @@ struct Reply {
     seen: usize,
     text: String,
     sent: usize,
+    reasoning: String,
+    rsent: usize,
+    role_sent: bool,
     finish: Option<&'static str>,
     usage: Json,
     schemas: Vec<(String, Json)>,
@@ -596,13 +620,17 @@ struct Reply {
 impl Reply {
     /// `hold`: how many tokens the engine may still take back. A stream cannot, so it waits for more.
     fn new(id: &str, model: &str, max_tokens: usize, hold: usize) -> Reply {
-        Reply { id: id.to_string(), model: model.to_string(), created: now(), max_tokens, hold, begun: false, seen: 0, text: String::new(), sent: 0, finish: None, usage: Json::Null, schemas: Vec::new(), calls: Vec::new() }
+        Reply { id: id.to_string(), model: model.to_string(), created: now(), max_tokens, hold, begun: false, seen: 0, text: String::new(), sent: 0, reasoning: String::new(), rsent: 0, role_sent: false, finish: None, usage: Json::Null, schemas: Vec::new(), calls: Vec::new() }
     }
 
     fn take(&mut self, ev: &Json) -> Result<(), Fail> {
         match ev.str_of("type").unwrap_or("") {
             "gen_start" => self.begun = true,
-            "tokens" if !ev.bool_of("think").unwrap_or(false) => {
+            "tokens" if ev.bool_of("think").unwrap_or(false) => {
+                // Thinking is streamed live as `reasoning_content` (OpenCode's reasoningField).
+                self.reasoning.push_str(ev.str_of("text").unwrap_or(""));
+            }
+            "tokens" => {
                 // `redo` replaces the text so far. What a stream has sent stays, the new text follows it.
                 if ev.bool_of("redo").unwrap_or(false) {
                     if self.sent == 0 {
@@ -649,10 +677,21 @@ impl Reply {
 
     fn chunks(&mut self) -> String {
         let mut out = String::new();
+        if self.reasoning.len() > self.rsent {
+            let mut delta = Json::obj();
+            if !self.role_sent {
+                delta.push("role", "assistant");
+                self.role_sent = true;
+            }
+            delta.push("reasoning_content", &self.reasoning[self.rsent..]);
+            self.rsent = self.reasoning.len();
+            out.push_str(&self.chunk(delta, None));
+        }
         if self.text.len() > self.sent && !self.blank(&self.text[self.sent..]) && (self.seen > self.hold || self.finish.is_some()) {
             let mut delta = Json::obj();
-            if self.sent == 0 {
+            if !self.role_sent {
                 delta.push("role", "assistant");
+                self.role_sent = true;
             }
             delta.push("content", &self.text[self.sent..]);
             self.sent = self.text.len();
@@ -661,8 +700,9 @@ impl Reply {
         if self.finish.is_some() {
             if !self.calls.is_empty() {
                 let mut delta = Json::obj();
-                if self.sent == 0 {
+                if !self.role_sent {
                     delta.push("role", "assistant");
+                    self.role_sent = true;
                 }
                 let mut calls = self.calls.clone();
                 for (i, c) in calls.iter_mut().enumerate() {
@@ -682,6 +722,9 @@ impl Reply {
     fn whole(&self) -> String {
         let content = Some(&self.text).filter(|t| !self.blank(t));
         let mut message = Json::obj().set("role", "assistant").set("content", content);
+        if !self.reasoning.is_empty() {
+            message.push("reasoning_content", self.reasoning.clone());
+        }
         if !self.calls.is_empty() {
             message.push("tool_calls", self.calls.clone());
         }
@@ -747,8 +790,8 @@ impl Drop for Cancel {
 }
 
 /// What the engine gets, and the reply that reads its events.
-fn begin(id: &str, model: &str, max_tokens: usize, deep: bool, (temp, top_p): (Option<f64>, Option<f64>), tools: Option<Tools>) -> (runtime::GenParams, Reply) {
-    let mut params = runtime::GenParams::for_effort(tokenizer::Effort::Off, max_tokens);
+fn begin(id: &str, model: &str, max_tokens: usize, deep: bool, effort: tokenizer::Effort, (temp, top_p): (Option<f64>, Option<f64>), tools: Option<Tools>) -> (runtime::GenParams, Reply) {
+    let mut params = runtime::GenParams::for_effort(effort, max_tokens);
     if let Some(t) = temp {
         params.temp = t.clamp(0.0, 2.0) as f32;
     }
@@ -779,7 +822,13 @@ fn chat(stream: &mut TcpStream, body: &[u8], api: &Arc<Api>) -> Result<(), Fail>
 
     // Keeps the idle watch away until the generation is listed in `gens`.
     crate::lock(&api.state).last_activity = Instant::now();
-    crate::load(&api.state, &model, api.context, api.variant.as_deref(), true).map_err(|e| fail(500, e))?;
+    if !crate::telemetry::is_loaded() {
+        crate::telemetry::set_loading();
+    }
+    if let Err(e) = crate::load(&api.state, &model, api.context, api.variant.as_deref(), true) {
+        crate::telemetry::request_failed(&e);
+        return Err(fail(500, e));
+    }
     if gone(stream) {
         return Ok(()); // loading cannot be interrupted
     }
@@ -793,7 +842,7 @@ fn chat(stream: &mut TcpStream, body: &[u8], api: &Arc<Api>) -> Result<(), Fail>
     };
     let running = Running { id: id.clone(), slot };
     let max_tokens = ask.max_tokens.min(api.context);
-    let (params, reply) = begin(&id, &model, max_tokens, engine.deep.is_some(), (ask.temp, ask.top_p), ask.tools);
+    let (params, reply) = begin(&id, &model, max_tokens, engine.deep.is_some(), ask.effort, (ask.temp, ask.top_p), ask.tools);
     let rx = crate::ipc::subscribe(&id);
     let (messages, flag) = (ask.messages, Arc::clone(&cancel.0));
     let run = move || {
@@ -1105,13 +1154,51 @@ mod tests {
     }
 
     #[test]
-    fn thinking_stays_inside() {
+    fn thinking_streams_as_reasoning_content() {
         let mut r = reply(0);
         r.take(&tokens("secret", 80).set("think", true)).unwrap();
-        assert_eq!(r.chunks(), "");
+        let mut sse = r.chunks();
+        let first = deltas(&sse);
+        assert_eq!((first.len(), first[0].str_of("role"), first[0].str_of("reasoning_content")), (1, Some("assistant"), Some("secret")));
+        r.take(&tokens(" plan", 1).set("think", true).set("think_done", true)).unwrap();
+        r.take(&tokens("answer", 1)).unwrap();
         r.take(&done()).unwrap();
-        let out = r.chunks();
-        assert!(!out.contains("secret") && out.contains(r#""finish_reason":"stop""#) && out.ends_with("data: [DONE]\n\n"));
+        sse.push_str(&r.chunks());
+        let ds = deltas(&sse);
+        assert_eq!(ds[1].str_of("reasoning_content"), Some(" plan"));
+        assert_eq!((ds[2].get("role"), ds[2].str_of("content")), (None, Some("answer")));
+        assert!(!sse.contains(r#""content":"secret""#) && sse.contains(r#""finish_reason":"stop""#) && sse.ends_with("data: [DONE]\n\n"));
+        assert_eq!(sse.matches(r#""role":"assistant""#).count(), 1);
+    }
+
+    #[test]
+    fn whole_answer_includes_reasoning() {
+        let mut r = reply(0);
+        r.take(&tokens("thinking", 2).set("think", true)).unwrap();
+        r.take(&tokens("answer", 1)).unwrap();
+        r.take(&done()).unwrap();
+        let body = ev(&r.whole());
+        let msg = body.get("choices").unwrap().as_arr().unwrap()[0].get("message").unwrap().clone();
+        assert_eq!((msg.str_of("reasoning_content"), msg.str_of("content")), (Some("thinking"), Some("answer")));
+    }
+
+    #[test]
+    fn reasoning_effort_levels() {
+        for (raw, want) in [("off", tokenizer::Effort::Off), ("none", tokenizer::Effort::Off), ("low", tokenizer::Effort::Low), ("medium", tokenizer::Effort::High), ("high", tokenizer::Effort::High), ("xhigh", tokenizer::Effort::XHigh), ("max", tokenizer::Effort::XHigh)] {
+            assert_eq!(with(&format!(r#""reasoning_effort":"{raw}""#)).unwrap().effort, want, "{raw}");
+        }
+        assert_eq!(asked(r#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap().effort, tokenizer::Effort::Off);
+        for bad in [r#""reasoning_effort":"extreme""#, r#""reasoning_effort":3"#] {
+            assert_eq!(with(bad).err().unwrap().status, 400, "{bad}");
+        }
+    }
+
+    #[test]
+    fn prior_reasoning_is_restored() {
+        let a = asked(r#"{"messages":[{"role":"assistant","content":"a","reasoning_content":"why"}]}"#).unwrap();
+        assert_eq!(a.messages[0].reasoning, "why");
+        let b = asked(r#"{"messages":[{"role":"assistant","content":"a","reasoning":"other"}]}"#).unwrap();
+        assert_eq!(b.messages[0].reasoning, "other");
     }
 
     #[test]
@@ -1517,14 +1604,14 @@ mod tool_tests {
         use tokenizer::ChatStyle::*;
         let ask = ask(&format!(r#","temperature":0.5,"top_p":0.25,{TOOLS}"#)).unwrap();
         let tools = ask.tools.as_ref().unwrap().lines.to_string();
-        let (params, _) = begin("id", "m", 100, false, (None, None), None);
+        let (params, _) = begin("id", "m", 100, false, tokenizer::Effort::Off, (None, None), None);
         assert!(params.no_tools && params.client_tools.is_none());
         for (family, good, bad) in [
             ((Qwen4, false), "<tool_call>\n<function=read>\n<parameter=path>\n5\n</parameter>\n<parameter=limit>\n5\n</parameter>\n</function>\n</tool_call>", "<tool_call>\n{\"name\": \"read\"}\n</tool_call>"),
             ((QwenPlain, true), "<|tool_call_start|>[read('5', 5)]<|tool_call_end|>", "<|tool_call_start|>[read('it's')]<|tool_call_end|>"),
             ((DeepSeek, false), "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">5</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"limit\" string=\"false\">5</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>", "<｜DSML｜ calls>\n</｜DSML｜ calls>"),
         ] {
-            let begun = || begin("id", "m", 100, family.0 == DeepSeek, (ask.temp, ask.top_p), super::tool_tests::ask(&format!(",{TOOLS}")).unwrap().tools);
+            let begun = || begin("id", "m", 100, family.0 == DeepSeek, tokenizer::Effort::Off, (ask.temp, ask.top_p), super::tool_tests::ask(&format!(",{TOOLS}")).unwrap().tools);
             let (params, mut r) = begun();
             assert_eq!((params.temp, params.top_p, params.client_tools.as_deref()), (0.5, 0.25, Some(&tools[..])));
             r.take(&done_of(family, &tools, &format!("Hi {good}"))).unwrap();

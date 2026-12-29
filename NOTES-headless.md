@@ -305,3 +305,13 @@
   - CLI 27-token greedy (`LMX_TSPEC=1`, 512K/m200, universal): **62.8 -> 71.5-74.4 tok/s**, output IDENT,
     `build` 2.39 -> 0.02 ms/token, forward 14.8 -> ~11.7 ms/token. `prefbench` agent cold suffix 0.551 -> 0.534 s
     median. Smoke PASS; tests 53/53.
+- **Reasoning effort / thinking in the OpenAI API (and OpenCode).**
+  - `src/api.rs` previously hard-coded `Effort::Off` and dropped `reasoning_effort`, and `Reply` discarded `think` token events. OpenCode therefore never saw thinking blocks and its effort variants were decorative.
+  - The API now maps `reasoning_effort` (`off/none`, `low/minimal`, `medium/high/default`, `xhigh/max`) onto Qwen4 `Effort`, streams engine thinking tokens as `reasoning_content` SSE deltas (and includes it in non-stream messages), and restores `reasoning_content`/`reasoning` from prior assistant history into the Qwen4 prompt.
+  - OpenCode config (`~/.config/opencode/opencode.jsonc`) declares `capabilities.reasoning.effort = ["off","low","high","xhigh"]`, `compatibility.reasoningField = "reasoning_content"`, and `settings.reasoningEffort = "high"`. Default when no effort is sent remains `off`.
+  - Tests 56/56. Verified via curl: `reasoning_effort=low` returns thinking in `reasoning_content` and answer in `content`; engine log reports `effort low`.
+
+- **Live telemetry endpoint `/stats` (`src/telemetry.rs`, API route `/stats` and `/v1/stats`).**
+  - Engine now publishes live request phase (`loading/prefill/decode/idle`), prefill progress, decode tok/s, thinking flag, speculative verification ratio, TTFT, last-request summary (tokens, speed, prompt/reused cache, expert-cache hit rate/swaps/slots), engine VRAM used/budget, and GPU telemetry (nvidia-smi sampled every 2 s: temp, util, VRAM, power, fan) plus host RAM.
+  - Runtime hooks update telemetry from `turn_once`/`Out::push`; `generate` finalizes `last`. `/stats` never takes the GPU lock, so it answers instantly during generation.
+  - OpenCode bottom strip (`~/.config/opencode/plugins/polza-status`): Z.AI block removed from the strip; new `ЛОКАЛЬНАЯ` block polls the plugin RPC `local` (server fetches `http://127.0.0.1:8789/stats` every second) and shows live tok/s, prefill progress bar, engine VRAM meter, GPU temperature/util meter, with full details in the tooltip. Plugin GUI and server typecheck pass; RPC method `local` verified via `/api/rpc/polza-status/local`.

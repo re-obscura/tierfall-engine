@@ -675,6 +675,8 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
                             if let Some(v) = read_usage(&usage_path, model.cfg.n_layer, model.cfg.n_expert) {
                                 g.set_usage(&v);
                             }
+                            let (slots_used, slots_total) = g.cached_experts();
+                            crate::telemetry::set_engine(id, used.as_deref(), context, active, &g.g.name, g.g.vram_used, budget, slots_used, slots_total);
                             break Some(GpuState { fit: Fit::new(), model: g, live: None, snap: None, base: None, trail: None, stop: None });
                         }
                         Err(e) if retry && e.contains("allocat") => {
@@ -1882,6 +1884,9 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     let cpu = engine.model.as_deref().ok_or("no model is loaded")?;
     let start = Instant::now();
     let mut gpu_guard = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(st) = gpu_guard.as_ref() {
+        crate::telemetry::cache_base(st.model.hits, st.model.misses, st.model.swaps);
+    }
     let mut max_tokens = params.max_tokens;
     if let Some(limit) = gpu_guard.as_ref().map(|st| st.model.max_t) {
         let keep = spare(limit, params);
@@ -1899,6 +1904,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         None => 0,
     };
     ipc::send(&Json::obj().set("type", "gen_start").set("id", id).set("prompt_tokens", ids.len()).set("prefilled_tokens", reused));
+    crate::telemetry::request_started(ids.len(), reused, params.effort.as_str());
     let mut logits = None;
     let mut cancelled = false;
     let chunk = gpu_guard.as_ref().map(|st| st.model.prefill_chunk()).unwrap_or(1);
@@ -1927,6 +1933,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
                 break;
             }
             run(&mut gpu_guard, cpu, &mut s, ch, false, PREFILL_SWAPS_PER_TOKEN * ch.len());
+            crate::telemetry::prefill_progress(done.min(ids.len()));
         }
         if a == reused && split > reused && !cancelled {
             if let Some(st) = gpu_guard.as_mut() {
@@ -1941,11 +1948,13 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
             save(&mut gpu_guard);
         }
         logits = run(&mut gpu_guard, cpu, &mut s, &ids[hold..], true, 3);
+        crate::telemetry::prefill_progress(ids.len());
     }
     let ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
     let stops: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|return|>", "<|call|>", "<|user|>", "<|observation|>", "<turn|>"].iter().filter_map(|t| tok.special(t)).chain(Some(tok.eos)).collect();
     let mut rng = seed(&start);
     let first = Instant::now();
+    crate::telemetry::decode_started(ttft_ms);
     let mut out = Out::new(id, tok, params, ids);
     if !out.thinking {
         out.said.extend(out.think_end);
@@ -2071,6 +2080,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
                 Ok((acc, nt)) => {
                     spec_n += 1;
                     spec_tok += acc.len() as u32 + 1;
+                    crate::telemetry::spec_progress(spec_n, spec_tok);
                     let dt = ts.elapsed().as_secs_f64();
                     ema = 0.7 * ema + 0.3 * acc.len() as f32;
                     let r = (acc.len() + 1) as f64 / dt.max(1e-6);
@@ -2125,6 +2135,8 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         st.model.writing = false;
         st.trail = None;
         st.stop = None;
+        let (su, stt) = st.model.cached_experts();
+        crate::telemetry::cache_end(st.model.hits, st.model.misses, st.model.swaps, su, stt);
         if let Some(r) = st.model.g.prof_report() {
             ipc::log("info", r);
         }
@@ -2340,13 +2352,14 @@ pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>,
     };
     let base_len = if ids.starts_with(&base) { base.len() } else { 0 };
     if std::env::var("LMX_APIDBG").is_ok() {
-        ipc::log("info", format!("api prompt {} tokens, cached base {} tokens", ids.len(), base_len));
+        ipc::log("info", format!("api prompt {} tokens, cached base {} tokens, effort {}", ids.len(), base_len, params.effort.as_str()));
     }
     if params.name && engine.deep.is_none() {
         name_chat(&engine, &id, &messages, params.effort, client.as_deref(), base_len, stop_with(&cancel));
     }
     match run_turn(&engine, &id, &ids, &params, &cancel, base_len) {
         Ok(t) => {
+            crate::telemetry::request_done(t.n, t.secs, t.cancelled);
             let done = Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("stats", done_json(&t, t.n, t.secs, t.ttft_ms).set("parts", parts(&engine.tok, &messages, client.as_deref(), t.n)));
             ipc::send(&match &t.client {
                 Some((calls, cut)) => client_done(done, &t.text, calls, *cut),
@@ -2361,7 +2374,10 @@ pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>,
                 name_chat(&engine, &id, &messages, params.effort, client.as_deref(), 0, idle_stop());
             }
         }
-        Err(e) => ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e)),
+        Err(e) => {
+            crate::telemetry::request_failed(&e);
+            ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e));
+        }
     }
 }
 
@@ -3477,6 +3493,7 @@ impl<'a> Out<'a> {
 
     fn push(&mut self, t: u32) {
         self.n += 1;
+        crate::telemetry::token(self.thinking);
         self.said.push(t);
         if self.dsml.is_some() {
             if self.call.is_some() {
