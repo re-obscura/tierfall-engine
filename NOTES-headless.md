@@ -152,3 +152,33 @@
   training Draft-OPD 2605.29343 / SpecOPD 2611.02846 / AdaFlash 2607.19223 / BV Loss 2609.34832 / D-PAL 2610.28355.
 - API streaming holds short answers (HOLD=72 tokens) -> short replies arrive at the end; non-stream has usage.
 - LMX_KV_PREALLOC is a test knob only (re-runs ensure_kv on every new session); do not use in production.
+
+## Kernel + VRAM tuning pass (2026-12-29, later)
+- Build: glslang now runs with `-O` (build.rs); new `dec8r.glsl` register-friendly IQ4_XS/Q4_K/Q5_K/Q6_K/Q8/IQ1 decoder.
+- Small-n MoE decode: `moen_gu.comp` (512 threads, 8-row WG, part-wise shared x) and `moen_down.comp` (256 threads, 16-row WG) rewritten.
+  Bit-identical greedy output; verify pass 265.9 -> 163-168 ms (1.6x); `moen_gu` 2609.7 -> 828.2 us (3.15x), `moen_down` 1231.1 -> 441.5 us (2.8x).
+- Prefill MoE: `moe_gu.comp` / `moe_down.comp` add a 32-token fast path for `pc <= 32` (thread row-pairs x warp token lanes,
+  warp-uniform token guards, bank-conflict-free padded shared stride 65). Bit-identical outputs (`max|logits diff| = 0`).
+  On 442-token prompt `moe_gu` 1068 -> 924 ms (13%); prefill is ~PCIe host-read bandwidth-bound (~5.2 GB/s for 4.8 GB streamed
+  gate/up weights; 80 calls, 4085 items, 104032 pairs, avg 25.5 pairs/item; ~54% of pairs have pc <= 32).
+- VRAM arena: `ARENA_CHUNK` 1 GB -> 64 MB + slot allocation capped by `vram_budget - margin - mtp_extra` in `GpuModel::load`.
+  Kills chunk-slack overcommit (drafter could no longer allocate at ctx 4096/margin 200) and frees wasted arenas:
+  - API 512K/margin200/IQ4_XS/Universal: slots **93 -> 423** (VRAM 4.84 GB / budget 5.41, drafter 384 MB).
+  - CLI ctx 4096/margin200: slots 303 (drafter failed) -> 638 slots + drafter loads.
+- API 5-scenario results after tuning (2060, 512K, margin200, IQ4_XS, Universal, temp 0, 3 tools):
+  before: code 24.4, explain 20.9, agent 9.9, copy 16.7, tool 7.3 tok/s
+  after:  code 27.0-28.6, explain 22.8-23.9, agent 9.7-10.5, copy 16.6-18.8, tool 9.8-10.2 tok/s.
+  Smoke: get_weather tool_call OK, write_file exact 339-char copy OK, SSE stream OK; `cargo test --release` 52/52 pass.
+- GSQ-RCO IQ3_S re-benchmark with new kernels (512K/margin200, 122 slots before arena fix; pre-arena-fix): code 25.8, explain 20.7,
+  copy 17.7, tool 8.1 tok/s; PPL still worse than IQ4_XS (9.62 vs 9.48) and it is 3-bit -> **IQ4_XS stays default**
+  (`VARIANT=sc117-gsq-iq3_s` opt-in).
+- Experimental dense prefill int8 dp4a GEMM (`shaders/mm8.comp`, `gpu.rs`; env **LMX_MM8=1**, default off):
+  64x64 tile, 128-k chunks, per-32 dynamic activation quantization via `q8rows`, padded shared layout.
+  442-token prompt prefill 3.18 -> 2.47 s (~22%), dense `mm` 1.21 -> ~0.48 s (incl. quantize).
+  ACCURACY CAVEAT: with clean reference (`LMX_EXACT=1 LMX_CBIAS=0`, 166-token prompt) KL vs FP32 is 0.089 (top1 kept);
+  per-32 int8 activation quantization is too lossy to enable by default for 4-bit quality priority. Keep opt-in only;
+  next step would be 2-pass residual quantization (q8 + q8 residual) or cooperative-matrix FP16.
+- Accuracy/debug hooks found along the way: `LMX_DUMP_LOGITS=<path>` dumps prompt last-token logits; `LMX_EXACT=1` makes CPU
+  expert kernels use exact FP32 dequant+dot (slow, for A/B). Without EXACT, CPU experts use Q8K (per-256) x quantization while
+  GPU experts use FP32 x; mixing CPU/GPU experts (cache misses/streamed) changes routing and text for same prompt
+  (KL seq vs batched 0.017 at 166 tok; 0.0002 with EXACT). Future quality item: align CPU expert activation precision with GPU.

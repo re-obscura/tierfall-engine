@@ -245,6 +245,13 @@ struct Zs {
 const ZS_DOOM: usize = 66;
 const ZS_COOL: usize = 8;
 
+static DBG_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DBG_ITEMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DBG_PAIRS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DBG_ONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DBG_B: [std::sync::atomic::AtomicU64; 8] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+static DBG_BP: [std::sync::atomic::AtomicU64; 8] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
 unsafe impl Send for GpuModel {}
 unsafe impl Sync for GpuModel {}
 
@@ -716,11 +723,15 @@ impl GpuModel {
                 slot_class.push(0);
             }
         } else {
+            let slot_limit = vram_budget.saturating_sub(margin + mtp_extra);
             for (ci, &cs) in class_size.iter().enumerate() {
                 let lc = layer_class.iter().filter(|&&x| x == ci).count();
                 let share = free * lc as u64 / c.n_layer as u64;
                 let want = ((share / cs.max(1)) as usize).min(lc * c.n_expert);
                 for _ in 0..want {
+                    if g.slack() < cs && g.vram_used + g.chunk.max(cs) > slot_limit {
+                        break;
+                    }
                     match g.arena_alloc(cs) {
                         Ok(s) => {
                             slots.push(s);
@@ -1843,10 +1854,10 @@ impl GpuModel {
             self.g.dispatch("share1", &p, 1);
             self.g.barrier();
             let p = Push::new().addr(o.a).addr(m.a).addr(o.at(512)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(grid).u32(kg).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-            self.g.dispatch2(expert_pipe("moen_gu", kg), &p, dm.ff as u32, (n * dm.nu) as u32);
+            self.g.dispatch2(expert_pipe("moen_gu", kg), &p, groups(dm.ff, 8), (n * dm.nu) as u32);
             self.g.barrier();
             let p = Push::new().addr(o.a).addr(bh.a).addr(yx.a).addr(o.at(576)).u32(dm.ff as u32).u32(dm.h as u32).addr(grid).u32(kd).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-            self.g.dispatch2(expert_pipe("moen_down", kd), &p, groups(dm.h, 4), (n * dm.nu) as u32);
+            self.g.dispatch2(expert_pipe("moen_down", kd), &p, groups(dm.h, 16), (n * dm.nu) as u32);
         }
         let alone = if both.is_some() { 0 } else { n };
         for t in 0..alone {
@@ -2496,6 +2507,22 @@ impl GpuModel {
             self.n_late,
             100.0 - 100.0 * self.n_uniq as f64 / self.n_pick.max(1) as f64
         );
+        let mut s = s;
+        if std::env::var("LMX_MOE_STATS").is_ok() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let c = DBG_CALLS.swap(0, Relaxed);
+            let it = DBG_ITEMS.swap(0, Relaxed);
+            let pr = DBG_PAIRS.swap(0, Relaxed);
+            let on = DBG_ONE.swap(0, Relaxed);
+            s.push_str(&format!(" · moe_batch {} calls, {} items ({:.1}/call), {} pairs ({:.1}/item), {} pc1", c, it, it as f64 / c.max(1) as f64, pr, pr as f64 / it.max(1) as f64, on));
+            let mut h = String::new();
+            for k in 0..8 {
+                let a = DBG_B[k].swap(0, Relaxed);
+                let b = DBG_BP[k].swap(0, Relaxed);
+                if a > 0 { h.push_str(&format!(" [{}-{}]:{}i/{}p", k * 8 + 1, k * 8 + 8, a, b)); }
+            }
+            s.push_str(&format!(" · pc{}", h));
+        }
         self.n_late = 0;
         self.n_pick = 0;
         self.n_uniq = 0;
@@ -2700,6 +2727,23 @@ impl GpuModel {
             crate::os::prefetch(&bytes);
         }
         let items = tab.len() / 8;
+        if std::env::var("LMX_MOE_STATS").is_ok() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let mut pcs = 0u64;
+            let mut one = 0u64;
+            for ch in tab.chunks_exact(8) {
+                let c = (ch[7] & 0xFFFF) as u64;
+                pcs += c;
+                if c == 1 { one += 1; }
+                let k = ((c.saturating_sub(1)) / 8).min(7) as usize;
+                DBG_B[k].fetch_add(1, Relaxed);
+                DBG_BP[k].fetch_add(c, Relaxed);
+            }
+            DBG_CALLS.fetch_add(1, Relaxed);
+            DBG_ITEMS.fetch_add(items as u64, Relaxed);
+            DBG_PAIRS.fetch_add(pcs, Relaxed);
+            DBG_ONE.fetch_add(one, Relaxed);
+        }
         let (m, meta, bh, yexp) = (self.s("m"), self.s("meta"), self.s("bh"), self.s("yexp"));
         let hb = self.hin.1;
         if items > 0 {
@@ -2732,14 +2776,14 @@ impl GpuModel {
             if !int8 {
                 let p = Push::new().addr(meta.a).addr(m.a).addr(meta.at(ho.pairs)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(self.grid).u32(kg).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
                 if n <= 8 {
-                    self.g.dispatch2(expert_pipe("moen_gu", kg), &p, dm.ff as u32, items as u32);
+                    self.g.dispatch2(expert_pipe("moen_gu", kg), &p, groups(dm.ff, 8), items as u32);
                 } else {
                     self.g.dispatch2(expert_pipe("moe_gu", kg), &p, groups(dm.ff, 64), items as u32);
                 }
                 self.g.barrier();
                 let p = Push::new().addr(meta.a).addr(bh.a).addr(yexp.a).addr(meta.at(ho.pw)).u32(dm.ff as u32).u32(dm.h as u32).addr(self.grid).u32(kd).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
                 if n <= 8 {
-                    self.g.dispatch2(expert_pipe("moen_down", kd), &p, groups(dm.h, 4), items as u32);
+                    self.g.dispatch2(expert_pipe("moen_down", kd), &p, groups(dm.h, 16), items as u32);
                 } else {
                     self.g.dispatch2(expert_pipe("moe_down", kd), &p, groups(dm.h, 64), items as u32);
                 }

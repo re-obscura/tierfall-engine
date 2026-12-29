@@ -9,7 +9,7 @@
 #   LMX_NOTURBO=1    disable the Turbo drafter (do NOT set: Turbo works on 2060 at 512K with margin 200)
 #   LMX_DRAFTER=...  drafter dir under models/<model>/ (default: auto turbo-universal -> turbo-dari -> turbo)
 #   LMX_DVOCAB=N     drafter head rows (default: full target vocab 248320; 65536 loses ~18% acceptance)
-#   LMX_MARGIN_MB=200  VRAM safety margin (engine default 800; 200 lets Turbo fit at 512K on 2060: ~196 slots)
+#   LMX_MARGIN_MB=200  VRAM safety margin (engine default 800; 200 lets Turbo fit at 512K on 2060: ~423 slots after arena fix)
 #   LMX_COPY=1       n-gram copy-ahead drafts inside API tool calls (off: neutral with DFlash2, helps without drafter)
 #   LMX_SPEC_STATS=1 log spec acceptance stats per API request
 #   LMX_KV_PREALLOC=N  test only: allocate host KV for N tokens at every session start

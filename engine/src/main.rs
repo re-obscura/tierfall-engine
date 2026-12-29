@@ -978,6 +978,10 @@ fn generate_cli(path: &str, msg: &str, max_new: usize, effort: &str) -> Result<(
             let mut top: Vec<(usize, f32)> = lg.iter().cloned().enumerate().collect();
             top.sort_by(|a, b| b.1.total_cmp(&a.1));
             eprintln!("top logits: {}", top.iter().take(5).map(|(i, v)| format!("{i}:{v:.3}")).collect::<Vec<_>>().join(" "));
+            if let Ok(p) = std::env::var("LMX_DUMP_LOGITS") {
+                let bytes: Vec<u8> = lg.iter().flat_map(|v| v.to_le_bytes()).collect();
+                std::fs::write(&p, bytes).map_err(|e| format!("cannot write {p}: {e}"))?;
+            }
         }
         let stops: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|t| tok.special(t)).chain(Some(tok.eos)).collect();
         let mut dec = tokenizer::StreamDecoder::default();

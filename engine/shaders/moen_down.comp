@@ -2,14 +2,18 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 256) in;
 
 #include "tile.glsl"
+#include "dec8r.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
 
 layout(push_constant) uniform P {
     U32 tab;
-    F32 hh;
+    V4 hh;
     F32 o;
     F32 pw;
     uint cols;
@@ -21,13 +25,36 @@ layout(push_constant) uniform P {
     uint lne;
 } p;
 
-shared float red[4 * 8 * 16];
+const uint DSTRIDE = 17u;
+shared float xd[8u * 8u * DSTRIDE];
+shared float red[16u * 8u * 16u];
+
+#define DOT8D(V, A, B) (V[0] * (A).x + V[1] * (A).y + V[2] * (A).z + V[3] * (A).w + V[4] * (B).x + V[5] * (B).y + V[6] * (B).z + V[7] * (B).w)
+
+#define DTOKX(N, ACC) \
+    if (pc > uint(N)) { \
+        float s = 0.0; \
+        [[unroll]] for (uint e = 0u; e < 8u; e++) { \
+            s += v[e] * xd[(uint(N) * 8u + e) * DSTRIDE + sj]; \
+        } \
+        ACC += s; \
+    }
+
+#define DTOKV(N, ACC) \
+    if (pc > uint(N)) { \
+        uint xb = (ps + uint(N)) * vc + jv; \
+        vec4 xa = p.hh.v[xb]; \
+        vec4 xc = p.hh.v[xb + 1u]; \
+        ACC += DOT8D(v, xa, xc); \
+    }
+
+#define DRED(N, ACC) red[(lr * 8u + uint(N)) * 16u + j] = ACC;
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint lr = tid >> 4;
     uint j = tid & 15u;
-    uint r = gl_WorkGroupID.x * 4u + lr;
+    uint r = gl_WorkGroupID.x * 16u + lr;
     uint tb = gl_WorkGroupID.y * 8u;
     U32 dw = U32(uvec2(p.tab.v[tb + 4u], p.tab.v[tb + 5u]));
     uint ps = p.tab.v[tb + 6u];
@@ -35,26 +62,81 @@ void main() {
     if (pc == 0u) return;
     uint ex = p.tab.v[tb + 7u] >> 16;
     uint bb = (p.lne + ex) * (2u * p.cols + p.rows) + 2u * p.cols;
-    float acc[8];
-    for (uint t = 0u; t < 8u; t++) acc[t] = 0.0;
-    float v[8];
-    uint nsub = p.cols / 32u;
-    if (r < p.rows) {
-        for (uint jj = j; jj < nsub; jj += 16u) {
-            uint k0 = jj * 32u;
-            for (uint part = 0u; part < 4u; part++) {
-                dec8x(dw, p.grid, p.kind, p.cols, r, k0, part, v);
-                uint xo = k0 + part * 8u;
-                for (uint t = 0u; t < pc; t++) {
-                    uint xb = (ps + t) * p.cols + xo;
-                    float s = 0.0;
-                    for (uint e = 0u; e < 8u; e++) s += v[e] * p.hh.v[xb + e];
-                    acc[t] += s;
+    uint vc = p.cols >> 2;
+    uint nsub = p.cols >> 5;
+    float a0 = 0.0;
+    float a1 = 0.0;
+    float a2 = 0.0;
+    float a3 = 0.0;
+    float a4 = 0.0;
+    float a5 = 0.0;
+    float a6 = 0.0;
+    float a7 = 0.0;
+    if (p.cols <= 512u) {
+        uint pic = nsub * 2u;
+        bool live = j < nsub;
+        uint sj = live ? j : 0u;
+        for (uint part = 0u; part < 4u; part++) {
+            float v[8];
+            [[unroll]] for (uint e = 0u; e < 8u; e++) v[e] = 0.0;
+            if (live) {
+                uint k0 = j << 5;
+                dec8r(dw, p.grid, p.kind, p.cols, r, k0, part, v);
+            }
+            uint nv = pc * pic;
+            for (uint i = tid; i < nv; i += 256u) {
+                uint t = i / pic;
+                uint rem = i - t * pic;
+                uint jj = rem >> 1;
+                uint hv = rem & 1u;
+                vec4 xv = p.hh.v[(ps + t) * vc + (jj << 3) + part * 2u + hv];
+                uint base = (t * 8u + hv * 4u) * DSTRIDE + jj;
+                xd[base] = xv.x;
+                xd[base + DSTRIDE] = xv.y;
+                xd[base + 2u * DSTRIDE] = xv.z;
+                xd[base + 3u * DSTRIDE] = xv.w;
+            }
+            barrier();
+            if (r < p.rows) {
+                DTOKX(0, a0)
+                DTOKX(1, a1)
+                DTOKX(2, a2)
+                DTOKX(3, a3)
+                DTOKX(4, a4)
+                DTOKX(5, a5)
+                DTOKX(6, a6)
+                DTOKX(7, a7)
+            }
+            barrier();
+        }
+    } else {
+        if (r < p.rows) {
+            for (uint jj = j; jj < nsub; jj += 16u) {
+                uint k0 = jj << 5;
+                for (uint part = 0u; part < 4u; part++) {
+                    float v[8];
+                    dec8r(dw, p.grid, p.kind, p.cols, r, k0, part, v);
+                    uint jv = jj * 8u + part * 2u;
+                    DTOKV(0, a0)
+                    DTOKV(1, a1)
+                    DTOKV(2, a2)
+                    DTOKV(3, a3)
+                    DTOKV(4, a4)
+                    DTOKV(5, a5)
+                    DTOKV(6, a6)
+                    DTOKV(7, a7)
                 }
             }
         }
     }
-    for (uint t = 0u; t < 8u; t++) red[(lr * 8u + t) * 16u + j] = acc[t];
+    DRED(0, a0)
+    DRED(1, a1)
+    DRED(2, a2)
+    DRED(3, a3)
+    DRED(4, a4)
+    DRED(5, a5)
+    DRED(6, a6)
+    DRED(7, a7)
     barrier();
     if (j < pc && r < p.rows) {
         uint t = j;

@@ -2,10 +2,12 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 256) in;
 
 #include "tile.glsl"
+#include "dec8r.glsl"
 
 layout(push_constant) uniform P {
     U32 tab;
@@ -21,9 +23,9 @@ layout(push_constant) uniform P {
     uint lne;
 } p;
 
-shared float wg_s[2048];
-shared float wu_s[2048];
-shared float xs[2048];
+shared float wg_s[32u * 65u];
+shared float wu_s[32u * 65u];
+shared float xs[32u * 65u];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -37,60 +39,199 @@ void main() {
     uint r0 = gl_WorkGroupID.x * 64u;
     uint lr = tid >> 2;
     uint part = tid & 3u;
-    uint tr = tid & 15u;
-    uint tt = tid >> 4;
     uint wrow = r0 + lr;
     bool has_x = lr < pc;
     uint xrow = has_x ? p.pairs.v[ps + lr] : 0u;
-    float ag[16];
-    float au[16];
-    for (uint i = 0u; i < 16u; i++) {
-        ag[i] = 0.0;
-        au[i] = 0.0;
-    }
     float v[8];
-    for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
-        if (wrow < p.rows) {
-            dec8x(gw, p.grid, p.kind, p.cols, wrow, k0, part, v);
-            for (uint e = 0u; e < 8u; e++) wg_s[(part * 8u + e) * 64u + lr] = v[e];
-            dec8x(uw, p.grid, p.kind, p.cols, wrow, k0, part, v);
-            for (uint e = 0u; e < 8u; e++) wu_s[(part * 8u + e) * 64u + lr] = v[e];
-        } else {
-            for (uint e = 0u; e < 8u; e++) {
-                wg_s[(part * 8u + e) * 64u + lr] = 0.0;
-                wu_s[(part * 8u + e) * 64u + lr] = 0.0;
+
+    if (pc <= 32u) {
+        uint tr = tid & 31u;
+        uint tt = tid >> 5;
+        float agA0 = 0.0, agA1 = 0.0, agA2 = 0.0, agA3 = 0.0;
+        float auA0 = 0.0, auA1 = 0.0, auA2 = 0.0, auA3 = 0.0;
+        float agB0 = 0.0, agB1 = 0.0, agB2 = 0.0, agB3 = 0.0;
+        float auB0 = 0.0, auB1 = 0.0, auB2 = 0.0, auB3 = 0.0;
+        for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
+            if (wrow < p.rows) {
+                dec8r(gw, p.grid, p.kind, p.cols, wrow, k0, part, v);
+                [[unroll]] for (uint e = 0u; e < 8u; e++) wg_s[(part * 8u + e) * 65u + lr] = v[e];
+                dec8r(uw, p.grid, p.kind, p.cols, wrow, k0, part, v);
+                [[unroll]] for (uint e = 0u; e < 8u; e++) wu_s[(part * 8u + e) * 65u + lr] = v[e];
+            } else {
+                [[unroll]] for (uint e = 0u; e < 8u; e++) {
+                    wg_s[(part * 8u + e) * 65u + lr] = 0.0;
+                    wu_s[(part * 8u + e) * 65u + lr] = 0.0;
+                }
+            }
+            if (has_x) {
+                uint xb = xrow * p.cols + k0 + part * 8u;
+                [[unroll]] for (uint e = 0u; e < 8u; e++) xs[(part * 8u + e) * 65u + lr] = p.x.v[xb + e];
+            } else {
+                [[unroll]] for (uint e = 0u; e < 8u; e++) xs[(part * 8u + e) * 65u + lr] = 0.0;
+            }
+            barrier();
+            bool c0 = tt < pc;
+            bool c1 = tt + 8u < pc;
+            bool c2 = tt + 16u < pc;
+            bool c3 = tt + 24u < pc;
+            for (uint k = 0u; k < 32u; k++) {
+                uint kb = k * 65u;
+                float gA = wg_s[kb + tr];
+                float uA = wu_s[kb + tr];
+                float gB = wg_s[kb + tr + 32u];
+                float uB = wu_s[kb + tr + 32u];
+                float bx;
+                if (c0) {
+                    bx = xs[kb + tt];
+                    agA0 += gA * bx; auA0 += uA * bx;
+                    agB0 += gB * bx; auB0 += uB * bx;
+                }
+                if (c1) {
+                    bx = xs[kb + tt + 8u];
+                    agA1 += gA * bx; auA1 += uA * bx;
+                    agB1 += gB * bx; auB1 += uB * bx;
+                }
+                if (c2) {
+                    bx = xs[kb + tt + 16u];
+                    agA2 += gA * bx; auA2 += uA * bx;
+                    agB2 += gB * bx; auB2 += uB * bx;
+                }
+                if (c3) {
+                    bx = xs[kb + tt + 24u];
+                    agA3 += gA * bx; auA3 += uA * bx;
+                    agB3 += gB * bx; auB3 += uB * bx;
+                }
+            }
+            barrier();
+        }
+        {
+            uint lt = tt;
+            if (lt < pc) {
+                uint pi = ps + lt;
+                uint ra = r0 + tr;
+                uint rb = ra + 32u;
+                if (ra < p.rows) {
+                    float g = agA0;
+                    float u = auA0;
+                    p.hh.v[pi * p.rows + ra] = p.oai == 1u ? oai_act(g + p.eb.v[bb + ra], u + p.eb.v[bb + p.rows + ra]) : p.oai == 2u ? gelu_t(g) * u : g / (1.0 + exp(-g)) * u;
+                }
+                if (rb < p.rows) {
+                    float g = agB0;
+                    float u = auB0;
+                    p.hh.v[pi * p.rows + rb] = p.oai == 1u ? oai_act(g + p.eb.v[bb + rb], u + p.eb.v[bb + p.rows + rb]) : p.oai == 2u ? gelu_t(g) * u : g / (1.0 + exp(-g)) * u;
+                }
             }
         }
-        if (has_x) {
-            uint xb = xrow * p.cols + k0 + part * 8u;
-            for (uint e = 0u; e < 8u; e++) xs[(part * 8u + e) * 64u + lr] = p.x.v[xb + e];
-        } else {
-            for (uint e = 0u; e < 8u; e++) xs[(part * 8u + e) * 64u + lr] = 0.0;
-        }
-        barrier();
-        for (uint k = 0u; k < 32u; k++) {
-            uint kb = k * 64u;
-            float b0 = xs[kb + tt];
-            float b1 = xs[kb + tt + 16u];
-            float b2 = xs[kb + tt + 32u];
-            float b3 = xs[kb + tt + 48u];
-            for (uint i = 0u; i < 4u; i++) {
-                float g = wg_s[kb + tr + 16u * i];
-                float u = wu_s[kb + tr + 16u * i];
-                ag[i * 4u] += g * b0; ag[i * 4u + 1u] += g * b1; ag[i * 4u + 2u] += g * b2; ag[i * 4u + 3u] += g * b3;
-                au[i * 4u] += u * b0; au[i * 4u + 1u] += u * b1; au[i * 4u + 2u] += u * b2; au[i * 4u + 3u] += u * b3;
+        {
+            uint lt = tt + 8u;
+            if (lt < pc) {
+                uint pi = ps + lt;
+                uint ra = r0 + tr;
+                uint rb = ra + 32u;
+                if (ra < p.rows) {
+                    float g = agA1;
+                    float u = auA1;
+                    p.hh.v[pi * p.rows + ra] = p.oai == 1u ? oai_act(g + p.eb.v[bb + ra], u + p.eb.v[bb + p.rows + ra]) : p.oai == 2u ? gelu_t(g) * u : g / (1.0 + exp(-g)) * u;
+                }
+                if (rb < p.rows) {
+                    float g = agB1;
+                    float u = auB1;
+                    p.hh.v[pi * p.rows + rb] = p.oai == 1u ? oai_act(g + p.eb.v[bb + rb], u + p.eb.v[bb + p.rows + rb]) : p.oai == 2u ? gelu_t(g) * u : g / (1.0 + exp(-g)) * u;
+                }
             }
         }
-        barrier();
+        {
+            uint lt = tt + 16u;
+            if (lt < pc) {
+                uint pi = ps + lt;
+                uint ra = r0 + tr;
+                uint rb = ra + 32u;
+                if (ra < p.rows) {
+                    float g = agA2;
+                    float u = auA2;
+                    p.hh.v[pi * p.rows + ra] = p.oai == 1u ? oai_act(g + p.eb.v[bb + ra], u + p.eb.v[bb + p.rows + ra]) : p.oai == 2u ? gelu_t(g) * u : g / (1.0 + exp(-g)) * u;
+                }
+                if (rb < p.rows) {
+                    float g = agB2;
+                    float u = auB2;
+                    p.hh.v[pi * p.rows + rb] = p.oai == 1u ? oai_act(g + p.eb.v[bb + rb], u + p.eb.v[bb + p.rows + rb]) : p.oai == 2u ? gelu_t(g) * u : g / (1.0 + exp(-g)) * u;
+                }
+            }
+        }
+        {
+            uint lt = tt + 24u;
+            if (lt < pc) {
+                uint pi = ps + lt;
+                uint ra = r0 + tr;
+                uint rb = ra + 32u;
+                if (ra < p.rows) {
+                    float g = agA3;
+                    float u = auA3;
+                    p.hh.v[pi * p.rows + ra] = p.oai == 1u ? oai_act(g + p.eb.v[bb + ra], u + p.eb.v[bb + p.rows + ra]) : p.oai == 2u ? gelu_t(g) * u : g / (1.0 + exp(-g)) * u;
+                }
+                if (rb < p.rows) {
+                    float g = agB3;
+                    float u = auB3;
+                    p.hh.v[pi * p.rows + rb] = p.oai == 1u ? oai_act(g + p.eb.v[bb + rb], u + p.eb.v[bb + p.rows + rb]) : p.oai == 2u ? gelu_t(g) * u : g / (1.0 + exp(-g)) * u;
+                }
+            }
+        }
+    } else {
+        uint tr = tid & 15u;
+        uint tt = tid >> 4;
+        float ag[16];
+        float au[16];
+        [[unroll]] for (uint i = 0u; i < 16u; i++) {
+            ag[i] = 0.0;
+            au[i] = 0.0;
+        }
+        for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
+            if (wrow < p.rows) {
+                dec8r(gw, p.grid, p.kind, p.cols, wrow, k0, part, v);
+                [[unroll]] for (uint e = 0u; e < 8u; e++) wg_s[(part * 8u + e) * 65u + lr] = v[e];
+                dec8r(uw, p.grid, p.kind, p.cols, wrow, k0, part, v);
+                [[unroll]] for (uint e = 0u; e < 8u; e++) wu_s[(part * 8u + e) * 65u + lr] = v[e];
+            } else {
+                [[unroll]] for (uint e = 0u; e < 8u; e++) {
+                    wg_s[(part * 8u + e) * 65u + lr] = 0.0;
+                    wu_s[(part * 8u + e) * 65u + lr] = 0.0;
+                }
+            }
+            if (has_x) {
+                uint xb = xrow * p.cols + k0 + part * 8u;
+                [[unroll]] for (uint e = 0u; e < 8u; e++) xs[(part * 8u + e) * 65u + lr] = p.x.v[xb + e];
+            } else {
+                [[unroll]] for (uint e = 0u; e < 8u; e++) xs[(part * 8u + e) * 65u + lr] = 0.0;
+            }
+            barrier();
+            for (uint k = 0u; k < 32u; k++) {
+                uint kb = k * 65u;
+                float b0 = xs[kb + tt];
+                float b1 = xs[kb + tt + 16u];
+                float b2 = xs[kb + tt + 32u];
+                float b3 = xs[kb + tt + 48u];
+                [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                    float g = wg_s[kb + tr + 16u * i];
+                    float u = wu_s[kb + tr + 16u * i];
+                    ag[i * 4u] += g * b0; ag[i * 4u + 1u] += g * b1; ag[i * 4u + 2u] += g * b2; ag[i * 4u + 3u] += g * b3;
+                    au[i * 4u] += u * b0; au[i * 4u + 1u] += u * b1; au[i * 4u + 2u] += u * b2; au[i * 4u + 3u] += u * b3;
+                }
+            }
+            barrier();
+        }
+#define OUTG(I, J) \
+    { \
+        uint row = r0 + tr + 16u * uint(I); \
+        uint lt = tt + 16u * uint(J); \
+        if (row < p.rows && lt < pc) { \
+            float g = ag[uint(I) * 4u + uint(J)]; \
+            float u = au[uint(I) * 4u + uint(J)]; \
+            p.hh.v[(ps + lt) * p.rows + row] = p.oai == 1u ? oai_act(g + p.eb.v[bb + row], u + p.eb.v[bb + p.rows + row]) : p.oai == 2u ? gelu_t(g) * u : g / (1.0 + exp(-g)) * u; \
+        } \
     }
-    for (uint i = 0u; i < 4u; i++) {
-        uint row = r0 + tr + 16u * i;
-        if (row >= p.rows) continue;
-        for (uint j = 0u; j < 4u; j++) {
-            uint lt = tt + 16u * j;
-            if (lt >= pc) continue;
-            float g = ag[i * 4u + j];
-            p.hh.v[(ps + lt) * p.rows + row] = p.oai == 1u ? oai_act(g + p.eb.v[bb + row], au[i * 4u + j] + p.eb.v[bb + p.rows + row]) : p.oai == 2u ? gelu_t(g) * au[i * 4u + j] : g / (1.0 + exp(-g)) * au[i * 4u + j];
-        }
+    OUTG(0, 0) OUTG(0, 1) OUTG(0, 2) OUTG(0, 3)
+    OUTG(1, 0) OUTG(1, 1) OUTG(1, 2) OUTG(1, 3)
+    OUTG(2, 0) OUTG(2, 1) OUTG(2, 2) OUTG(2, 3)
+    OUTG(3, 0) OUTG(3, 1) OUTG(3, 2) OUTG(3, 3)
     }
 }

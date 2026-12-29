@@ -49,7 +49,7 @@ fn main() {
 
 fn compile(glslang: &Path, src: &Path, shaders: &Path, dst: &Path, with: &str) {
     let mut cmd = Command::new(glslang);
-    cmd.args(["-V", "--target-env", "vulkan1.3"]);
+    cmd.args(["-V", "--target-env", "vulkan1.3", "-O"]);
     if !with.is_empty() {
         cmd.arg(format!("-D{with}=1"));
     }

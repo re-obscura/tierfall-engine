@@ -4,14 +4,18 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 512) in;
 
 #include "tile.glsl"
+#include "dec8r.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
 
 layout(push_constant) uniform P {
     U32 tab;
-    F32 x;
+    V4 x;
     U32 pairs;
     F32 hh;
     uint cols;
@@ -23,10 +27,50 @@ layout(push_constant) uniform P {
     uint lne;
 } p;
 
-shared float red[2 * 8 * 8];
+// 8 groups of 64 lanes (each group = one output row), 8 rows per workgroup.
+// One 8-column slice (one 4-bit part of the 32-column chunk) of every token
+// in the expert chunk is staged in shared memory per part, so weights are
+// decoded once per item while all tokens are read bank-conflict-free.
+const uint XSTRIDE = 68u;
+shared float xs[8u * 8u * XSTRIDE];
+// [group 0..3][token 0..7][component 0..1][subgroup 0..3]
+shared float red[8u * 8u * 2u * 4u];
+
+#define DOT8(V, A, B) (V[0] * (A).x + V[1] * (A).y + V[2] * (A).z + V[3] * (A).w + V[4] * (B).x + V[5] * (B).y + V[6] * (B).z + V[7] * (B).w)
+
+#define TOKX(N, AG, AU) \
+    if (pc > uint(N)) { \
+        float sg = 0.0; \
+        float su = 0.0; \
+        [[unroll]] for (uint e = 0u; e < 8u; e++) { \
+            float xv = xs[(uint(N) * 8u + e) * XSTRIDE + sj]; \
+            sg += vg[e] * xv; \
+            su += vu[e] * xv; \
+        } \
+        AG += sg; \
+        AU += su; \
+    }
+
+#define TOKV(N, XV, AG, AU) \
+    if (pc > uint(N)) { \
+        uint xb = XV + jv; \
+        vec4 xa = p.x.v[xb]; \
+        vec4 xc = p.x.v[xb + 1u]; \
+        AG += DOT8(vg, xa, xc); \
+        AU += DOT8(vu, xa, xc); \
+    }
+
+#define TOK_RED(N, AG, AU) \
+    if (pc > uint(N)) { \
+        float rg = subgroupAdd(AG); \
+        float ru = subgroupAdd(AU); \
+        if (gl_SubgroupInvocationID == 0u) { \
+            red[((group * 8u + uint(N)) * 2u + 0u) * 4u + sub] = rg; \
+            red[((group * 8u + uint(N)) * 2u + 1u) * 4u + sub] = ru; \
+        } \
+    }
 
 void main() {
-    uint r = gl_WorkGroupID.x;
     uint tb = gl_WorkGroupID.y * 8u;
     U32 gw = U32(uvec2(p.tab.v[tb], p.tab.v[tb + 1u]));
     U32 uw = U32(uvec2(p.tab.v[tb + 2u], p.tab.v[tb + 3u]));
@@ -35,68 +79,136 @@ void main() {
     if (pc == 0u) return;
     uint ex = p.tab.v[tb + 7u] >> 16;
     uint bb = (p.lne + ex) * (2u * p.rows + p.cols);
-    float ag[8];
-    float au[8];
-    for (uint t = 0u; t < 8u; t++) {
-        ag[t] = 0.0;
-        au[t] = 0.0;
-    }
-    uint xrow[8];
-    for (uint t = 0u; t < 8u; t++) xrow[t] = t < pc ? p.pairs.v[ps + t] * p.cols : 0u;
-    float vg[8];
-    float vu[8];
-    uint nsub = p.cols / 32u;
-    for (uint j = gl_LocalInvocationID.x; j < nsub; j += 64u) {
-        uint k0 = j * 32u;
+    uint tid = gl_LocalInvocationID.x;
+    uint group = tid >> 6;
+    uint lane = tid & 63u;
+    uint r = gl_WorkGroupID.x * 8u + group;
+    uint spg = gl_SubgroupSize >= 64u ? 1u : (64u / gl_SubgroupSize);
+    uint sub = gl_SubgroupID % spg;
+    uint vc = p.cols >> 2;
+    uint nsub = p.cols >> 5;
+    float ag0 = 0.0;
+    float ag1 = 0.0;
+    float ag2 = 0.0;
+    float ag3 = 0.0;
+    float ag4 = 0.0;
+    float ag5 = 0.0;
+    float ag6 = 0.0;
+    float ag7 = 0.0;
+    float au0 = 0.0;
+    float au1 = 0.0;
+    float au2 = 0.0;
+    float au3 = 0.0;
+    float au4 = 0.0;
+    float au5 = 0.0;
+    float au6 = 0.0;
+    float au7 = 0.0;
+    if (p.cols <= 2048u) {
+        uint pic = nsub * 2u;
+        bool live = lane < nsub;
+        uint sj = live ? lane : 0u;
         for (uint part = 0u; part < 4u; part++) {
-            dec8x(gw, p.grid, p.kind, p.cols, r, k0, part, vg);
-            dec8x(uw, p.grid, p.kind, p.cols, r, k0, part, vu);
-            uint xo = k0 + part * 8u;
-            for (uint t = 0u; t < pc; t++) {
-                float sg = 0.0;
-                float su = 0.0;
-                for (uint e = 0u; e < 8u; e++) {
-                    float xv = p.x.v[xrow[t] + xo + e];
-                    sg += vg[e] * xv;
-                    su += vu[e] * xv;
+            float vg[8];
+            float vu[8];
+            [[unroll]] for (uint e = 0u; e < 8u; e++) {
+                vg[e] = 0.0;
+                vu[e] = 0.0;
+            }
+            if (live) {
+                uint k0 = lane << 5;
+                dec8r(gw, p.grid, p.kind, p.cols, r, k0, part, vg);
+                dec8r(uw, p.grid, p.kind, p.cols, r, k0, part, vu);
+            }
+            uint nv = pc * pic;
+            for (uint i = tid; i < nv; i += 512u) {
+                uint t = i / pic;
+                uint rem = i - t * pic;
+                uint j = rem >> 1;
+                uint hv = rem & 1u;
+                uint tok = p.pairs.v[ps + t];
+                vec4 xv = p.x.v[tok * vc + (j << 3) + part * 2u + hv];
+                uint base = (t * 8u + hv * 4u) * XSTRIDE + j;
+                xs[base] = xv.x;
+                xs[base + XSTRIDE] = xv.y;
+                xs[base + 2u * XSTRIDE] = xv.z;
+                xs[base + 3u * XSTRIDE] = xv.w;
+            }
+            barrier();
+            if (r < p.rows) {
+                TOKX(0, ag0, au0)
+                TOKX(1, ag1, au1)
+                TOKX(2, ag2, au2)
+                TOKX(3, ag3, au3)
+                TOKX(4, ag4, au4)
+                TOKX(5, ag5, au5)
+                TOKX(6, ag6, au6)
+                TOKX(7, ag7, au7)
+            }
+            barrier();
+        }
+    } else {
+        uint xv0 = p.pairs.v[ps] * vc;
+        uint xv1 = pc > 1u ? p.pairs.v[ps + 1u] * vc : 0u;
+        uint xv2 = pc > 2u ? p.pairs.v[ps + 2u] * vc : 0u;
+        uint xv3 = pc > 3u ? p.pairs.v[ps + 3u] * vc : 0u;
+        uint xv4 = pc > 4u ? p.pairs.v[ps + 4u] * vc : 0u;
+        uint xv5 = pc > 5u ? p.pairs.v[ps + 5u] * vc : 0u;
+        uint xv6 = pc > 6u ? p.pairs.v[ps + 6u] * vc : 0u;
+        uint xv7 = pc > 7u ? p.pairs.v[ps + 7u] * vc : 0u;
+        if (r < p.rows) {
+            for (uint jj = lane; jj < nsub; jj += 64u) {
+                uint k0 = jj << 5;
+                for (uint part = 0u; part < 4u; part++) {
+                    float vg[8];
+                    float vu[8];
+                    dec8r(gw, p.grid, p.kind, p.cols, r, k0, part, vg);
+                    dec8r(uw, p.grid, p.kind, p.cols, r, k0, part, vu);
+                    uint jv = jj * 8u + part * 2u;
+                    TOKV(0, xv0, ag0, au0)
+                    TOKV(1, xv1, ag1, au1)
+                    TOKV(2, xv2, ag2, au2)
+                    TOKV(3, xv3, ag3, au3)
+                    TOKV(4, xv4, ag4, au4)
+                    TOKV(5, xv5, ag5, au5)
+                    TOKV(6, xv6, ag6, au6)
+                    TOKV(7, xv7, ag7, au7)
                 }
-                ag[t] += sg;
-                au[t] += su;
             }
         }
     }
-    for (uint t = 0u; t < pc; t++) {
-        float g = subgroupAdd(ag[t]);
-        float u = subgroupAdd(au[t]);
-        if (subgroupElect()) {
-            red[t * 8u + gl_SubgroupID] = g;
-            red[64u + t * 8u + gl_SubgroupID] = u;
-        }
-    }
+    TOK_RED(0, ag0, au0)
+    TOK_RED(1, ag1, au1)
+    TOK_RED(2, ag2, au2)
+    TOK_RED(3, ag3, au3)
+    TOK_RED(4, ag4, au4)
+    TOK_RED(5, ag5, au5)
+    TOK_RED(6, ag6, au6)
+    TOK_RED(7, ag7, au7)
     barrier();
-    if (gl_LocalInvocationID.x < pc) {
-        uint t = gl_LocalInvocationID.x;
-        float g = 0.0;
-        float u = 0.0;
-        for (uint i = 0u; i < gl_NumSubgroups; i++) {
-            g += red[t * 8u + i];
-            u += red[64u + t * 8u + i];
-        }
+    if (lane == 0u && r < p.rows) {
+        for (uint tl = 0u; tl < pc; tl++) {
+            float g = 0.0;
+            float u = 0.0;
+            for (uint s = 0u; s < spg; s++) {
+                g += red[((group * 8u + tl) * 2u + 0u) * 4u + s];
+                u += red[((group * 8u + tl) * 2u + 1u) * 4u + s];
+            }
 #ifdef DS
-        float y;
-        if (p.oai == 3u) {
-            float c = min(g, 10.0);
-            y = c / (1.0 + exp(-c)) * clamp(u, -10.0, 10.0);
-        } else if (p.oai == 2u) {
-            y = gelu_t(g) * u;
-        } else if (p.oai == 1u) {
-            y = oai_act(g + p.eb.v[bb + r], u + p.eb.v[bb + p.rows + r]);
-        } else {
-            y = g / (1.0 + exp(-g)) * u;
-        }
-        p.hh.v[(ps + t) * p.rows + r] = y;
+            float y;
+            if (p.oai == 3u) {
+                float c = min(g, 10.0);
+                y = c / (1.0 + exp(-c)) * clamp(u, -10.0, 10.0);
+            } else if (p.oai == 2u) {
+                y = gelu_t(g) * u;
+            } else if (p.oai == 1u) {
+                y = oai_act(g + p.eb.v[bb + r], u + p.eb.v[bb + p.rows + r]);
+            } else {
+                y = g / (1.0 + exp(-g)) * u;
+            }
+            p.hh.v[(ps + tl) * p.rows + r] = y;
 #else
-        p.hh.v[(ps + t) * p.rows + r] = p.oai == 1u ? oai_act(g + p.eb.v[bb + r], u + p.eb.v[bb + p.rows + r]) : p.oai == 2u ? gelu_t(g) * u : g / (1.0 + exp(-g)) * u;
+            p.hh.v[(ps + tl) * p.rows + r] = p.oai == 1u ? oai_act(g + p.eb.v[bb + r], u + p.eb.v[bb + p.rows + r]) : p.oai == 2u ? gelu_t(g) * u : g / (1.0 + exp(-g)) * u;
 #endif
+        }
     }
 }

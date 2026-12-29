@@ -2,10 +2,12 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 256) in;
 
 #include "tile.glsl"
+#include "dec8r.glsl"
 
 layout(push_constant) uniform P {
     U32 tab;
@@ -21,8 +23,8 @@ layout(push_constant) uniform P {
     uint lne;
 } p;
 
-shared float ws[2048];
-shared float xs[2048];
+shared float ws[32u * 65u];
+shared float xs[32u * 65u];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -35,52 +37,149 @@ void main() {
     uint r0 = gl_WorkGroupID.x * 64u;
     uint lr = tid >> 2;
     uint part = tid & 3u;
-    uint tr = tid & 15u;
-    uint tt = tid >> 4;
     uint wrow = r0 + lr;
     bool has_x = lr < pc;
-    float acc[16];
-    for (uint i = 0u; i < 16u; i++) acc[i] = 0.0;
     float v[8];
-    for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
-        if (wrow < p.rows) {
-            dec8x(dw, p.grid, p.kind, p.cols, wrow, k0, part, v);
-        } else {
-            for (uint e = 0u; e < 8u; e++) v[e] = 0.0;
+
+    if (pc <= 32u) {
+        uint tr = tid & 31u;
+        uint tt = tid >> 5;
+        float accA0 = 0.0, accA1 = 0.0, accA2 = 0.0, accA3 = 0.0;
+        float accB0 = 0.0, accB1 = 0.0, accB2 = 0.0, accB3 = 0.0;
+        for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
+            if (wrow < p.rows) {
+                dec8r(dw, p.grid, p.kind, p.cols, wrow, k0, part, v);
+                [[unroll]] for (uint e = 0u; e < 8u; e++) ws[(part * 8u + e) * 65u + lr] = v[e];
+            } else {
+                [[unroll]] for (uint e = 0u; e < 8u; e++) ws[(part * 8u + e) * 65u + lr] = 0.0;
+            }
+            if (has_x) {
+                uint xb = (ps + lr) * p.cols + k0 + part * 8u;
+                [[unroll]] for (uint e = 0u; e < 8u; e++) xs[(part * 8u + e) * 65u + lr] = p.hh.v[xb + e];
+            } else {
+                [[unroll]] for (uint e = 0u; e < 8u; e++) xs[(part * 8u + e) * 65u + lr] = 0.0;
+            }
+            barrier();
+            bool c0 = tt < pc;
+            bool c1 = tt + 8u < pc;
+            bool c2 = tt + 16u < pc;
+            bool c3 = tt + 24u < pc;
+            for (uint k = 0u; k < 32u; k++) {
+                uint kb = k * 65u;
+                float wA = ws[kb + tr];
+                float wB = ws[kb + tr + 32u];
+                float bx;
+                if (c0) {
+                    bx = xs[kb + tt];
+                    accA0 += wA * bx;
+                    accB0 += wB * bx;
+                }
+                if (c1) {
+                    bx = xs[kb + tt + 8u];
+                    accA1 += wA * bx;
+                    accB1 += wB * bx;
+                }
+                if (c2) {
+                    bx = xs[kb + tt + 16u];
+                    accA2 += wA * bx;
+                    accB2 += wB * bx;
+                }
+                if (c3) {
+                    bx = xs[kb + tt + 24u];
+                    accA3 += wA * bx;
+                    accB3 += wB * bx;
+                }
+            }
+            barrier();
         }
-        for (uint e = 0u; e < 8u; e++) ws[(part * 8u + e) * 64u + lr] = v[e];
-        if (has_x) {
-            uint xb = (ps + lr) * p.cols + k0 + part * 8u;
-            for (uint e = 0u; e < 8u; e++) xs[(part * 8u + e) * 64u + lr] = p.hh.v[xb + e];
-        } else {
-            for (uint e = 0u; e < 8u; e++) xs[(part * 8u + e) * 64u + lr] = 0.0;
+        {
+            uint lt = tt;
+            if (lt < pc) {
+                uint pi = ps + lt;
+                uint ra = r0 + tr;
+                uint rb = ra + 32u;
+                if (ra < p.rows) p.o.v[pi * p.rows + ra] = p.pw.v[pi] * (accA0 + (p.oai == 1u ? p.eb.v[bb + ra] : 0.0));
+                if (rb < p.rows) p.o.v[pi * p.rows + rb] = p.pw.v[pi] * (accB0 + (p.oai == 1u ? p.eb.v[bb + rb] : 0.0));
+            }
         }
-        barrier();
-        for (uint k = 0u; k < 32u; k++) {
-            uint kb = k * 64u;
-            float a0 = ws[kb + tr];
-            float a1 = ws[kb + tr + 16u];
-            float a2 = ws[kb + tr + 32u];
-            float a3 = ws[kb + tr + 48u];
-            float b0 = xs[kb + tt];
-            float b1 = xs[kb + tt + 16u];
-            float b2 = xs[kb + tt + 32u];
-            float b3 = xs[kb + tt + 48u];
-            acc[0] += a0 * b0; acc[1] += a0 * b1; acc[2] += a0 * b2; acc[3] += a0 * b3;
-            acc[4] += a1 * b0; acc[5] += a1 * b1; acc[6] += a1 * b2; acc[7] += a1 * b3;
-            acc[8] += a2 * b0; acc[9] += a2 * b1; acc[10] += a2 * b2; acc[11] += a2 * b3;
-            acc[12] += a3 * b0; acc[13] += a3 * b1; acc[14] += a3 * b2; acc[15] += a3 * b3;
+        {
+            uint lt = tt + 8u;
+            if (lt < pc) {
+                uint pi = ps + lt;
+                uint ra = r0 + tr;
+                uint rb = ra + 32u;
+                if (ra < p.rows) p.o.v[pi * p.rows + ra] = p.pw.v[pi] * (accA1 + (p.oai == 1u ? p.eb.v[bb + ra] : 0.0));
+                if (rb < p.rows) p.o.v[pi * p.rows + rb] = p.pw.v[pi] * (accB1 + (p.oai == 1u ? p.eb.v[bb + rb] : 0.0));
+            }
         }
-        barrier();
+        {
+            uint lt = tt + 16u;
+            if (lt < pc) {
+                uint pi = ps + lt;
+                uint ra = r0 + tr;
+                uint rb = ra + 32u;
+                if (ra < p.rows) p.o.v[pi * p.rows + ra] = p.pw.v[pi] * (accA2 + (p.oai == 1u ? p.eb.v[bb + ra] : 0.0));
+                if (rb < p.rows) p.o.v[pi * p.rows + rb] = p.pw.v[pi] * (accB2 + (p.oai == 1u ? p.eb.v[bb + rb] : 0.0));
+            }
+        }
+        {
+            uint lt = tt + 24u;
+            if (lt < pc) {
+                uint pi = ps + lt;
+                uint ra = r0 + tr;
+                uint rb = ra + 32u;
+                if (ra < p.rows) p.o.v[pi * p.rows + ra] = p.pw.v[pi] * (accA3 + (p.oai == 1u ? p.eb.v[bb + ra] : 0.0));
+                if (rb < p.rows) p.o.v[pi * p.rows + rb] = p.pw.v[pi] * (accB3 + (p.oai == 1u ? p.eb.v[bb + rb] : 0.0));
+            }
+        }
+    } else {
+        uint tr = tid & 15u;
+        uint tt = tid >> 4;
+        float acc[16];
+        [[unroll]] for (uint i = 0u; i < 16u; i++) acc[i] = 0.0;
+        for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
+            if (wrow < p.rows) {
+                dec8r(dw, p.grid, p.kind, p.cols, wrow, k0, part, v);
+                [[unroll]] for (uint e = 0u; e < 8u; e++) ws[(part * 8u + e) * 65u + lr] = v[e];
+            } else {
+                [[unroll]] for (uint e = 0u; e < 8u; e++) ws[(part * 8u + e) * 65u + lr] = 0.0;
+            }
+            if (has_x) {
+                uint xb = (ps + lr) * p.cols + k0 + part * 8u;
+                [[unroll]] for (uint e = 0u; e < 8u; e++) xs[(part * 8u + e) * 65u + lr] = p.hh.v[xb + e];
+            } else {
+                [[unroll]] for (uint e = 0u; e < 8u; e++) xs[(part * 8u + e) * 65u + lr] = 0.0;
+            }
+            barrier();
+            for (uint k = 0u; k < 32u; k++) {
+                uint kb = k * 65u;
+                float a0 = ws[kb + tr];
+                float a1 = ws[kb + tr + 16u];
+                float a2 = ws[kb + tr + 32u];
+                float a3 = ws[kb + tr + 48u];
+                float b0 = xs[kb + tt];
+                float b1 = xs[kb + tt + 16u];
+                float b2 = xs[kb + tt + 32u];
+                float b3 = xs[kb + tt + 48u];
+                acc[0] += a0 * b0; acc[1] += a0 * b1; acc[2] += a0 * b2; acc[3] += a0 * b3;
+                acc[4] += a1 * b0; acc[5] += a1 * b1; acc[6] += a1 * b2; acc[7] += a1 * b3;
+                acc[8] += a2 * b0; acc[9] += a2 * b1; acc[10] += a2 * b2; acc[11] += a2 * b3;
+                acc[12] += a3 * b0; acc[13] += a3 * b1; acc[14] += a3 * b2; acc[15] += a3 * b3;
+            }
+            barrier();
+        }
+#define OUTD(I, J) \
+    { \
+        uint row = r0 + tr + 16u * uint(I); \
+        uint lt = tt + 16u * uint(J); \
+        if (row < p.rows && lt < pc) { \
+            uint pi = ps + lt; \
+            p.o.v[pi * p.rows + row] = p.pw.v[pi] * (acc[uint(I) * 4u + uint(J)] + (p.oai == 1u ? p.eb.v[bb + row] : 0.0)); \
+        } \
     }
-    for (uint i = 0u; i < 4u; i++) {
-        uint row = r0 + tr + 16u * i;
-        if (row >= p.rows) continue;
-        for (uint j = 0u; j < 4u; j++) {
-            uint lt = tt + 16u * j;
-            if (lt >= pc) continue;
-            uint pi = ps + lt;
-            p.o.v[pi * p.rows + row] = p.pw.v[pi] * (acc[i * 4u + j] + (p.oai == 1u ? p.eb.v[bb + row] : 0.0));
-        }
+    OUTD(0, 0) OUTD(0, 1) OUTD(0, 2) OUTD(0, 3)
+    OUTD(1, 0) OUTD(1, 1) OUTD(1, 2) OUTD(1, 3)
+    OUTD(2, 0) OUTD(2, 1) OUTD(2, 2) OUTD(2, 3)
+    OUTD(3, 0) OUTD(3, 1) OUTD(3, 2) OUTD(3, 3)
     }
 }
