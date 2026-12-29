@@ -4,9 +4,8 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_control_flow_attributes : require
 
-// Tiled int8 GEMM for dense prefill: q8 weights (int8 + fp32 scale per 32)
-// times dynamically quantized q8 activations produced by q8rows.
-// Tile: 64 rows x 64 tokens, K chunk 128 elements (4 scale blocks).
+// Two-pass residual int8 GEMM for dense prefill: q8 weights times
+// x ~= d1*q1 + d2*q2 (per-32 blocks), using dp4a. Near-FP32 accuracy.
 layout(local_size_x = 256) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
@@ -16,8 +15,10 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float 
 layout(push_constant) uniform P {
     U32 w;
     F32R sc;
-    U32 xq;
-    F32R xd;
+    U32 xq1;
+    F32R xd1;
+    U32 xq2;
+    F32R xd2;
     F32 y;
     uint cols;
     uint rows;
@@ -32,9 +33,11 @@ const uint STRIDE = 33u;
 const uint WB = 8u;
 
 shared uint ws[R * STRIDE];
-shared uint xs[T * STRIDE];
+shared uint xs1[T * STRIDE];
+shared uint xs2[T * STRIDE];
 shared float wd[4u * R];
-shared float xd[4u * T];
+shared float xd1[4u * T];
+shared float xd2[4u * T];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -61,64 +64,123 @@ void main() {
         for (uint it = 0u; it < 8u; it++) {
             uint lt = ly + 8u * it;
             uint gt = t0 + lt;
-            uint v = 0u;
-            if (gt < p.n_tok) v = p.xq.v[gt * cols_w + kw0 + lx];
-            xs[lt * STRIDE + lx] = v;
+            uint v1 = 0u;
+            uint v2 = 0u;
+            if (gt < p.n_tok) {
+                v1 = p.xq1.v[gt * cols_w + kw0 + lx];
+                v2 = p.xq2.v[gt * cols_w + kw0 + lx];
+            }
+            xs1[lt * STRIDE + lx] = v1;
+            xs2[lt * STRIDE + lx] = v2;
         }
         uint srow = tid >> 2;
         uint sblk = tid & 3u;
         uint b0 = kw0 >> 3;
         float wv = 0.0;
-        float xv = 0.0;
+        float xv1 = 0.0;
+        float xv2 = 0.0;
         if (r0 + srow < p.rows) wv = p.sc.v[(r0 + srow) * nb + b0 + sblk];
-        if (t0 + srow < p.n_tok) xv = p.xd.v[(t0 + srow) * nb + b0 + sblk];
+        if (t0 + srow < p.n_tok) {
+            xv1 = p.xd1.v[(t0 + srow) * nb + b0 + sblk];
+            xv2 = p.xd2.v[(t0 + srow) * nb + b0 + sblk];
+        }
         wd[sblk * R + srow] = wv;
-        xd[sblk * T + srow] = xv;
+        xd1[sblk * T + srow] = xv1;
+        xd2[sblk * T + srow] = xv2;
         barrier();
         for (uint b = 0u; b < 4u; b++) {
             float wr0 = wd[b * R + tr];
             float wr1 = wd[b * R + tr + 16u];
             float wr2 = wd[b * R + tr + 32u];
             float wr3 = wd[b * R + tr + 48u];
-            float xr0 = xd[b * T + tt];
-            float xr1 = xd[b * T + tt + 16u];
-            float xr2 = xd[b * T + tt + 32u];
-            float xr3 = xd[b * T + tt + 48u];
-            int d00 = 0, d01 = 0, d02 = 0, d03 = 0;
-            int d10 = 0, d11 = 0, d12 = 0, d13 = 0;
-            int d20 = 0, d21 = 0, d22 = 0, d23 = 0;
-            int d30 = 0, d31 = 0, d32 = 0, d33 = 0;
+            float xr10 = xd1[b * T + tt];
+            float xr11 = xd1[b * T + tt + 16u];
+            float xr12 = xd1[b * T + tt + 32u];
+            float xr13 = xd1[b * T + tt + 48u];
+            float xr20 = xd2[b * T + tt];
+            float xr21 = xd2[b * T + tt + 16u];
+            float xr22 = xd2[b * T + tt + 32u];
+            float xr23 = xd2[b * T + tt + 48u];
+
+            int a00 = 0, b00 = 0;
+            int a01 = 0, b01 = 0;
+            int a02 = 0, b02 = 0;
+            int a03 = 0, b03 = 0;
+            int a10 = 0, b10 = 0;
+            int a11 = 0, b11 = 0;
+            int a12 = 0, b12 = 0;
+            int a13 = 0, b13 = 0;
+            int a20 = 0, b20 = 0;
+            int a21 = 0, b21 = 0;
+            int a22 = 0, b22 = 0;
+            int a23 = 0, b23 = 0;
+            int a30 = 0, b30 = 0;
+            int a31 = 0, b31 = 0;
+            int a32 = 0, b32 = 0;
+            int a33 = 0, b33 = 0;
             for (uint k = 0u; k < 8u; k++) {
                 uint off = b * WB + k;
-                uint wa0 = ws[(tr) * STRIDE + off];
-                uint wa1 = ws[(tr + 16u) * STRIDE + off];
-                uint wa2 = ws[(tr + 32u) * STRIDE + off];
-                uint wa3 = ws[(tr + 48u) * STRIDE + off];
-                uint xb0 = xs[(tt) * STRIDE + off];
-                uint xb1 = xs[(tt + 16u) * STRIDE + off];
-                uint xb2 = xs[(tt + 32u) * STRIDE + off];
-                uint xb3 = xs[(tt + 48u) * STRIDE + off];
-                d00 += dotPacked4x8EXT(int(wa0), int(xb0));
-                d01 += dotPacked4x8EXT(int(wa0), int(xb1));
-                d02 += dotPacked4x8EXT(int(wa0), int(xb2));
-                d03 += dotPacked4x8EXT(int(wa0), int(xb3));
-                d10 += dotPacked4x8EXT(int(wa1), int(xb0));
-                d11 += dotPacked4x8EXT(int(wa1), int(xb1));
-                d12 += dotPacked4x8EXT(int(wa1), int(xb2));
-                d13 += dotPacked4x8EXT(int(wa1), int(xb3));
-                d20 += dotPacked4x8EXT(int(wa2), int(xb0));
-                d21 += dotPacked4x8EXT(int(wa2), int(xb1));
-                d22 += dotPacked4x8EXT(int(wa2), int(xb2));
-                d23 += dotPacked4x8EXT(int(wa2), int(xb3));
-                d30 += dotPacked4x8EXT(int(wa3), int(xb0));
-                d31 += dotPacked4x8EXT(int(wa3), int(xb1));
-                d32 += dotPacked4x8EXT(int(wa3), int(xb2));
-                d33 += dotPacked4x8EXT(int(wa3), int(xb3));
+                uint wa0 = ws[(tr + 16u * 0u) * STRIDE + off];
+                uint wa1 = ws[(tr + 16u * 1u) * STRIDE + off];
+                uint wa2 = ws[(tr + 16u * 2u) * STRIDE + off];
+                uint wa3 = ws[(tr + 16u * 3u) * STRIDE + off];
+                uint v1_0 = xs1[(tt + 16u * 0u) * STRIDE + off];
+                uint v1_1 = xs1[(tt + 16u * 1u) * STRIDE + off];
+                uint v1_2 = xs1[(tt + 16u * 2u) * STRIDE + off];
+                uint v1_3 = xs1[(tt + 16u * 3u) * STRIDE + off];
+                uint v2_0 = xs2[(tt + 16u * 0u) * STRIDE + off];
+                uint v2_1 = xs2[(tt + 16u * 1u) * STRIDE + off];
+                uint v2_2 = xs2[(tt + 16u * 2u) * STRIDE + off];
+                uint v2_3 = xs2[(tt + 16u * 3u) * STRIDE + off];
+                a00 += dotPacked4x8EXT(int(wa0), int(v1_0));
+                b00 += dotPacked4x8EXT(int(wa0), int(v2_0));
+                a01 += dotPacked4x8EXT(int(wa0), int(v1_1));
+                b01 += dotPacked4x8EXT(int(wa0), int(v2_1));
+                a02 += dotPacked4x8EXT(int(wa0), int(v1_2));
+                b02 += dotPacked4x8EXT(int(wa0), int(v2_2));
+                a03 += dotPacked4x8EXT(int(wa0), int(v1_3));
+                b03 += dotPacked4x8EXT(int(wa0), int(v2_3));
+                a10 += dotPacked4x8EXT(int(wa1), int(v1_0));
+                b10 += dotPacked4x8EXT(int(wa1), int(v2_0));
+                a11 += dotPacked4x8EXT(int(wa1), int(v1_1));
+                b11 += dotPacked4x8EXT(int(wa1), int(v2_1));
+                a12 += dotPacked4x8EXT(int(wa1), int(v1_2));
+                b12 += dotPacked4x8EXT(int(wa1), int(v2_2));
+                a13 += dotPacked4x8EXT(int(wa1), int(v1_3));
+                b13 += dotPacked4x8EXT(int(wa1), int(v2_3));
+                a20 += dotPacked4x8EXT(int(wa2), int(v1_0));
+                b20 += dotPacked4x8EXT(int(wa2), int(v2_0));
+                a21 += dotPacked4x8EXT(int(wa2), int(v1_1));
+                b21 += dotPacked4x8EXT(int(wa2), int(v2_1));
+                a22 += dotPacked4x8EXT(int(wa2), int(v1_2));
+                b22 += dotPacked4x8EXT(int(wa2), int(v2_2));
+                a23 += dotPacked4x8EXT(int(wa2), int(v1_3));
+                b23 += dotPacked4x8EXT(int(wa2), int(v2_3));
+                a30 += dotPacked4x8EXT(int(wa3), int(v1_0));
+                b30 += dotPacked4x8EXT(int(wa3), int(v2_0));
+                a31 += dotPacked4x8EXT(int(wa3), int(v1_1));
+                b31 += dotPacked4x8EXT(int(wa3), int(v2_1));
+                a32 += dotPacked4x8EXT(int(wa3), int(v1_2));
+                b32 += dotPacked4x8EXT(int(wa3), int(v2_2));
+                a33 += dotPacked4x8EXT(int(wa3), int(v1_3));
+                b33 += dotPacked4x8EXT(int(wa3), int(v2_3));
             }
-            c00 += float(d00) * wr0 * xr0; c01 += float(d01) * wr0 * xr1; c02 += float(d02) * wr0 * xr2; c03 += float(d03) * wr0 * xr3;
-            c10 += float(d10) * wr1 * xr0; c11 += float(d11) * wr1 * xr1; c12 += float(d12) * wr1 * xr2; c13 += float(d13) * wr1 * xr3;
-            c20 += float(d20) * wr2 * xr0; c21 += float(d21) * wr2 * xr1; c22 += float(d22) * wr2 * xr2; c23 += float(d23) * wr2 * xr3;
-            c30 += float(d30) * wr3 * xr0; c31 += float(d31) * wr3 * xr1; c32 += float(d32) * wr3 * xr2; c33 += float(d33) * wr3 * xr3;
+            c00 += wr0 * (float(a00) * xr10 + float(b00) * xr20);
+            c01 += wr0 * (float(a01) * xr11 + float(b01) * xr21);
+            c02 += wr0 * (float(a02) * xr12 + float(b02) * xr22);
+            c03 += wr0 * (float(a03) * xr13 + float(b03) * xr23);
+            c10 += wr1 * (float(a10) * xr10 + float(b10) * xr20);
+            c11 += wr1 * (float(a11) * xr11 + float(b11) * xr21);
+            c12 += wr1 * (float(a12) * xr12 + float(b12) * xr22);
+            c13 += wr1 * (float(a13) * xr13 + float(b13) * xr23);
+            c20 += wr2 * (float(a20) * xr10 + float(b20) * xr20);
+            c21 += wr2 * (float(a21) * xr11 + float(b21) * xr21);
+            c22 += wr2 * (float(a22) * xr12 + float(b22) * xr22);
+            c23 += wr2 * (float(a23) * xr13 + float(b23) * xr23);
+            c30 += wr3 * (float(a30) * xr10 + float(b30) * xr20);
+            c31 += wr3 * (float(a31) * xr11 + float(b31) * xr21);
+            c32 += wr3 * (float(a32) * xr12 + float(b32) * xr22);
+            c33 += wr3 * (float(a33) * xr13 + float(b33) * xr23);
         }
         barrier();
     }
@@ -128,45 +190,43 @@ void main() {
     uint row2 = r0 + tr + 16u * 2u;
     uint row3 = r0 + tr + 16u * 3u;
     if (row0 < p.rows) {
-        if (row0 < p.rows) {
-            uint tok0 = t0 + tt + 16u * 0u;
-            if (tok0 < p.n_tok) p.y.v[tok0 * p.y_stride + row0] = c00;
-            uint tok1 = t0 + tt + 16u * 1u;
-            if (tok1 < p.n_tok) p.y.v[tok1 * p.y_stride + row0] = c01;
-            uint tok2 = t0 + tt + 16u * 2u;
-            if (tok2 < p.n_tok) p.y.v[tok2 * p.y_stride + row0] = c02;
-            uint tok3 = t0 + tt + 16u * 3u;
-            if (tok3 < p.n_tok) p.y.v[tok3 * p.y_stride + row0] = c03;
-        }
-        if (row1 < p.rows) {
-            uint tok0 = t0 + tt + 16u * 0u;
-            if (tok0 < p.n_tok) p.y.v[tok0 * p.y_stride + row1] = c10;
-            uint tok1 = t0 + tt + 16u * 1u;
-            if (tok1 < p.n_tok) p.y.v[tok1 * p.y_stride + row1] = c11;
-            uint tok2 = t0 + tt + 16u * 2u;
-            if (tok2 < p.n_tok) p.y.v[tok2 * p.y_stride + row1] = c12;
-            uint tok3 = t0 + tt + 16u * 3u;
-            if (tok3 < p.n_tok) p.y.v[tok3 * p.y_stride + row1] = c13;
-        }
-        if (row2 < p.rows) {
-            uint tok0 = t0 + tt + 16u * 0u;
-            if (tok0 < p.n_tok) p.y.v[tok0 * p.y_stride + row2] = c20;
-            uint tok1 = t0 + tt + 16u * 1u;
-            if (tok1 < p.n_tok) p.y.v[tok1 * p.y_stride + row2] = c21;
-            uint tok2 = t0 + tt + 16u * 2u;
-            if (tok2 < p.n_tok) p.y.v[tok2 * p.y_stride + row2] = c22;
-            uint tok3 = t0 + tt + 16u * 3u;
-            if (tok3 < p.n_tok) p.y.v[tok3 * p.y_stride + row2] = c23;
-        }
-        if (row3 < p.rows) {
-            uint tok0 = t0 + tt + 16u * 0u;
-            if (tok0 < p.n_tok) p.y.v[tok0 * p.y_stride + row3] = c30;
-            uint tok1 = t0 + tt + 16u * 1u;
-            if (tok1 < p.n_tok) p.y.v[tok1 * p.y_stride + row3] = c31;
-            uint tok2 = t0 + tt + 16u * 2u;
-            if (tok2 < p.n_tok) p.y.v[tok2 * p.y_stride + row3] = c32;
-            uint tok3 = t0 + tt + 16u * 3u;
-            if (tok3 < p.n_tok) p.y.v[tok3 * p.y_stride + row3] = c33;
-        }
+        uint tok0 = t0 + tt + 16u * 0u;
+        if (tok0 < p.n_tok) p.y.v[tok0 * p.y_stride + row0] = c00;
+        uint tok1 = t0 + tt + 16u * 1u;
+        if (tok1 < p.n_tok) p.y.v[tok1 * p.y_stride + row0] = c01;
+        uint tok2 = t0 + tt + 16u * 2u;
+        if (tok2 < p.n_tok) p.y.v[tok2 * p.y_stride + row0] = c02;
+        uint tok3 = t0 + tt + 16u * 3u;
+        if (tok3 < p.n_tok) p.y.v[tok3 * p.y_stride + row0] = c03;
+    }
+    if (row1 < p.rows) {
+        uint tok0 = t0 + tt + 16u * 0u;
+        if (tok0 < p.n_tok) p.y.v[tok0 * p.y_stride + row1] = c10;
+        uint tok1 = t0 + tt + 16u * 1u;
+        if (tok1 < p.n_tok) p.y.v[tok1 * p.y_stride + row1] = c11;
+        uint tok2 = t0 + tt + 16u * 2u;
+        if (tok2 < p.n_tok) p.y.v[tok2 * p.y_stride + row1] = c12;
+        uint tok3 = t0 + tt + 16u * 3u;
+        if (tok3 < p.n_tok) p.y.v[tok3 * p.y_stride + row1] = c13;
+    }
+    if (row2 < p.rows) {
+        uint tok0 = t0 + tt + 16u * 0u;
+        if (tok0 < p.n_tok) p.y.v[tok0 * p.y_stride + row2] = c20;
+        uint tok1 = t0 + tt + 16u * 1u;
+        if (tok1 < p.n_tok) p.y.v[tok1 * p.y_stride + row2] = c21;
+        uint tok2 = t0 + tt + 16u * 2u;
+        if (tok2 < p.n_tok) p.y.v[tok2 * p.y_stride + row2] = c22;
+        uint tok3 = t0 + tt + 16u * 3u;
+        if (tok3 < p.n_tok) p.y.v[tok3 * p.y_stride + row2] = c23;
+    }
+    if (row3 < p.rows) {
+        uint tok0 = t0 + tt + 16u * 0u;
+        if (tok0 < p.n_tok) p.y.v[tok0 * p.y_stride + row3] = c30;
+        uint tok1 = t0 + tt + 16u * 1u;
+        if (tok1 < p.n_tok) p.y.v[tok1 * p.y_stride + row3] = c31;
+        uint tok2 = t0 + tt + 16u * 2u;
+        if (tok2 < p.n_tok) p.y.v[tok2 * p.y_stride + row3] = c32;
+        uint tok3 = t0 + tt + 16u * 3u;
+        if (tok3 < p.n_tok) p.y.v[tok3 * p.y_stride + row3] = c33;
     }
 }

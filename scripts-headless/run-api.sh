@@ -13,6 +13,7 @@
 #   LMX_COPY=1       n-gram copy-ahead drafts inside API tool calls (off: neutral with DFlash2, helps without drafter)
 #   LMX_SPEC_STATS=1 log spec acceptance stats per API request
 #   LMX_KV_PREALLOC=N  test only: allocate host KV for N tokens at every session start
+#   LMX_NOMM8=1      disable two-pass int8 dense prefill (default on; bit-identical old path)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 export LMX_MODELS="${LMX_MODELS:-$HOME/.local/share/LocalMaxxer/models}"

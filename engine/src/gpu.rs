@@ -61,7 +61,8 @@ pub struct Gpu {
     pub mvi_next: u64,
     mm8_q: u64,
     mm8_d: u64,
-    mm8_s: u64,
+    mm8_q2: u64,
+    mm8_d2: u64,
     mm8_cap: usize,
     tag: Option<&'static str>,
     wave: u32,
@@ -247,7 +248,7 @@ impl Gpu {
         let share = std::iter::once(qfam).chain(tfam).collect();
         let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 128 }];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }.map_err(|e| e.to_string())?;
-        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), forms: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, vram_used: 0, chunk: ARENA_CHUNK, held: None, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, mm8_q: 0, mm8_d: 0, mm8_s: 0, mm8_cap: 0, tag: None, wave, porter, relay, share, _vkc: vkc };
+        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), forms: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, vram_used: 0, chunk: ARENA_CHUNK, held: None, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, mm8_q: 0, mm8_d: 0, mm8_q2: 0, mm8_d2: 0, mm8_cap: 0, tag: None, wave, porter, relay, share, _vkc: vkc };
         g.staging = Some(g.alloc_raw(STAGING, Mem::Upload)?);
         g.mm_part = g.buffer(MM_PART)?.0;
         if std::env::var("LMX_PROF").is_ok() && fams[qfam as usize].timestamp_valid_bits > 0 {
@@ -336,6 +337,7 @@ impl Gpu {
             ("hc_late", HC_LATE),
             ("moe_fin", MOE_FIN),
             ("q8rows", Q8ROWS),
+            ("q8rows2", Q8ROWS2),
         ] {
             if cfg!(target_os = "macos") && matches!(n, "t_attf" | "t_attbq") {
                 continue;
@@ -462,12 +464,14 @@ impl Gpu {
         }
         let cap = words.next_power_of_two().max(4096);
         let dn = (cap / 8).max(512);
-        let (q, _) = self.buffer((cap * 4) as u64)?;
-        let (d, _) = self.buffer((dn * 4) as u64)?;
-        let (s, _) = self.buffer((dn * 4) as u64)?;
-        self.mm8_q = q;
-        self.mm8_d = d;
-        self.mm8_s = s;
+        let (q1, _) = self.buffer((cap * 4) as u64)?;
+        let (d1, _) = self.buffer((dn * 4) as u64)?;
+        let (q2, _) = self.buffer((cap * 4) as u64)?;
+        let (d2, _) = self.buffer((dn * 4) as u64)?;
+        self.mm8_q = q1;
+        self.mm8_d = d1;
+        self.mm8_q2 = q2;
+        self.mm8_d2 = d2;
         self.mm8_cap = cap;
         Ok(())
     }
@@ -1310,17 +1314,20 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
         && g.dot8
         && x_stride == w.cols
         && w.cols % 128 == 0
-        && *MM8ON.get_or_init(|| std::env::var("LMX_MM8").is_ok() && std::env::var("LMX_NOMM8").is_err())
+        && x % 16 == 0
+        && *MM8ON.get_or_init(|| {
+            std::env::var("LMX_NOMM8").is_err() && std::env::var("LMX_MM8").map(|v| v != "0").unwrap_or(true)
+        })
     {
         let words = n * (w.cols / 4);
         if g.ensure_mm8(words).is_ok() {
             let nb = w.cols / 32;
-            let (q, d, s) = (g.mm8_q, g.mm8_d, g.mm8_s);
-            let p = Push::new().addr(x).addr(q).addr(d).addr(s).u32(w.cols as u32).u32((n * nb) as u32).u32(w.cols as u32);
-            g.dispatch("q8rows", &p, (n * nb).div_ceil(32) as u32);
+            let (q1, d1, q2, d2) = (g.mm8_q, g.mm8_d, g.mm8_q2, g.mm8_d2);
+            let p = Push::new().addr(x).addr(q1).addr(d1).addr(q2).addr(d2).u32(w.cols as u32).u32((n * nb) as u32).u32(w.cols as u32);
+            g.dispatch("q8rows2", &p, (n * nb).div_ceil(32) as u32);
             g.barrier();
             g.tag_shape("mm8", w.rows, w.cols);
-            let p = Push::new().addr(w.qs).addr(w.sc).addr(q).addr(d).addr(y).u32(w.cols as u32).u32(w.rows as u32).u32(n as u32).u32(w.rows as u32);
+            let p = Push::new().addr(w.qs).addr(w.sc).addr(q1).addr(d1).addr(q2).addr(d2).addr(y).u32(w.cols as u32).u32(w.rows as u32).u32(n as u32).u32(w.rows as u32);
             g.dispatch2("mm8", &p, w.rows.div_ceil(64) as u32, n.div_ceil(64) as u32);
             return;
         }

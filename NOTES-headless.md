@@ -172,7 +172,7 @@
 - GSQ-RCO IQ3_S re-benchmark with new kernels (512K/margin200, 122 slots before arena fix; pre-arena-fix): code 25.8, explain 20.7,
   copy 17.7, tool 8.1 tok/s; PPL still worse than IQ4_XS (9.62 vs 9.48) and it is 3-bit -> **IQ4_XS stays default**
   (`VARIANT=sc117-gsq-iq3_s` opt-in).
-- Experimental dense prefill int8 dp4a GEMM (`shaders/mm8.comp`, `gpu.rs`; env **LMX_MM8=1**, default off):
+- Experimental dense prefill int8 dp4a GEMM (`shaders/mm8.comp`, `gpu.rs`; initially `LMX_MM8=1`, superseded by two-pass below):
   64x64 tile, 128-k chunks, per-32 dynamic activation quantization via `q8rows`, padded shared layout.
   442-token prompt prefill 3.18 -> 2.47 s (~22%), dense `mm` 1.21 -> ~0.48 s (incl. quantize).
   ACCURACY CAVEAT: with clean reference (`LMX_EXACT=1 LMX_CBIAS=0`, 166-token prompt) KL vs FP32 is 0.089 (top1 kept);
@@ -211,3 +211,11 @@
   `cargo test --release` 52/52 pass.
 - `q8rows` vectorized (8 `vec4` loads, `pack4`, 32-thread WG): 16.1 -> 7.1 ms per 2585 calls decode; output identical.
   Decode profile now: GPU busy 386.8 ms / 27 tokens, forward 25.0 ms/token, generated 37.5 tok/s (ctx 4096, 644 slots).
+
+- Dense prefill `mm8` upgraded to **two-pass residual int8**: `q8rows2.comp` writes `x ~= d1*q1 + d2*q2` per 32-block,
+  `mm8.comp` does both dp4a products against shared q8 weights (64x64 tile, 128-k chunks). Accuracy vs FP32 reference
+  (`LMX_EXACT=1 LMX_CBIAS=0`, 166-token prompt): KL **0.0047** / rms 0.42 (single-pass was KL 0.089 / rms 1.13; top-1 kept),
+  i.e. now below the engine's existing CPU/GPU expert mismatch (KL 0.0167). 442-token prompt prefill **3.32 -> 2.69 s** (~19%).
+  **Enabled by default** (`LMX_NOMM8=1` or `LMX_MM8=0` to disable; opt-out stays bit-identical to old path).
+  API 5-scenario with mm8 (2060, 512K/m200, 429 slots): code **31.3**, explain **28.8**, agent **12.4**, copy **22.6**,
+  tool **12.4** tok/s (agent output 42 tok vs 9.4-10.6 before; copy 91 tok).

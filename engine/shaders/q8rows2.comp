@@ -1,0 +1,87 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 32) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4R { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    V4R x;
+    U32 q1;
+    F32 d1;
+    U32 q2;
+    F32 d2;
+    uint cols;
+    uint total;
+    uint x_stride;
+} p;
+
+uint pack_i(ivec4 q) {
+    return (uint(q.x) & 255u) | ((uint(q.y) & 255u) << 8u) | ((uint(q.z) & 255u) << 16u) | ((uint(q.w) & 255u) << 24u);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.total) return;
+    uint nb = p.cols / 32u;
+    uint r = i / nb;
+    uint b = i - r * nb;
+    uint xb = (r * p.x_stride + b * 32u) >> 2u;
+    vec4 a0 = p.x.v[xb];
+    vec4 a1 = p.x.v[xb + 1u];
+    vec4 a2 = p.x.v[xb + 2u];
+    vec4 a3 = p.x.v[xb + 3u];
+    vec4 a4 = p.x.v[xb + 4u];
+    vec4 a5 = p.x.v[xb + 5u];
+    vec4 a6 = p.x.v[xb + 6u];
+    vec4 a7 = p.x.v[xb + 7u];
+    vec4 m0 = max(max(abs(a0), abs(a1)), max(abs(a2), abs(a3)));
+    vec4 m1 = max(max(abs(a4), abs(a5)), max(abs(a6), abs(a7)));
+    vec4 m = max(m0, m1);
+    float amax = max(max(m.x, m.y), max(m.z, m.w));
+    float dd1 = amax / 127.0;
+    float inv1 = dd1 > 0.0 ? 1.0 / dd1 : 0.0;
+    ivec4 q00 = clamp(ivec4(round(a0 * inv1)), ivec4(-127), ivec4(127));
+    ivec4 q01 = clamp(ivec4(round(a1 * inv1)), ivec4(-127), ivec4(127));
+    ivec4 q02 = clamp(ivec4(round(a2 * inv1)), ivec4(-127), ivec4(127));
+    ivec4 q03 = clamp(ivec4(round(a3 * inv1)), ivec4(-127), ivec4(127));
+    ivec4 q04 = clamp(ivec4(round(a4 * inv1)), ivec4(-127), ivec4(127));
+    ivec4 q05 = clamp(ivec4(round(a5 * inv1)), ivec4(-127), ivec4(127));
+    ivec4 q06 = clamp(ivec4(round(a6 * inv1)), ivec4(-127), ivec4(127));
+    ivec4 q07 = clamp(ivec4(round(a7 * inv1)), ivec4(-127), ivec4(127));
+    vec4 r0 = a0 - vec4(q00) * dd1;
+    vec4 r1 = a1 - vec4(q01) * dd1;
+    vec4 r2 = a2 - vec4(q02) * dd1;
+    vec4 r3 = a3 - vec4(q03) * dd1;
+    vec4 r4 = a4 - vec4(q04) * dd1;
+    vec4 r5 = a5 - vec4(q05) * dd1;
+    vec4 r6 = a6 - vec4(q06) * dd1;
+    vec4 r7 = a7 - vec4(q07) * dd1;
+    vec4 n0 = max(max(abs(r0), abs(r1)), max(abs(r2), abs(r3)));
+    vec4 n1 = max(max(abs(r4), abs(r5)), max(abs(r6), abs(r7)));
+    vec4 n = max(n0, n1);
+    float amax2 = max(max(n.x, n.y), max(n.z, n.w));
+    float dd2 = amax2 / 127.0;
+    float inv2 = dd2 > 0.0 ? 1.0 / dd2 : 0.0;
+    uint qb = r * (p.cols / 4u) + b * 8u;
+    p.q1.v[qb] = pack_i(q00);
+    p.q1.v[qb + 1u] = pack_i(q01);
+    p.q1.v[qb + 2u] = pack_i(q02);
+    p.q1.v[qb + 3u] = pack_i(q03);
+    p.q1.v[qb + 4u] = pack_i(q04);
+    p.q1.v[qb + 5u] = pack_i(q05);
+    p.q1.v[qb + 6u] = pack_i(q06);
+    p.q1.v[qb + 7u] = pack_i(q07);
+    p.q2.v[qb] = pack_i(clamp(ivec4(round(r0 * inv2)), ivec4(-127), ivec4(127)));
+    p.q2.v[qb + 1u] = pack_i(clamp(ivec4(round(r1 * inv2)), ivec4(-127), ivec4(127)));
+    p.q2.v[qb + 2u] = pack_i(clamp(ivec4(round(r2 * inv2)), ivec4(-127), ivec4(127)));
+    p.q2.v[qb + 3u] = pack_i(clamp(ivec4(round(r3 * inv2)), ivec4(-127), ivec4(127)));
+    p.q2.v[qb + 4u] = pack_i(clamp(ivec4(round(r4 * inv2)), ivec4(-127), ivec4(127)));
+    p.q2.v[qb + 5u] = pack_i(clamp(ivec4(round(r5 * inv2)), ivec4(-127), ivec4(127)));
+    p.q2.v[qb + 6u] = pack_i(clamp(ivec4(round(r6 * inv2)), ivec4(-127), ivec4(127)));
+    p.q2.v[qb + 7u] = pack_i(clamp(ivec4(round(r7 * inv2)), ivec4(-127), ivec4(127)));
+    p.d1.v[i] = dd1;
+    p.d2.v[i] = dd2;
+}
