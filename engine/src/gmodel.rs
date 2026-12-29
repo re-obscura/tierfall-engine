@@ -2293,8 +2293,8 @@ impl GpuModel {
             if !now.is_empty() || !slow.is_empty() {
                 ms = vec![0f32; n * h];
                 for t in 0..n {
-                    for i in 0..h {
-                        ms[t * h + i] = f32::from_bits(rd(t, 128 + i));
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(lp.add(t * stride + 128) as *const f32, ms.as_mut_ptr().add(t * h), h);
                     }
                 }
             }

@@ -2064,7 +2064,8 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         }
         if has_df && cool == 0 {
             let st = gpu_guard.as_mut().unwrap();
-            let k = left.min(7);
+            static DFK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let k = left.min(*DFK.get_or_init(|| std::env::var("LMX_DFK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(7).clamp(1, 7)));
             let ts = Instant::now();
             match st.spec(t, k, params, &mut rng) {
                 Ok((acc, nt)) => {

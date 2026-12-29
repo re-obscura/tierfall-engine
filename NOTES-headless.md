@@ -272,3 +272,13 @@
     CLI decode 56.1 tok/s (forward 16.5 ms/token). Smoke PASS; tests 53/53.
   - Sweeps: more expert slots (454->664 via CTX=16384) only +1% hit rate, not worth freeing kblk; LMX_NOPIPE slower
     (0.63 vs 0.55 s agent prefill); LMX_CBIAS/LMX_CPROT/T=8 threads no consistent win.
+- **CPU expert scheduling tweaks + verify fast path.**
+  - `experts_batch`: groups sorted by token-list length descending (heavy groups first, better tail balance; `LMX_NOSORT`
+    reverts) and down-projection chunk size configurable via `LMX_DCHUNK` (default 128; 64/128 equal in `prefbench`).
+  - ZS verify fast path copies `ms` rows out of the mapped landing buffer with `memcpy` instead of per-float `from_bits`;
+    CLI 27-token decode 56.1 -> 61.7-62.5 tok/s, output IDENT.
+  - `LMX_DFK` knob (default 7) for drafter verify chunk; 2/3/5/7 sweeps no win over 7. Prefetch attempt in
+    `dot_iq4xs_n`/`dot_q4k_q8k_n` regressed (memory-bound kernels already saturate); reverted.
+  - `LMX_THREADS=12/16`, `LMX_CBIAS`, `LMX_CPROT=3` no consistent win. `CTX=16384` API check clean (no HTTP 500
+    reproduced): code 64-68, explain 37-40, agent 33-34, copy 52-53, tool 34 tok/s.
+  - Smoke PASS; tests 53/53.

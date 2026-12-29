@@ -641,8 +641,13 @@ impl Model {
         let chunk1 = 32usize;
         let per1 = ff.div_ceil(chunk1);
         let mid_ptr = OutPtr(mid.as_mut_ptr());
+        let mut order: Vec<usize> = (0..groups.len()).collect();
+        if std::env::var("LMX_NOSORT").is_err() {
+            order.sort_by(|&a, &b| groups[b].1.len().cmp(&groups[a].1.len()).then(a.cmp(&b)));
+        }
+        let order_ref = &order;
         pool.run(groups.len() * per1, |task| {
-            let gi = task / per1;
+            let gi = order_ref[task / per1];
             let (e, list) = &groups[gi];
             let start = (task % per1) * chunk1;
             let end = (start + chunk1).min(ff);
@@ -669,12 +674,12 @@ impl Model {
         let dkp = kernels::k_path(down_w.ty, ff);
         let qmid: Vec<Option<kernels::Q8Act>> = (0..np).map(|p| if !dkp && kernels::needs_q8(down_w.ty) { Some(kernels::quantize(&mid[p * ff..(p + 1) * ff])) } else { None }).collect();
         let qmidk: Vec<Option<kernels::Q8K>> = (0..np).map(|p| if dkp { Some(kernels::quantize_k(&mid[p * ff..(p + 1) * ff])) } else { None }).collect();
-        let chunk2 = 128usize;
+        let chunk2 = std::env::var("LMX_DCHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(128).clamp(32, 1024);
         let per2 = hid.div_ceil(chunk2);
         let mut outs = vec![0f32; np * hid];
         let out_ptr = OutPtr(outs.as_mut_ptr());
         pool.run(groups.len() * per2, |task| {
-            let gi = task / per2;
+            let gi = order_ref[task / per2];
             let (e, list) = &groups[gi];
             let start = (task % per2) * chunk2;
             let end = (start + chunk2).min(hid);
