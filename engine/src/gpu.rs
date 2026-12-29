@@ -98,30 +98,48 @@ struct Prof {
     totals: HashMap<&'static str, (f64, u64)>,
 }
 
-#[derive(Default)]
-pub struct Push(Vec<u8>);
+pub const PUSH_MAX: usize = 128;
+
+pub struct Push {
+    buf: [u8; PUSH_MAX],
+    len: usize,
+}
+
+impl Default for Push {
+    fn default() -> Push {
+        Push::new()
+    }
+}
 
 impl Push {
     pub fn new() -> Push {
-        Push(Vec::with_capacity(64))
+        Push { buf: [0u8; PUSH_MAX], len: 0 }
+    }
+    #[inline]
+    fn put(&mut self, b: &[u8]) {
+        let n = self.len + b.len();
+        assert!(n <= PUSH_MAX, "push constants exceed {PUSH_MAX} bytes");
+        self.buf[self.len..n].copy_from_slice(b);
+        self.len = n;
     }
     pub fn addr(mut self, a: u64) -> Push {
-        while self.0.len() % 8 != 0 {
-            self.0.push(0);
+        while self.len % 8 != 0 {
+            self.buf[self.len] = 0;
+            self.len += 1;
         }
-        self.0.extend_from_slice(&a.to_le_bytes());
+        self.put(&a.to_le_bytes());
         self
     }
     pub fn u32(mut self, v: u32) -> Push {
-        self.0.extend_from_slice(&v.to_le_bytes());
+        self.put(&v.to_le_bytes());
         self
     }
     pub fn f32(mut self, v: f32) -> Push {
-        self.0.extend_from_slice(&v.to_le_bytes());
+        self.put(&v.to_le_bytes());
         self
     }
     pub fn bytes(&self) -> &[u8] {
-        &self.0
+        &self.buf[..self.len]
     }
 }
 

@@ -282,3 +282,16 @@
   - `LMX_THREADS=12/16`, `LMX_CBIAS`, `LMX_CPROT=3` no consistent win. `CTX=16384` API check clean (no HTTP 500
     reproduced): code 64-68, explain 37-40, agent 33-34, copy 52-53, tool 34 tok/s.
   - Smoke PASS; tests 53/53.
+- **ZS sync path investigation (negative, important).**
+  - `wait2` polls the host-mailbox flag with volatile/coherent BDA loads. On this RTX 2060 + NVIDIA 620.73.04 Linux
+    setup, shader polls never observe CPU writes to host-visible mailbox memory (GPU caches the sysmem line; observed
+    stale word until a fresh load after loop end, independent of seq/restart). Every ZS step therefore burns its poll
+    budget and dooms; `zs_recover` sets `cool=8`, so API/CLI decode spends ~8/9 of verify passes on the non-ZS
+    (`forward_layers` sync) path. The earlier profile `copy` 11382 calls were non-ZS `layer_readout` copies.
+  - Moving the mailbox to `DEVICE_LOCAL|HOST_VISIBLE` (BAR VRAM) and polling with `atomicAdd(word, 0u)` fixes
+    visibility (0 redos, all 40 layers served per verify), but CPU reads/writes of the mailbox then go over BAR/PCIe and
+    `serve_zs` per-layer loop overhead explodes (`other` 2.8 -> 14.7 ms/token): ZS path ~31 tok/s vs non-ZS ~40 tok/s
+    on explain. So the non-ZS sync path is the effective fast path on this machine; do not sink time into fixing ZS
+    unless a fast host coherent mailbox becomes available. All ZS debug shader/Rust edits reverted.
+- `Push` switched from `Vec<u8>` to a 128-byte inline stack buffer (no heap alloc per GPU dispatch, ~140k/request).
+  Smoke PASS, tests 53/53.
