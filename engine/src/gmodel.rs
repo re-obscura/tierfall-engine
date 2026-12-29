@@ -2757,14 +2757,14 @@ impl GpuModel {
             if int8 {
                 let (mq, md, ms, hq, hd, hs) = (self.s("mq"), self.s("md"), self.s("ms"), self.s("hq"), self.s("hd"), self.s("hs"));
                 let total = n * dm.h / 32;
-                let p = Push::new().addr(m.a).addr(mq.a).addr(md.a).addr(ms.a).u32(dm.h as u32).u32(total as u32);
+                let p = Push::new().addr(m.a).addr(mq.a).addr(md.a).addr(ms.a).u32(dm.h as u32).u32(total as u32).u32(dm.h as u32);
                 self.g.dispatch("q8rows", &p, groups(total, 64));
                 self.g.barrier();
                 let p = Push::new().addr(meta.a).addr(mq.a).addr(md.a).addr(ms.a).addr(meta.at(ho.pairs)).addr(bh.a).addr(meta.at(ho.pw)).u32(dm.h as u32).u32(dm.ff as u32).u32(1).u32(self.act_mode());
                 self.g.dispatch2("moe_q8", &p, groups(dm.ff, 64), items as u32);
                 self.g.barrier();
                 let total = pairs.len() * dm.ff / 32;
-                let p = Push::new().addr(bh.a).addr(hq.a).addr(hd.a).addr(hs.a).u32(dm.ff as u32).u32(total as u32);
+                let p = Push::new().addr(bh.a).addr(hq.a).addr(hd.a).addr(hs.a).u32(dm.ff as u32).u32(total as u32).u32(dm.ff as u32);
                 self.g.dispatch("q8rows", &p, groups(total, 64));
                 self.g.barrier();
                 let p = Push::new().addr(meta.a).addr(hq.a).addr(hd.a).addr(hs.a).addr(meta.at(ho.pairs)).addr(yexp.a).addr(meta.at(ho.pw)).u32(dm.ff as u32).u32(dm.h as u32).u32(0).u32(0);

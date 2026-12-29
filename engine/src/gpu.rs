@@ -1234,7 +1234,7 @@ pub fn mm_int8(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: u
         8192 => "mvi_l256",
         _ => return false,
     };
-    if g.mvi_q == 0 || w.kind != "mv_q8" || n > 8 || x_stride != w.cols {
+    if g.mvi_q == 0 || w.kind != "mv_q8" || n > 8 {
         return false;
     }
     let nb = w.cols / 32;
@@ -1242,12 +1242,14 @@ pub fn mm_int8(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: u
     let k = g.mvi_next % MVI_RING;
     g.mvi_next += 1;
     let (q, d, s) = (g.mvi_q + k * MVI_SLOT, g.mvi_d + k * 8 * 256 * 4, g.mvi_s + k * 8 * 256 * 4);
-    let p = Push::new().addr(x).addr(q).addr(d).addr(s).u32(w.cols as u32).u32((n * nb) as u32);
+    let p = Push::new().addr(x).addr(q).addr(d).addr(s).u32(w.cols as u32).u32((n * nb) as u32).u32(x_stride as u32);
     g.dispatch("q8rows", &p, (n * nb).div_ceil(64) as u32);
     g.barrier();
     let p = Push::new().addr(w.qs).addr(w.sc).addr(q).addr(d).addr(y).u32(w.cols as u32).u32(w.rows as u32).u32(n as u32).u32(w.rows as u32);
     g.tag_shape(pipe, w.rows, w.cols);
-    g.dispatch(pipe, &p, w.rows.div_ceil(rps).min(224) as u32);
+    static MVIG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let cap = *MVIG.get_or_init(|| std::env::var("LMX_MVIG").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(224).max(1));
+    g.dispatch(pipe, &p, w.rows.div_ceil(rps).min(cap as usize) as u32);
     true
 }
 
@@ -1314,7 +1316,7 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
         if g.ensure_mm8(words).is_ok() {
             let nb = w.cols / 32;
             let (q, d, s) = (g.mm8_q, g.mm8_d, g.mm8_s);
-            let p = Push::new().addr(x).addr(q).addr(d).addr(s).u32(w.cols as u32).u32((n * nb) as u32);
+            let p = Push::new().addr(x).addr(q).addr(d).addr(s).u32(w.cols as u32).u32((n * nb) as u32).u32(w.cols as u32);
             g.dispatch("q8rows", &p, (n * nb).div_ceil(64) as u32);
             g.barrier();
             g.tag_shape("mm8", w.rows, w.cols);

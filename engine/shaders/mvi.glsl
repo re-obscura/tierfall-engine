@@ -36,12 +36,15 @@ void main() {
     uint rj = tid / LPR;
     uint nb = p.cols / 32u;
     uint nt = min(p.n_tok, NT);
-    uint xw[NT][8];
+    uvec4 xw0[NT];
+    uvec4 xw1[NT];
     float xs[NT];
+    U4 xq4 = U4(p.xq);
     [[unroll]] for (uint t = 0u; t < NT; t++) {
         bool ok = t < nt;
-        uint qb = t * (p.cols / 4u) + lane * 8u;
-        [[unroll]] for (uint k = 0u; k < 8u; k++) xw[t][k] = ok ? p.xq.v[qb + k] : 0u;
+        uint qb = (t * (p.cols / 4u) + lane * 8u) >> 2u;
+        xw0[t] = ok ? xq4.v[qb] : uvec4(0u);
+        xw1[t] = ok ? xq4.v[qb + 1u] : uvec4(0u);
         xs[t] = ok ? p.xd.v[t * nb + lane] : 0.0;
     }
     U4 w4 = U4(p.w);
@@ -55,8 +58,8 @@ void main() {
             uvec4 b = w4.v[wi + 1u];
             float s = p.sc.v[row * nb + lane];
             [[unroll]] for (uint t = 0u; t < NT; t++) {
-                int d = dotPacked4x8EXT(int(a.x), int(xw[t][0])) + dotPacked4x8EXT(int(a.y), int(xw[t][1])) + dotPacked4x8EXT(int(a.z), int(xw[t][2])) + dotPacked4x8EXT(int(a.w), int(xw[t][3]))
-                      + dotPacked4x8EXT(int(b.x), int(xw[t][4])) + dotPacked4x8EXT(int(b.y), int(xw[t][5])) + dotPacked4x8EXT(int(b.z), int(xw[t][6])) + dotPacked4x8EXT(int(b.w), int(xw[t][7]));
+                int d = dotPacked4x8EXT(int(a.x), int(xw0[t].x)) + dotPacked4x8EXT(int(a.y), int(xw0[t].y)) + dotPacked4x8EXT(int(a.z), int(xw0[t].z)) + dotPacked4x8EXT(int(a.w), int(xw0[t].w))
+                      + dotPacked4x8EXT(int(b.x), int(xw1[t].x)) + dotPacked4x8EXT(int(b.y), int(xw1[t].y)) + dotPacked4x8EXT(int(b.z), int(xw1[t].z)) + dotPacked4x8EXT(int(b.w), int(xw1[t].w));
                 acc[t] = float(d) * s * xs[t];
             }
         } else {

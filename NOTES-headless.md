@@ -192,3 +192,20 @@
   code **30.1** tok/s (238 tok), explain **24.3** (350), copy **18.7** (91), tool 7.6-10.2 (output 25-36 tok),
   agent 9.4-10.5 (output 39-42 tok; prompt 442 tok prefill dominates). Baseline before this tuning pass: code 24.4,
   explain 20.9, copy 16.7. Smoke/get_weather/copy/stream and 52 tests pass.
+- Dense decode int8 path: `mvi.glsl` now loads quantized x once per thread as two `uvec4` per token instead of eight scalar words;
+  `q8rows` takes `x_stride`, so `mm_int8` accepts arbitrary x stride. `hc_up` (8192x256) no longer falls back to `mvb_q8`:
+  `mvi_l8 8192x256` 8.7 ms / 405 calls vs `mvb_q8` 25.8 ms / 400 calls (extra q8rows +2.5 ms), net ~-15 ms.
+  Output bit-identical on 27-token decode (`diff IDENT`). `mvi` grid cap knob `LMX_MVIG` (default 224; 48-96 slightly better
+  before vectorization, after it 224 is fine).
+- `moen_down` kind3 (Q4_K, cols<=512): hoist superblock header/scales and preload the 8 qs words per k-block once
+  (`dec3_words`); 83 -> 80 ms decode. Tried same for `moen_gu` with preloaded IQ4_XS words or a 512-float shared codebook table:
+  both were slower (register pressure / shared bank conflicts; 141 -> 165 ms) and reverted. 1024-thread/16-row `moen_gu` was
+  neutral and reverted. Negative results kept here so we don't retry blindly.
+- Clean decode profile after these edits (ctx 4096, 644 slots, 27 tokens, 5 verify passes):
+  forward 27.9 -> **25.2 ms/token**, decode GPU busy 462.5 -> **392.7 ms**, generated 32.6 -> **37.2 tok/s**.
+  Remaining decode GPU: `moen_gu+moen_down` 223 ms (57%; IQ4_XS/Q4_K weight decode bound), head 23 ms, qkv_gate 19 ms,
+  ssm/attn_output 11 ms, hc 19 ms, q8rows 16 ms, copy 16 ms. Dense `mvi` matmuls are now VRAM-bandwidth bound
+  (output head 508 MB/call -> ~217 GB/s; qkv_gate ~194 GB/s).
+- Final API after dense-decode pass (2060, 512K/m200, 429 slots, IQ4_XS, Universal):
+  code **29.8** (228 tok), explain **25.6** (350), agent **10.6** (42), copy **19.8** (103), tool 7.8 (25 tok).
+  `cargo test --release` 52/52 pass.

@@ -76,12 +76,47 @@ void main() {
         uint pic = nsub * 2u;
         bool live = j < nsub;
         uint sj = live ? j : 0u;
+        uint q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u, q4 = 0u, q5 = 0u, q6 = 0u, q7 = 0u;
+        float dq = 0.0;
+        float mq = 0.0;
+        if (p.kind == 3u && live) {
+            uint sb = j >> 3;
+            uint ss = j & 7u;
+            uint base = r * ((p.cols >> 8) * 36u) + sb * 36u;
+            vec2 dm = unpackHalf2x16(dw.v[base]);
+            uint scv;
+            uint mnv;
+            if (ss < 4u) {
+                scv = q4k_byte(dw, base + 1u, ss) & 63u;
+                mnv = q4k_byte(dw, base + 1u, ss + 4u) & 63u;
+            } else {
+                scv = (q4k_byte(dw, base + 1u, ss + 4u) & 0xFu) | ((q4k_byte(dw, base + 1u, ss - 4u) >> 6u) << 4u);
+                mnv = (q4k_byte(dw, base + 1u, ss + 4u) >> 4u) | ((q4k_byte(dw, base + 1u, ss) >> 6u) << 4u);
+            }
+            dq = dm.x * float(scv);
+            mq = dm.y * float(mnv);
+            uint qb = base + 4u + 8u * (ss >> 1);
+            q0 = dw.v[qb];
+            q1 = dw.v[qb + 1u];
+            q2 = dw.v[qb + 2u];
+            q3 = dw.v[qb + 3u];
+            q4 = dw.v[qb + 4u];
+            q5 = dw.v[qb + 5u];
+            q6 = dw.v[qb + 6u];
+            q7 = dw.v[qb + 7u];
+        }
         for (uint part = 0u; part < 4u; part++) {
             float v[8];
             [[unroll]] for (uint e = 0u; e < 8u; e++) v[e] = 0.0;
             if (live) {
-                uint k0 = j << 5;
-                dec8r(dw, p.grid, p.kind, p.cols, r, k0, part, v);
+                if (p.kind == 3u) {
+                    uint a = part == 0u ? q0 : (part == 1u ? q2 : (part == 2u ? q4 : q6));
+                    uint b = part == 0u ? q1 : (part == 1u ? q3 : (part == 2u ? q5 : q7));
+                    dec3_words(a, b, 4u * (j & 1u), dq, mq, v);
+                } else {
+                    uint k0 = j << 5;
+                    dec8r(dw, p.grid, p.kind, p.cols, r, k0, part, v);
+                }
             }
             uint nv = pc * pic;
             for (uint i = tid; i < nv; i += 256u) {

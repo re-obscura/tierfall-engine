@@ -314,3 +314,16 @@ void dec8rcb(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part
     }
     dec8r(w, grid, kind, cols, row, k0, part, v);
 }
+
+void dec3_words(uint a, uint b, uint shift, float d, float m, out float v[8]) {
+    a = a >> shift;
+    b = b >> shift;
+    v[0] = d * float(a & 15u) - m;
+    v[1] = d * float((a >> 8u) & 15u) - m;
+    v[2] = d * float((a >> 16u) & 15u) - m;
+    v[3] = d * float((a >> 24u) & 15u) - m;
+    v[4] = d * float(b & 15u) - m;
+    v[5] = d * float((b >> 8u) & 15u) - m;
+    v[6] = d * float((b >> 16u) & 15u) - m;
+    v[7] = d * float((b >> 24u) & 15u) - m;
+}
