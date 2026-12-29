@@ -1,0 +1,59 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+#include "kvpage.glsl"
+
+layout(push_constant) uniform P {
+    U32 kc;
+    U32 vc;
+    U32 sel;
+    U32 kg;
+    U32 vg;
+    uint t_len;
+    uint nsel;
+    uint pt;
+    uint n_kv;
+    uint hw;
+    uint window;
+    uint nkmax;
+} p;
+
+const uint KEYS = 16u;
+
+void copy_rows(U32 src, U32 dst, uint tk, uint jb, uint cnt, uint cb, bool sparse, uint wk0) {
+    uint tid = gl_LocalInvocationID.x;
+    uint rw = p.n_kv * p.hw;
+    uint total = cnt * rw;
+    for (uint ix = tid; ix < total; ix += 256u) {
+        uint k = jb + ix / rw;
+        uint w = ix % rw;
+        uint kpos;
+        if (sparse) {
+            kpos = k < p.nsel * 4u ? p.sel.v[tk * p.nsel + (k >> 2)] * 4u + (k & 3u) : cb * 4u + (k - p.nsel * 4u);
+        } else {
+            kpos = k + wk0;
+        }
+        KVP sr = kv_page(src, kpos, p.pt);
+        dst.v[(tk * p.nkmax + k) * rw + w] = sr.v[(kpos % p.pt) * rw + w];
+    }
+}
+
+void main() {
+    uint tk = gl_WorkGroupID.x;
+    uint jb = gl_WorkGroupID.y * KEYS;
+    uint pos = p.t_len - 1u + tk;
+    uint cb = pos >> 2;
+    bool sparse = cb > p.nsel;
+    uint wk0 = (!sparse && p.window > 0u && pos + 1u > p.window) ? pos + 1u - p.window : 0u;
+    uint nk = sparse ? p.nsel * 4u + (pos & 3u) + 1u : pos + 1u - wk0;
+    if (jb >= nk) return;
+    uint cnt = min(KEYS, nk - jb);
+    copy_rows(p.kc, p.kg, tk, jb, cnt, cb, sparse, wk0);
+    copy_rows(p.vc, p.vg, tk, jb, cnt, cb, sparse, wk0);
+}

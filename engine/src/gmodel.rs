@@ -146,6 +146,12 @@ pub struct GpuModel {
     kv_page_bytes: u64,
     kv_pages: usize,
     kv_slot: Vec<Vec<usize>>,
+    kv_host: bool,
+    kv_host_chunks: Vec<(u64, vk::Buffer, u64)>,
+    kv_host_pages: Vec<(usize, u64)>,
+    kv_host_chunk_pages: usize,
+    kv_kg: Option<B>,
+    kv_vg: Option<B>,
     layer_class: Vec<usize>,
     counts: Vec<f32>,
     warm_stop: Arc<std::sync::atomic::AtomicBool>,
@@ -244,6 +250,11 @@ unsafe impl Sync for GpuModel {}
 
 fn groups(n: usize, per: usize) -> u32 {
     n.div_ceil(per) as u32
+}
+
+/// Words per (token, kv head) row of the paged KV cache, mirroring kvpage.glsl.
+fn kv_words_h(hd: usize, q8: bool) -> usize {
+    if q8 { hd / 4 + hd / 64 } else { hd / 2 }
 }
 
 impl GpuModel {
@@ -505,6 +516,27 @@ impl GpuModel {
         let min_slot = (0..c.n_layer).map(|l| cpu.expert_bytes(moe_l(l), 0).iter().map(|p| p.len()).sum::<usize>()).min().unwrap_or(0);
         let kv_pt = ((min_slot.next_multiple_of(256) / (2 * kv_row)) / 4 * 4).max(64);
         let kv_page_bytes = (kv_pt * 2 * kv_row) as u64;
+        // LMX_KV_HOST: keep paged KV in host RAM (BDA-addressable host buffers) and gather the
+        // selected rows into a small VRAM scratch before attention. Needs the sparse indexer path.
+        let kv_host = std::env::var("LMX_KV_HOST").is_ok()
+            && idx.is_some()
+            && dm.nkv > 0
+            && dm.nh / dm.nkv.max(1) <= 8
+            && dm.nh / dm.nkv.max(1) > 0
+            && dm.hd <= 512
+            && kv_q8
+            && c.swa.iter().all(|s| !*s)
+            && std::env::var("LMX_OLDATTN").is_err();
+        let kv_host_chunk_pages = ((64u64 << 20) / kv_page_bytes.max(1)).max(1) as usize;
+        let (kv_kg, kv_vg) = if kv_host {
+            let hw = kv_words_h(dm.hd, kv_q8);
+            let words = (ZT * (NSEL * 4 + 4) * dm.nkv.max(1) * hw) as u64;
+            let (a1, b1) = g.buffer(words * 4)?;
+            let (a2, b2) = g.buffer(words * 4)?;
+            (Some(B { a: a1, b: b1 }), Some(B { a: a2, b: b2 }))
+        } else {
+            (None, None)
+        };
         let max_pages = max_t.div_ceil(kv_pt) + 1;
         let mut state_bytes = Vec::new();
         let mut conv = Vec::new();
@@ -724,6 +756,12 @@ impl GpuModel {
             kv_page_bytes,
             kv_pages: 0,
             kv_slot: Vec::new(),
+            kv_host,
+            kv_host_chunks: Vec::new(),
+            kv_host_pages: Vec::new(),
+            kv_host_chunk_pages,
+            kv_kg,
+            kv_vg,
             counts: vec![0.0; c.n_layer * c.n_expert],
             warm_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cold: 400,
@@ -877,8 +915,16 @@ impl GpuModel {
 
     fn pieces(&self, pos: usize) -> Vec<(vk::Buffer, u64, u64)> {
         let mut v: Vec<(vk::Buffer, u64, u64)> = self.state_bytes.iter().map(|&(b, n)| (b, 0, n)).collect();
-        for &s in self.kv_slot.iter().take(pos.div_ceil(self.kv_pt)).flatten() {
-            v.push((self.slots[s].1, self.slots[s].2, self.kv_page_bytes));
+        if self.kv_host {
+            let layers = self.kc.iter().filter(|k| k.is_some()).count().max(1);
+            let pages = (pos.div_ceil(self.kv_pt) * layers).min(self.kv_host_pages.len());
+            for &(chunk, off) in self.kv_host_pages.iter().take(pages) {
+                v.push((self.kv_host_chunks[chunk].1, off, self.kv_page_bytes));
+            }
+        } else {
+            for &s in self.kv_slot.iter().take(pos.div_ceil(self.kv_pt)).flatten() {
+                v.push((self.slots[s].1, self.slots[s].2, self.kv_page_bytes));
+            }
         }
         if let Some((_, ihd)) = self.idx {
             for b in self.kblk.iter().flatten() {
@@ -1479,7 +1525,9 @@ impl GpuModel {
             .u32(win as u32)
             .addr(sinks.unwrap_or(q.a))
             .u32(sinks.is_some() as u32);
-        if n == 1 {
+        if self.kv_host {
+            self.host_attn(kc.a, vc.a, pos0, n, win, scale, sinks);
+        } else if n == 1 {
             let part = self.s("part");
             let t_len = pos0 + 1;
             let sparse1 = pos0 / 4 > nsel;
@@ -1787,6 +1835,54 @@ impl GpuModel {
         }
     }
 
+    /// Attention for host-resident KV: gather the sparse selection of up to ZT tokens into a
+    /// VRAM scratch buffer (coalesced PCIe reads), then run the scratch-reading kernels.
+    fn host_attn(&mut self, kc: u64, vc: u64, pos0: usize, n: usize, win: usize, scale: f32, sinks: Option<u64>) {
+        let dm = self.dm;
+        let (q, gate, sel, o, part) = (self.s("q"), self.s("gate"), self.s("sel"), self.s("y2"), self.s("part"));
+        let (kg, vg) = (self.kv_kg.expect("host kv scratch"), self.kv_vg.expect("host kv scratch"));
+        let hw = kv_words_h(dm.hd, self.kv_q8) as u32;
+        let nkmax = (NSEL * 4 + 4) as u32;
+        let group = (dm.nh / dm.nkv.max(1)) as u32;
+        let mut t0 = 0usize;
+        while t0 < n {
+            let sub = (n - t0).min(ZT);
+            let tlen = (pos0 + t0 + 1) as u32;
+            let sel_a = sel.a + (t0 * NSEL * 4) as u64;
+            let gp = Push::new()
+                .addr(kc).addr(vc).addr(sel_a).addr(kg.a).addr(vg.a)
+                .u32(tlen).u32(NSEL as u32).u32(self.kv_pt as u32).u32(dm.nkv as u32).u32(hw).u32(win as u32).u32(nkmax);
+            self.g.dispatch2("kv_gather", &gp, sub as u32, nkmax.div_ceil(16));
+            self.g.barrier();
+            let gq = q.a + (t0 * dm.nh * dm.hd * 4) as u64;
+            let ggate = gate.a + (t0 * dm.nh * dm.hd * 4) as u64;
+            let go = o.a + (t0 * dm.nh * dm.hd * 4) as u64;
+            if sub == 1 {
+                let pos = pos0 + t0;
+                let sparse = pos / 4 > NSEL;
+                let wk0 = if !sparse && win > 0 && pos + 1 > win { pos + 1 - win } else { 0 };
+                let nk = if sparse { NSEL * 4 + (pos & 3) + 1 } else { pos + 1 - wk0 };
+                let ns = nk.div_ceil(ATTN_SPLIT);
+                let p = Push::new()
+                    .addr(gq).addr(part.a).addr(kg.a).addr(vg.a)
+                    .u32(nk as u32).u32(dm.nkv as u32).u32(dm.hd as u32).u32(group)
+                    .u32(ATTN_SPLIT as u32).f32(scale).u32(self.kv_q8 as u32);
+                self.g.dispatch2("attn_dec_g", &p, dm.nh as u32, ns as u32);
+                self.g.barrier();
+                let p = Push::new().addr(part.a).addr(ggate).addr(go).u32(dm.hd as u32).u32(ns as u32).addr(sinks.unwrap_or(part.a)).u32(sinks.is_some() as u32);
+                self.g.dispatch("attn_comb", &p, dm.nh as u32);
+            } else {
+                let p = Push::new()
+                    .addr(gq).addr(ggate).addr(kg.a).addr(vg.a).addr(go).addr(sinks.unwrap_or(go))
+                    .u32(tlen).u32(dm.nkv as u32).u32(dm.hd as u32).u32(group).u32(NSEL as u32)
+                    .f32(scale).u32(dm.nh as u32).u32(self.kv_q8 as u32).u32(win as u32).u32(sinks.is_some() as u32).u32(nkmax);
+                self.g.dispatch("attn_gqa_g", &p, (sub * dm.nkv) as u32);
+            }
+            self.g.barrier();
+            t0 += sub;
+        }
+    }
+
     fn split_attn(&mut self, kc: u64, vc: u64, pos0: usize, n: usize, win: usize, scale: f32) {
         let dm = self.dm;
         let (q, gate, sel, o, part) = (self.s("q"), self.s("gate"), self.s("sel"), self.s("y2"), self.s("part"));
@@ -1867,7 +1963,7 @@ impl GpuModel {
             }
         }
         let fits = self.idx.is_some() && self.kv_q8 && dm.hd == 256 && dm.nh / dm.nkv <= 8 && !self.cpu.cfg.gemma && self.s("q").a % 16 == 0 && (self.kv_pt * self.kv_row) % 16 == 0 && self.slots.iter().all(|s| s.0 % 16 == 0);
-        if fits && !self.slots.is_empty() {
+        if fits && !self.slots.is_empty() && !self.kv_host {
             let pages = MAX_KEYS.div_ceil(self.kv_pt) + 1;
             let far = (self.kv_pt * self.kv_row) as u64;
             let mut both = Vec::new();
@@ -2163,6 +2259,17 @@ impl GpuModel {
         let layers: Vec<usize> = (0..self.kc.len()).filter(|&l| self.kc[l].is_some()).collect();
         while self.kv_pages < need {
             let p = self.kv_pages;
+            if self.kv_host {
+                for &l in &layers {
+                    let base = self.kv_host_page()?;
+                    let vbase = base + (self.kv_pt * self.kv_row) as u64;
+                    let (kt, vt) = (self.kc[l].unwrap(), self.vc[l].unwrap());
+                    self.g.update_u32(kt.b, (p * 8) as u64, &[base as u32, (base >> 32) as u32]);
+                    self.g.update_u32(vt.b, (p * 8) as u64, &[vbase as u32, (vbase >> 32) as u32]);
+                }
+                self.kv_pages += 1;
+                continue;
+            }
             let mut row = Vec::with_capacity(layers.len());
             for &l in &layers {
                 let s = self.kv_take_slot()?;
@@ -2178,6 +2285,22 @@ impl GpuModel {
         }
         self.g.barrier();
         Ok(())
+    }
+
+    /// Allocates one KV page in host RAM (chunked bump allocator; chunks are reused after release_kv).
+    fn kv_host_page(&mut self) -> Result<u64, String> {
+        let idx = self.kv_host_pages.len();
+        let per = self.kv_host_chunk_pages.max(1);
+        let chunk = idx / per;
+        let within = idx % per;
+        if chunk >= self.kv_host_chunks.len() {
+            let bytes = (per as u64) * self.kv_page_bytes;
+            let (addr, buf, _) = self.g.host_buffer(bytes)?;
+            self.kv_host_chunks.push((addr, buf, bytes));
+        }
+        let off = (within as u64) * self.kv_page_bytes;
+        self.kv_host_pages.push((chunk, off));
+        Ok(self.kv_host_chunks[chunk].0 + off)
     }
 
     fn kv_take_slot(&mut self) -> Result<usize, String> {
@@ -2208,6 +2331,7 @@ impl GpuModel {
             }
         }
         self.kv_pages = 0;
+        self.kv_host_pages.clear();
     }
 
     fn set_slot(&mut self, key: usize, slot: Option<usize>) {

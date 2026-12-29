@@ -1,0 +1,115 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+#include "kvpage.glsl"
+
+// Reference to a K/V row already gathered into the VRAM scratch buffer.
+// (scratch row = n_kv * hw words; kb is always 0 for such references.)
+KVP kv_scr(U32 buf, uint row, uint hw) {
+    uvec2 a = uvec2(buf);
+    uint boff = row * hw * 4u;
+    uint lo = a.x + boff;
+    a.y += lo < a.x ? 1u : 0u;
+    a.x = lo;
+    return KVP(a);
+}
+
+layout(push_constant) uniform P {
+    F32 q;
+    F32 part;
+    U32 kg;
+    U32 vg;
+    uint nk;
+    uint n_kv;
+    uint hd;
+    uint group;
+    uint split;
+    float scale;
+    uint kvq;
+} p;
+
+shared float qv[512];
+shared float w[256];
+shared float red[64];
+
+float wg_max(float v) {
+    v = subgroupMax(v);
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    float m = -3.0e38;
+    for (uint i = 0; i < gl_NumSubgroups; i++) m = max(m, red[i]);
+    barrier();
+    return m;
+}
+
+float wg_sum(float v) {
+    v = subgroupAdd(v);
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    float s = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; i++) s += red[i];
+    barrier();
+    return s;
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint sp = gl_WorkGroupID.y;
+    uint ns = gl_NumWorkGroups.y;
+    uint t = gl_LocalInvocationID.x;
+    uint kvh = h / p.group;
+    uint k0 = sp * p.split;
+    uint k1 = min(k0 + p.split, p.nk);
+    uint hw = kv_words(p.hd, p.kvq);
+    for (uint i = t; i < p.hd; i += 256) qv[i] = p.q.v[h * p.hd + i];
+    uint j = k0 + t;
+    bool valid = t < p.split && j < k1;
+    barrier();
+    float s = -3.0e38;
+    if (valid) {
+        KVP kr = kv_scr(p.kg, j * p.n_kv + kvh, hw);
+        float acc = 0.0;
+        if (p.kvq == 0u) {
+            for (uint i = 0; i < hw; i++) {
+                vec2 kk = unpackHalf2x16(kr.v[i]);
+                acc += qv[2u * i] * kk.x + qv[2u * i + 1u] * kk.y;
+            }
+        } else {
+            for (uint blk = 0u; blk < p.hd / 32u; blk++) {
+                float s8 = 0.0;
+                for (uint w8 = 0u; w8 < 8u; w8++) {
+                    uint qi = blk * 32u + w8 * 4u;
+                    s8 += dot(kv_q4(kr.v[blk * 8u + w8]), vec4(qv[qi], qv[qi + 1u], qv[qi + 2u], qv[qi + 3u]));
+                }
+                acc += kv_scale(kr, 0u, p.hd, blk) * s8;
+            }
+        }
+        s = acc * p.scale;
+    }
+    float mx = wg_max(s);
+    float e = valid ? exp(s - mx) : 0.0;
+    w[t] = e;
+    float l = wg_sum(e);
+    uint pb = (h * ns + sp) * (p.hd + 2u);
+    for (uint d = t; d < p.hd; d += 256) {
+        float acc = 0.0;
+        for (uint kk = 0u; kk < k1 - k0; kk++) {
+            KVP vr = kv_scr(p.vg, (k0 + kk) * p.n_kv + kvh, hw);
+            acc += w[kk] * kv_val(vr, 0u, d, p.hd, p.kvq);
+        }
+        p.part.v[pb + 2u + d] = acc;
+    }
+    if (t == 0u) {
+        p.part.v[pb] = mx;
+        p.part.v[pb + 1u] = l;
+    }
+}
