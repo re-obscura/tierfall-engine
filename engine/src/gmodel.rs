@@ -679,7 +679,7 @@ impl GpuModel {
         let layer_class: Vec<usize> = layer_size.iter().map(|s| class_size.iter().position(|x| x == s).unwrap_or(0)).collect();
         let margin = std::env::var("LMX_MARGIN_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(if cfg!(target_os = "macos") { (vram_budget / 5 >> 20).clamp(1200, 2500) } else if cfg!(target_os = "linux") { 800 } else { 400 }) << 20;
         let dfl_plan = draft;
-        let mtp_extra = if mtp || dfl_plan { state_bytes.iter().map(|s| s.1).sum::<u64>() * if dfl_plan { DF_CK } else { 1 } + (8 * c.vocab * 4) as u64 } else { 0 } + if dfl_plan { 520u64 << 20 } else { 0 };
+        let mtp_extra = if mtp || dfl_plan { state_bytes.iter().map(|s| s.1).sum::<u64>() * if dfl_plan { DF_CK } else { 1 } + (8 * c.vocab * 4) as u64 } else { 0 } + if dfl_plan { 420u64 << 20 } else { 0 };
         let free = vram_budget.saturating_sub(g.vram_used + margin + mtp_extra);
         let cap = std::env::var("LMX_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
         let n_attn = kc.iter().filter(|k| k.is_some()).count();
@@ -3316,7 +3316,7 @@ impl GpuModel {
 impl GpuModel {
     pub fn attach_drafter(&mut self, dir: &std::path::Path) -> Result<(), String> {
         let vocab = self.cpu.cfg.vocab;
-        let dv = std::env::var("LMX_DVOCAB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(65536).min(vocab);
+        let dv = std::env::var("LMX_DVOCAB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(vocab).min(vocab);
         let d = crate::turbo::Drafter::load(&mut self.g, dir, dv)?;
         self.tap_layers = d.cfg.taps.clone();
         self.tap_buf = Some(B { a: d.s["taps"].a, b: d.s["taps"].b });

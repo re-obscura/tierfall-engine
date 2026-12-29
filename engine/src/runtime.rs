@@ -602,8 +602,16 @@ pub fn drafter_dir(id: &str) -> Option<PathBuf> {
     if std::env::var("LMX_NOTURBO").is_ok() {
         return None;
     }
+    let ok = |p: PathBuf| (p.join("model.safetensors").is_file() && p.join("config.json").is_file()).then_some(p);
+    if let Ok(name) = std::env::var("LMX_DRAFTER") {
+        if !name.is_empty() {
+            let p = PathBuf::from(&name);
+            let p = if p.is_absolute() { p } else { models_dir().join(id).join(p) };
+            return ok(p);
+        }
+    }
     let rd = std::fs::read_dir(models_dir().join(id)).ok()?;
-    rd.flatten().map(|e| e.path()).find(|p| p.is_dir() && p.file_name().and_then(|n| n.to_str()).map(|n| n == "turbo").unwrap_or(false) && p.join("model.safetensors").is_file() && p.join("config.json").is_file())
+    rd.flatten().map(|e| e.path()).find(|p| p.is_dir() && p.file_name().and_then(|n| n.to_str()).map(|n| n == "turbo").unwrap_or(false)).and_then(ok)
 }
 
 fn variant_at(id: &str, path: &Path) -> Option<String> {
@@ -648,10 +656,12 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
                         Ok(mut g) => {
                             ipc::log("info", format!("GPU: {:.2} GB in VRAM, {} expert cache slots, budget {:.2} GB, context {context}", g.g.vram_used as f64 / 1e9, g.cached_experts().1, budget as f64 / 1e9));
                             if let Some(dir) = &tdir {
+                                let (v0, s0) = (g.g.vram_used, g.g.slack());
                                 match g.attach_drafter(dir) {
                                     Ok(()) => {
                                         active = true;
-                                        ipc::log("info", format!("turbo drafter loaded from {}", dir.display()))
+                                        let used = g.g.vram_used.saturating_sub(v0) + s0.saturating_sub(g.g.slack());
+                                        ipc::log("info", format!("turbo drafter loaded from {} ({:.0} MB VRAM; total {:.2} GB)", dir.display(), used as f64 / 1e6, g.g.vram_used as f64 / 1e9))
                                     }
                                     Err(e) if retry && e.contains("allocat") => {
                                         ipc::log("info", format!("turbo drafter did not fit ({e}), reloading with a smaller expert cache"));
@@ -1994,6 +2004,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         next = end;
     }
     let mut written: Vec<u32> = if params.copy_ahead && has_df { ids.to_vec() } else { Vec::new() };
+    let (mut spec_n, mut spec_tok, mut copy_n, mut copy_tok) = (0u32, 0u32, 0u32, 0u32);
     if let (false, Some(tc)) = (written.is_empty(), out.call.as_ref().and(out.tc.0)) {
         written.push(tc);
         if !out.lfm {
@@ -2032,6 +2043,8 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
             if guess.len() >= 2 {
                 match gpu_guard.as_mut().unwrap().check(t, &guess, params, &mut rng) {
                     Ok((acc, nt)) => {
+                        copy_n += 1;
+                        copy_tok += acc.len() as u32 + 1;
                         for &a in &acc {
                             if stops.contains(&a) {
                                 break 'gen;
@@ -2055,6 +2068,8 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
             let ts = Instant::now();
             match st.spec(t, k, params, &mut rng) {
                 Ok((acc, nt)) => {
+                    spec_n += 1;
+                    spec_tok += acc.len() as u32 + 1;
                     let dt = ts.elapsed().as_secs_f64();
                     ema = 0.7 * ema + 0.3 * acc.len() as f32;
                     let r = (acc.len() + 1) as f64 / dt.max(1e-6);
@@ -2124,6 +2139,10 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     }
     let client = out.end();
     let n = out.n;
+    if std::env::var("LMX_SPEC_STATS").is_ok() {
+        let per = |t: u32, k: u32| if k > 0 { t as f64 / k as f64 } else { 0.0 };
+        ipc::log("info", format!("spec stats: {spec_n} verifies, {spec_tok} tokens ({:.2}/verify); copy {copy_n} checks, {copy_tok} tokens ({:.2}/check); total {n} tokens", per(spec_tok, spec_n), per(copy_tok, copy_n)));
+    }
     Ok(Ok(Turn { text: out.raw, reasoning: out.reasoning, calls: out.calls, client, n, cancelled, full: !cancelled && n >= max_tokens && max_tokens < params.max_tokens, prompt: ids.len(), reused, ttft_ms, secs: first.elapsed().as_secs_f64() }))
 }
 

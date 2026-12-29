@@ -2,7 +2,7 @@
 
 ## Goal
 - Headless `lmx-engine` only (no Electron app), OpenAI-compatible HTTP API for OpenCode with tools.
-- Qwen 4 35B-A3B **4-bit uncensored** (SC117 abliterated UD-Q4_K_M), RTX 3070 8 GB target (now RTX 2060 6 GB for dev), monitor on iGPU.
+- Qwen 4 35B-A3B **4-bit uncensored** (SC117 abliterated UD-IQ4_XS), RTX 3070 8 GB target (now RTX 2060 6 GB for dev), monitor on iGPU.
 - Context >= 512K tokens usable by agent.
 - Speed target: 70+ tok/s agent on RTX 3070.
 
@@ -13,12 +13,18 @@
 - iGPU currently not exposed to Vulkan; must enable in BIOS + plug monitor into motherboard.
 
 ## Model (uncensored, from PR #60 knownBuilds)
-- Repo: SC117/Qwen4-35B-A3B-abliterated-UD-GGUF, rev f0341d188c5a9b7b1189705216afc071a94646c7
-- Variant: UD-Q4_K_M, 2 shards (23,664,328,800 + 11,520,258,240 = 35.18 GB)
-  - 00001 sha256 93808e18f16e4b34ed3a40d016f1eaa4464e520ccc4b247cba1d842d71137f4a
-  - 00002 sha256 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
-- Layout: `$LMX_MODELS/qwen4-35b-a3b/sc117-ud-q4_k_m/*.gguf`, turbo: `$LMX_MODELS/qwen4-35b-a3b/turbo/{config.json,model.safetensors}`
+- Repo: SC117/Qwen4-35B-A3B-abliterated-UD-GGUF, rev bcecd41730a26cb047d276ed1597d60eeeff0214
+- Variant: **UD-IQ4_XS** (chosen for max resident experts in VRAM: body 2.46 GB vs 2.72 of Q3_K_XL -> ~835 vs ~735 slots on 2060; quality top-1 91.83/KLD 0.0532 vs 91.39/0.0569), 2 shards:
+  - 00001: Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf, 20,516,282,464 B, sha256 7cfc30e5159a67346061c2084cf4e65f068b2b0ad17c12f255903767acdf317f
+  - 00002: Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00002-of-00002.gguf, 11,520,258,240 B, sha256 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
+- Layout: `$LMX_MODELS/qwen4-35b-a3b/sc117-ud-iq4_xs/*.gguf`, turbo: `$LMX_MODELS/qwen4-35b-a3b/turbo/{config.json,model.safetensors}`
   (LMX_MODELS default `~/.local/share/LocalMaxxer/models`; turbo 790 MB from RadixArk/Qwen4-35B-A3B-Dflash2 rev 162f0a55...)
+- Previous SC117 UD-Q4_K_M (35.18 GB, heavier dynamic ~5.1 bpw experts, 494 slots at 512k ctx on 2060) deleted.
+- Quant scan (GGUF headers, uncensored SC117): IQ2_XS 24.52 total / experts 10.18 / body 2.32 / slot 0.99 MB;
+  Q2_K_XL 27.68 / 13.27 / 2.39 / 1.30; IQ3_XXS 28.82 / 14.36 / 2.44 / 1.40; IQ3_S 29.89 / 15.52 / 2.35 / 1.52;
+  Q3_K_XL 30.88 / 16.14 / 2.72 / 1.58; **IQ4_XS 32.04 / 17.45 / 2.46 / 1.70**; Q4_K_M 35.18 / 20.15 / 2.91 / 1.97;
+  Q4_K_XL 36.62 / 21.39 / 3.10 / 2.09. All types supported by engine.
+- Happ (VPN) turned off during download (paid traffic).
 
 ## Qwen 4 arch facts (from gguf inspect)
 - arch `qwen4exp`, 40 blocks: 30 Gated DeltaNet (recurrent, constant state) + **10 QSA full-attention layers** (every 4th: 3,7,...,39).
@@ -73,15 +79,76 @@
 - [x] 512K prealloc test (LMX_KV_PREALLOC=524288): 3230 host pages (~5.7 GB) allocated, generation works: VRAM 5.27 GB, 490 slots, budget 5.51 GB
 - [x] API: /health, /v1/models, chat completions (SSE + non-stream usage), tool_calls OK (get_weather -> {"city":"Paris"})
 - [x] prefix reuse across turns: req2 17.8 tok/s (206 tokens prompt reused), req3 13.1 tok/s
-- [x] --variant <dir> added to api; run-api.sh default PORT=8789, variant sc117-ud-q4_k_m
+- [x] --variant <dir> added to api; run-api.sh default PORT=8789, variant sc117-ud-iq4_xs
+- [x] swapped Q4_K_M -> UD-IQ4_XS (32.03 GB): same PPL text, ctx 4096, host-KV: ppl 9.4782 / top-1 50.5% (was 9.5883 / 50.0%), 821 slots (was 680), decode forward 53.6 ms (GPU wait 37.9, CPU experts 5.8, other 9.5), hit 69%, full 10240 experts warmed in RAM (10.5 s)
+- [x] API ctx 524288 (margin 400): 608 slots (was 494), short-context 18.5-19.2 tok/s vs 17.8; tool_calls OK
+- [x] API ctx 65536 (margin 200): 921 slots (+51%), but same ~18.0-18.4 tok/s -> not expert misses anymore, GPU wait dominates on 2060
 - [x] OpenCode provider `localmaxxer` added to ~/.config/opencode/opencode.jsonc (baseURL 127.0.0.1:8789/v1, ctx 524288, tools)
-- [ ] 3070: bench, turbo on, speed target 70+ agent (uncensored UD-Q4_K_M is heavier: experts avg ~5.1 bpw (down Q5_K/Q6_K 5.71, gate/up IQ4_XS/Q4_K/Q5_K 4.67), attn Q8_0/Q5_K 8.23 → 20.2 GB experts + ~3 GB body; slower than official Q4_K_M)
+- [x] Turbo on 2060: drafter loads (790 MB BF16 -> Q8 + 254 MB codebooks); engine reserves mtp_extra = 520 MB + state*7.
+  At ctx 512k margin 400 -> only 12 slots; margin 200 -> 134 slots; ctx 64k margin 200 -> 324 slots.
+  IMPORTANT: API sets params.no_tools=true; runtime disables drafter when no_tools (`has_df && !params.no_tools`),
+  so plain chat (no tools in request) does NOT speculate. With tools (OpenCode always sends tools) client_params()
+  sets no_tools=false and Turbo spec decode is active.
+  Bench with 2 tools, temp 0, 2060 (tok/s): no-turbo 64k/m200 (920 slots): 15.5 new-short / 19.5 repeat / 17.5 long;
+  turbo 64k/m200 (324 slots): 16.8 / 29.5 / 20.3; turbo 512k/m200 (134 slots): 22.2 / 29.6 / 20.2; tool-call warm ~1.5 s.
+  Decision: keep 512K + Turbo + LMX_MARGIN_MB=200 (run-api.sh defaults), do not set LMX_NOTURBO.
+- [ ] 3070: bench, turbo on, speed target 70+ agent. IQ4_XS: experts 17.45 GB (slot 1.70 MB, 587 slots/GB) + body 2.46 GB; on 8 GB expect ~1500-1600 slots at 512k, bandwidth x1.7, Turbo fits
 - [ ] if 3070 speed < 70: try SC117 UD-IQ4_XS (32.0 GB) or Abiray i1-Q4_K_M (36.0 GB) — knownBuilds in PR #60
 - [ ] iGPU BIOS + monitor on motherboard when 3070 arrives
+
+## Implemented: max-speed Turbo stack (2026-12-29)
+- `LMX_DVOCAB` now defaults to full target vocab (248320) instead of 65536 (`gmodel.rs attach_drafter`).
+  CLI check 2060, code prompt: 6.30 -> 7.45 tokens/verify, draft 5.4 -> 8.8 ms.
+- Drafter variants downloaded to `models/qwen4-35b-a3b/` (same 81 tensors/shapes, drop-in):
+  `turbo-dari` (dari-ai/Qwen4-35B-A3B-DFlash2-Agent), `turbo-universal` (KyokoTanaami/Universal-Qwen4-35B-A3B-DFlash2),
+  `turbo-inco` (incoai/Qwen4-35B-A3B-DFlash2); original RadixArk stays in `turbo`.
+  `LMX_DRAFTER=<dir-name>` selects one; `run-api.sh` auto-picks `turbo-universal` -> `turbo-dari` -> `turbo`.
+- API test (2060, ctx 524288, margin 200, tools, temp 0):
+  | drafter | code tok/s | explain tok/s | agent tok/s | copy tok/s | tool tok/s | spec tokens/verify |
+  | universal | 21.0 (240t) | 17.6 | 8.6 | 13.8 | 6.3 | 5.78 / 2.50 / 5.00 / 8.00 / 8.00 |
+  | dari | 20.3 (228t) | 17.0 | 8.5 | 13.2 | 6.0 | 6.31 / 2.74 / 4.86 / 8.00 / 8.00 |
+  | inco | 18.3 (242t) | 15.9 | 8.3 | 12.0 | 6.1 | 5.71 / 2.30 / 3.44 / 4.00 / 3.33 |
+  | radixark (base) | 19.8 (243t) | 18.7 | 7.8 | 11.0 | 5.5 | 5.71 / 2.97 / 3.30 / 1.33 / 2.67 |
+  Winner overall: turbo-universal (fastest tok/s in all 5 scenarios; dari close second; inco modest).
+- VRAM reserve in `mtp_extra` lowered 520 -> 420 MB (measured drafter ~384 MB with full vocab).
+  At budget 5.59 GB / 512k / margin 200: 196 slots (was 135); at budget ~5.48: 135 slots.
+- `LMX_SPEC_STATS=1`: logs `spec stats: N verifies, T tokens (X/verify); copy ...` per API request.
+- API tool-call copy-ahead: implemented opt-in `LMX_COPY=1` (api.rs sets copy_ahead when client tools present).
+  Measured with universal: neutral/slightly slower (copy_call 6.55s vs 6.18s; tool 3.82s both) because DFlash2 already
+  accepts 8/verify there; with base drafter it helped a lot (copy scenario 78 tokens from copy). Default = off.
+- Final smoke (defaults, universal, 512k, m200): get_weather tool_call OK; write_file copy from prompt exact (91 tokens,
+  6.5s, content 339 chars match); stream SSE OK; 35 GB disk free.
 
 ## Notes
 - Ports 8787 (node limitesd.mjs) and 8788 (python3) are busy on this box -> use 8789.
 - Freed before model tests (user approved): 80 leaked OpenCode MCP server procs (~2.5 GB), Chrome (~1.1 GB + 160 MB VRAM), Sunshine (restarted itself via launcher).
-- 2060 6 GB: no room for Turbo drafter (mtp_extra ~1 GB), use LMX_NOTURBO=1; on 3070 leave Turbo on.
+- 2060 6 GB: Turbo fits with LMX_MARGIN_MB=200 (134 slots at 512K); do not set LMX_NOTURBO.
+
+## Turbo (DFlash2) research notes (2026-12-29)
+- Drafter: RadixArk/Qwen4-35B-A3B-Dflash2, 395M params, 5 causal GQA layers (h=2048, 16q/2kv, hd=128, SWA 2048),
+  taps of target layers [19,23,27,31,35], block 8 (anchor + 7 MASK), two-tap dynamic convs, candidate selector rank 256 / top-16
+  with 2 codebooks [248320,256] BF16 (254 MB, read from host mmap, not VRAM). Engine load quantizes 2D weights to Q8 (~270 MB VRAM) + ring KV 42 MB.
+  Engine reserve: mtp_extra = 520 MB + state_bytes*DF_CK(7) (~945 MB on Qwen4) = ~1.46 GB; this dominates VRAM cost on 2060, not the drafter.
+- CLI acceptance on 2060 (LMX_TURBO=<turbo dir>, code prompt, greedy, ctx 4096, margin 200, 349 slots):
+  LMX_DVOCAB=65536 (default): 6.30 tokens/verify over 20 drafts, draft 5.4 ms; LMX_DVOCAB=248320 (full target head):
+  7.45 tokens/verify (hist 15/20 = all 7 drafts accepted), draft 8.8 ms. Default dv=65536 truncates draft output head to
+  first 65536 of 248320 token ids -> loses ~18% acceptance; full vocab is a cheap win.
+- Lossless: greedy exact via argmax verify; sampling uses rejection sampling (p/q ratio + residual) in runtime.rs spec_once -> output = target distribution.
+- Drop-in better drafters for Qwen4 (same arch/tensors):
+  - dari-ai/Qwen4-35B-A3B-DFlash2-Agent (agent/tool/code fine-tune; accepted/round over 7 drafts: agents 5.58 vs 3.41 published,
+    tool calls 5.25 vs 3.20, edits 5.91 vs 5.79, code 4.44 vs 4.39, chat 2.79 vs 2.73).
+  - KyokoTanaami/Universal-Qwen4-35B-A3B-DFlash2 (from Dari drafter, trained 43 min on 1x H100 ~ $2.89; +10.4% EAL_T8 T=1.0,
+    +12.4% greedy over Dari; SpecForge recipe; Q4_0 fake-quant QAT).
+  - incoai/Qwen4-35B-A3B-DFlash2 (long-context fine-tune of RadixArk).
+  - GGUF quantized DFlash2 for Qwen4: gufo-org/Qwen4-35B-A3B-DFlash2-GGUF (BF16, Q4_K_M), ponzles (NVFP4/MXFP4), SuperLogic (Q4_0 sel4 pack).
+- Research: DFlash (arXiv 2602.06036, ICML 2026, z-lab/dflash), DFlash2 (inco.ai blog 2026), SpecForge (sgl-project/SpecForge),
+  tree drafting DDTree 2604.12989 / Bastion 2605.29727 / DForkTree 2611.12356 / Pando 2611.32269,
+  semi-AR heads DSpark 2607.05147 / Wavefront 2611.31638 / DSpruce 2612.25909 / CPA 2611.31112,
+  copy/grammar hybrids CoPyro 2611.27217 / DraftBridge 2612.23924 / Hybrid Spark 2611.05611 / Grammar-as-a-Drafter 2611.28349,
+  DMTP 2611.37561 (native MTP first token + DFlash; Qwen4 MTP layer 40 = 0.594 GB in our GGUF, currently unused),
+  smaller drafters NarrowSpec 2611.23835 (half/quarter hidden width), drafter quant OPQSpec 2612.16478 / ML-SpecQD 2503.13565 /
+  Quantize the Target Quantize the Drafter 2607.04244, long context Far Not Just Long 2612.03576 / LEND 2612.45079 / DSparse 2612.45354 /
+  DFly2 2611.34776 / LinearSpec 2612.02985, overlap HeadStart 2612.06227 / FuseSpec 2612.37709 / SoloSpec 2612.23239,
+  training Draft-OPD 2605.29343 / SpecOPD 2611.02846 / AdaFlash 2607.19223 / BV Loss 2609.34832 / D-PAL 2610.28355.
 - API streaming holds short answers (HOLD=72 tokens) -> short replies arrive at the end; non-stream has usage.
 - LMX_KV_PREALLOC is a test knob only (re-runs ensure_kv on every new session); do not use in production.

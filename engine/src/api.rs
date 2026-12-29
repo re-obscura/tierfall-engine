@@ -761,6 +761,10 @@ fn begin(id: &str, model: &str, max_tokens: usize, deep: bool, (temp, top_p): (O
     if let Some(t) = tools {
         params.client_tools = Some(t.lines);
         reply.schemas = t.schemas;
+        // Opt-in n-gram copy-ahead inside tool calls (helps weak/no drafters, neutral with DFlash2).
+        if std::env::var("LMX_COPY").is_ok() {
+            params.copy_ahead = true;
+        }
     }
     (params, reply)
 }

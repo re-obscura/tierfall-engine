@@ -6,15 +6,24 @@
 #   PORT=8789        listen port (8787 is taken by limitesd on this box)
 #   CTX=524288       context window (host-KV memory grows with real context use)
 #   LMX_KV_HOST=1    KV pages in host RAM (512K on 8 GB VRAM); 0/unset = stock behaviour
-#   LMX_NOTURBO=1    disable the Turbo drafter (needed on 6 GB RTX 2060; leave unset on 3070)
-#   LMX_MARGIN_MB=400  VRAM safety margin (default 800)
+#   LMX_NOTURBO=1    disable the Turbo drafter (do NOT set: Turbo works on 2060 at 512K with margin 200)
+#   LMX_DRAFTER=...  drafter dir under models/<model>/ (default: auto turbo-universal -> turbo-dari -> turbo)
+#   LMX_DVOCAB=N     drafter head rows (default: full target vocab 248320; 65536 loses ~18% acceptance)
+#   LMX_MARGIN_MB=200  VRAM safety margin (engine default 800; 200 lets Turbo fit at 512K on 2060: ~196 slots)
+#   LMX_COPY=1       n-gram copy-ahead drafts inside API tool calls (off: neutral with DFlash2, helps without drafter)
+#   LMX_SPEC_STATS=1 log spec acceptance stats per API request
 #   LMX_KV_PREALLOC=N  test only: allocate host KV for N tokens at every session start
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 export LMX_MODELS="${LMX_MODELS:-$HOME/.local/share/LocalMaxxer/models}"
 export LMX_KV_HOST="${LMX_KV_HOST:-1}"
-export LMX_MARGIN_MB="${LMX_MARGIN_MB:-400}"
+export LMX_MARGIN_MB="${LMX_MARGIN_MB:-200}"
 PORT="${PORT:-8789}"
 CTX="${CTX:-524288}"
 MODEL="${MODEL:-qwen4-35b-a3b}"
-exec "$HERE/engine/target/release/lmx-engine" api --port "$PORT" --model "$MODEL" --variant "${VARIANT:-sc117-ud-q4_k_m}" --context "$CTX" --idle-mins 0 "$@"
+if [ -z "${LMX_DRAFTER:-}" ] && [ -z "${LMX_NOTURBO:-}" ]; then
+  for d in turbo-universal turbo-dari turbo; do
+    if [ -f "$LMX_MODELS/$MODEL/$d/model.safetensors" ]; then export LMX_DRAFTER="$d"; break; fi
+  done
+fi
+exec "$HERE/engine/target/release/lmx-engine" api --port "$PORT" --model "$MODEL" --variant "${VARIANT:-sc117-ud-iq4_xs}" --context "$CTX" --idle-mins 0 "$@"
