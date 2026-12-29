@@ -87,6 +87,10 @@ void main() {
     uint sub = gl_SubgroupID % spg;
     uint vc = p.cols >> 2;
     uint nsub = p.cols >> 5;
+    uint cb0 = p.grid.v[GKV];
+    uint cb1 = p.grid.v[GKV + 1u];
+    uint cb2 = p.grid.v[GKV + 2u];
+    uint cb3 = p.grid.v[GKV + 3u];
     float ag0 = 0.0;
     float ag1 = 0.0;
     float ag2 = 0.0;
@@ -116,8 +120,8 @@ void main() {
             }
             if (live) {
                 uint k0 = lane << 5;
-                dec8r(gw, p.grid, p.kind, p.cols, r, k0, part, vg);
-                dec8r(uw, p.grid, p.kind, p.cols, r, k0, part, vu);
+                dec8rcb(gw, p.grid, p.kind, p.cols, r, k0, part, cb0, cb1, cb2, cb3, vg);
+                dec8rcb(uw, p.grid, p.kind, p.cols, r, k0, part, cb0, cb1, cb2, cb3, vu);
             }
             uint nv = pc * pic;
             for (uint i = tid; i < nv; i += 512u) {
@@ -161,8 +165,8 @@ void main() {
                 for (uint part = 0u; part < 4u; part++) {
                     float vg[8];
                     float vu[8];
-                    dec8r(gw, p.grid, p.kind, p.cols, r, k0, part, vg);
-                    dec8r(uw, p.grid, p.kind, p.cols, r, k0, part, vu);
+                    dec8rcb(gw, p.grid, p.kind, p.cols, r, k0, part, cb0, cb1, cb2, cb3, vg);
+                    dec8rcb(uw, p.grid, p.kind, p.cols, r, k0, part, cb0, cb1, cb2, cb3, vu);
                     uint jv = jj * 8u + part * 2u;
                     TOKV(0, xv0, ag0, au0)
                     TOKV(1, xv1, ag1, au1)

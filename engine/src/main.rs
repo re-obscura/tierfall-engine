@@ -995,6 +995,9 @@ fn generate_cli(path: &str, msg: &str, max_new: usize, effort: &str) -> Result<(
             drop(step);
             let (g, sess) = (gm.as_mut().unwrap(), gs.as_mut().unwrap());
             g.take_stats(ids.len());
+            if let Some(r) = g.g.prof_report() {
+                eprintln!("prefill {r}");
+            }
             let first = logits.take().ok_or("no logits")?;
             let (k, tries, acc) = turbo_decode(g, sess, &tok, &stops, first, max_new, tb_sel, &mut dec, &mut out)?;
             n = k;

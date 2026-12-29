@@ -182,3 +182,13 @@
   expert kernels use exact FP32 dequant+dot (slow, for A/B). Without EXACT, CPU experts use Q8K (per-256) x quantization while
   GPU experts use FP32 x; mixing CPU/GPU experts (cache misses/streamed) changes routing and text for same prompt
   (KL seq vs batched 0.017 at 166 tok; 0.0002 with EXACT). Future quality item: align CPU expert activation precision with GPU.
+- IQ4_XS codebook lookup in registers: `dec8rcb`/`dec9r` in dec8r.glsl load the 16-byte GKV table once per thread
+  (`c0..c3`) instead of 8 global grid loads per weight; used in `moen_gu` and `moe_gu`. Bit-identical logits
+  (`max|diff| = 0` on 166-token prompt). Clean decode profile (ctx 4096, 638 slots, 5 verify passes, 27 tokens):
+  `moen_gu` 158.2 -> 140.7 ms, decode GPU busy 481.7 -> 462.5 ms, forward 28.3 -> 27.9 ms/token. GPU decode breakdown
+  now: moen_gu+down 224 ms (48%), dense mvi/mvb kernels ~170 ms (37%), gdn/copy/q8rows/rmsnorm/etc ~70 ms.
+  (LMX_PROF now drains profiler totals after prefill in LMX_TSPEC mode and prints a `prefill GPU busy` block.)
+- Final API 5-scenario (2060, 512K/m200, 423 slots, IQ4_XS, Universal, greedy, 3 tools):
+  code **30.1** tok/s (238 tok), explain **24.3** (350), copy **18.7** (91), tool 7.6-10.2 (output 25-36 tok),
+  agent 9.4-10.5 (output 39-42 tok; prompt 442 tok prefill dominates). Baseline before this tuning pass: code 24.4,
+  explain 20.9, copy 16.7. Smoke/get_weather/copy/stream and 52 tests pass.

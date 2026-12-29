@@ -43,6 +43,10 @@ void main() {
     bool has_x = lr < pc;
     uint xrow = has_x ? p.pairs.v[ps + lr] : 0u;
     float v[8];
+    uint cb0 = p.grid.v[GKV];
+    uint cb1 = p.grid.v[GKV + 1u];
+    uint cb2 = p.grid.v[GKV + 2u];
+    uint cb3 = p.grid.v[GKV + 3u];
 
     if (pc <= 32u) {
         uint tr = tid & 31u;
@@ -53,9 +57,9 @@ void main() {
         float auB0 = 0.0, auB1 = 0.0, auB2 = 0.0, auB3 = 0.0;
         for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
             if (wrow < p.rows) {
-                dec8r(gw, p.grid, p.kind, p.cols, wrow, k0, part, v);
+                dec8rcb(gw, p.grid, p.kind, p.cols, wrow, k0, part, cb0, cb1, cb2, cb3, v);
                 [[unroll]] for (uint e = 0u; e < 8u; e++) wg_s[(part * 8u + e) * 65u + lr] = v[e];
-                dec8r(uw, p.grid, p.kind, p.cols, wrow, k0, part, v);
+                dec8rcb(uw, p.grid, p.kind, p.cols, wrow, k0, part, cb0, cb1, cb2, cb3, v);
                 [[unroll]] for (uint e = 0u; e < 8u; e++) wu_s[(part * 8u + e) * 65u + lr] = v[e];
             } else {
                 [[unroll]] for (uint e = 0u; e < 8u; e++) {
@@ -187,9 +191,9 @@ void main() {
         }
         for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
             if (wrow < p.rows) {
-                dec8r(gw, p.grid, p.kind, p.cols, wrow, k0, part, v);
+                dec8rcb(gw, p.grid, p.kind, p.cols, wrow, k0, part, cb0, cb1, cb2, cb3, v);
                 [[unroll]] for (uint e = 0u; e < 8u; e++) wg_s[(part * 8u + e) * 65u + lr] = v[e];
-                dec8r(uw, p.grid, p.kind, p.cols, wrow, k0, part, v);
+                dec8rcb(uw, p.grid, p.kind, p.cols, wrow, k0, part, cb0, cb1, cb2, cb3, v);
                 [[unroll]] for (uint e = 0u; e < 8u; e++) wu_s[(part * 8u + e) * 65u + lr] = v[e];
             } else {
                 [[unroll]] for (uint e = 0u; e < 8u; e++) {

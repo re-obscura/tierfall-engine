@@ -266,3 +266,51 @@ void dec8r(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
     v[6] = db * s8(grid.v[GKV + (n6 >> 2)], n6 & 3u);
     v[7] = db * s8(grid.v[GKV + (n7 >> 2)], n7 & 3u);
 }
+
+float cb9v(uint n, uint c0, uint c1, uint c2, uint c3) {
+    uint w = n < 4u ? c0 : (n < 8u ? c1 : (n < 12u ? c2 : c3));
+    return float(int(w << (24u - 8u * (n & 3u))) >> 24);
+}
+
+void dec9r(U32 w, uint cols, uint row, uint k0, uint part,
+           uint c0, uint c1, uint c2, uint c3, out float v[8]) {
+    uint j = k0 >> 5;
+    uint bsz = 136u;
+    uint blk = row * ((cols >> 8) * bsz) + (j >> 3) * bsz;
+    uint ib = j & 7u;
+    uint l = part;
+    float d = unpackHalf2x16(rh(w, blk)).x;
+    uint shv = rh(w, blk + 2u);
+    uint sl = rb(w, blk + 4u + ib / 2u);
+    uint ls = ((sl >> (4u * (ib & 1u))) & 15u) | (((shv >> (2u * ib)) & 3u) << 4);
+    float db = d * float(int(ls) - 32);
+    uint qb = blk + 8u + 16u * ib + 8u * (l & 1u);
+    uint shift = l < 2u ? 0u : 4u;
+    uint a = rw(w, qb);
+    uint b = rw(w, qb + 4u);
+    uint n0 = (a >> shift) & 15u;
+    uint n1 = (a >> (8u + shift)) & 15u;
+    uint n2 = (a >> (16u + shift)) & 15u;
+    uint n3 = (a >> (24u + shift)) & 15u;
+    uint n4 = (b >> shift) & 15u;
+    uint n5 = (b >> (8u + shift)) & 15u;
+    uint n6 = (b >> (16u + shift)) & 15u;
+    uint n7 = (b >> (24u + shift)) & 15u;
+    v[0] = db * cb9v(n0, c0, c1, c2, c3);
+    v[1] = db * cb9v(n1, c0, c1, c2, c3);
+    v[2] = db * cb9v(n2, c0, c1, c2, c3);
+    v[3] = db * cb9v(n3, c0, c1, c2, c3);
+    v[4] = db * cb9v(n4, c0, c1, c2, c3);
+    v[5] = db * cb9v(n5, c0, c1, c2, c3);
+    v[6] = db * cb9v(n6, c0, c1, c2, c3);
+    v[7] = db * cb9v(n7, c0, c1, c2, c3);
+}
+
+void dec8rcb(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part,
+             uint c0, uint c1, uint c2, uint c3, out float v[8]) {
+    if (kind == 9u) {
+        dec9r(w, cols, row, k0, part, c0, c1, c2, c3, v);
+        return;
+    }
+    dec8r(w, grid, kind, cols, row, k0, part, v);
+}
