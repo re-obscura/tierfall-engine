@@ -295,3 +295,13 @@
     unless a fast host coherent mailbox becomes available. All ZS debug shader/Rust edits reverted.
 - `Push` switched from `Vec<u8>` to a 128-byte inline stack buffer (no heap alloc per GPU dispatch, ~140k/request).
   Smoke PASS, tests 53/53.
+- **Hot-path cold-expert prefetch bug (big CLI win).**
+  - `moe_batch` ran `madvise(MADV_WILLNEED)` on every missed expert on every layer while `cold > 0`; initial
+    `cold = 400` meant the first 400 layer calls kept that path active even after the RAM warm-up had all experts in
+    page cache. Measured via phase timers: `build` (table/group construction + prefetch) was 2.38 ms/token in CLI
+    decode (n=6.75 verify), forward 14.8 ms/token, 62.8 tok/s.
+  - Set initial `cold = 0`; `mark_cold` now arms a short `cold = 16` window only if a layer is genuinely slow
+    (`dt > 0.4 ms/expert`; warm is ~0.06 ms/expert, cold NVMe page-fault is ~0.5+ ms/expert).
+  - CLI 27-token greedy (`LMX_TSPEC=1`, 512K/m200, universal): **62.8 -> 71.5-74.4 tok/s**, output IDENT,
+    `build` 2.39 -> 0.02 ms/token, forward 14.8 -> ~11.7 ms/token. `prefbench` agent cold suffix 0.551 -> 0.534 s
+    median. Smoke PASS; tests 53/53.

@@ -803,7 +803,7 @@ impl GpuModel {
             kv_vg,
             counts: vec![0.0; c.n_layer * c.n_expert],
             warm_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            cold: 400,
+            cold: 0,
             exp_sizes,
             exp_kind,
             moe_x: Vec::new(),
@@ -2850,8 +2850,8 @@ impl GpuModel {
         if experts == 0 {
             return;
         }
-        if dt > 0.004 * experts as f64 {
-            self.cold = 400;
+        if dt > 0.0004 * experts as f64 {
+            self.cold = 16;
         } else {
             self.cold = self.cold.saturating_sub(1);
         }
