@@ -1,0 +1,61 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Plan { uint v[]; };
+
+layout(push_constant) uniform P {
+    Plan plan;
+    uint mode;
+    uint k;
+    uint n;
+} p;
+
+U32 ptr(uint lo, uint hi) {
+    return U32(uvec2(lo, hi));
+}
+
+void main() {
+    uint seg = gl_WorkGroupID.x;
+    if (seg >= p.n) return;
+    uint o = seg * 16u;
+    uint slo = p.plan.v[o + 0u], shi = p.plan.v[o + 1u];
+    uint glo = p.plan.v[o + 2u], ghi = p.plan.v[o + 3u];
+    uint nlo = p.plan.v[o + 4u], nhi = p.plan.v[o + 5u];
+    uint blo = p.plan.v[o + 6u], bhi = p.plan.v[o + 7u];
+    uint clo = p.plan.v[o + 8u], chi = p.plan.v[o + 9u];
+    uint tlo = p.plan.v[o + 10u], thi = p.plan.v[o + 11u];
+    uint size = p.plan.v[o + 12u];
+    uint words = size >> 2u;
+    U32 src;
+    U32 dst;
+    uint m = p.mode;
+    uint alo = slo, ahi = shi, dlo = slo, dhi = shi;
+    if (m == 0u) { alo = slo; ahi = shi; dlo = glo; dhi = ghi; }
+    else if (m == 1u) {
+        uint off = p.k * size;
+        alo = clo + off; ahi = chi + (alo < clo ? 1u : 0u); dlo = slo; dhi = shi;
+    }
+    else if (m == 2u) { alo = slo; ahi = shi; dlo = nlo; dhi = nhi; }
+    else if (m == 3u) { alo = nlo; ahi = nhi; dlo = slo; dhi = shi; }
+    else if (m == 4u) { alo = slo; ahi = shi; dlo = blo; dhi = bhi; }
+    else if (m == 5u) { alo = blo; ahi = bhi; dlo = slo; dhi = shi; }
+    else if (m == 6u) { alo = slo; ahi = shi; dlo = tlo; dhi = thi; }
+    else if (m == 7u) { alo = tlo; ahi = thi; dlo = slo; dhi = shi; }
+    else { alo = glo; ahi = ghi; dlo = slo; dhi = shi; }
+    src = U32(uvec2(alo, ahi));
+    dst = U32(uvec2(dlo, dhi));
+    uint nv = size >> 4u;
+    V4 s4 = V4(uvec2(alo, ahi));
+    V4 d4 = V4(uvec2(dlo, dhi));
+    for (uint i = gl_LocalInvocationID.x; i < nv; i += 256u) {
+        d4.v[i] = s4.v[i];
+    }
+    for (uint i = (nv << 2u) + gl_LocalInvocationID.x; i < words; i += 256u) {
+        dst.v[i] = src.v[i];
+    }
+}

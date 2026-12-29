@@ -326,6 +326,7 @@ impl Gpu {
             ("dmax", DMAX),
             ("attn_gqa", ATTN_GQA),
             ("attn_gqa_g", ATTN_GQA_G),
+            ("copy_plan", COPY_PLAN),
             ("moen_gu", MOEN_GU),
             ("moen_down", MOEN_DOWN),
             ("moen_down_k3", MOEN_DOWN_K3),
@@ -572,6 +573,19 @@ impl Gpu {
         Ok(out)
     }
 
+    pub fn addr_of(&self, buf: vk::Buffer) -> u64 {
+        unsafe { self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) }
+    }
+
+    pub fn copy_plan(&mut self, plan: u64, mode: u32, k: u32, n: u32) {
+        if n == 0 {
+            return;
+        }
+        let p = Push::new().addr(plan).u32(mode).u32(k).u32(n);
+        self.dispatch("copy_plan", &p, n);
+        self.barrier();
+    }
+
     pub fn copy(&mut self, src: vk::Buffer, src_off: u64, dst: vk::Buffer, dst_off: u64, size: u64) {
         self.begin();
         unsafe {
@@ -580,12 +594,19 @@ impl Gpu {
         self.stamp("copy");
     }
 
-    pub fn update_u32(&mut self, dst: vk::Buffer, off: u64, data: &[u32]) {
+    pub fn update_bytes(&mut self, dst: vk::Buffer, off: u64, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         self.begin();
-        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
         for (i, chunk) in bytes.chunks(65536).enumerate() {
             unsafe { self.dev.cmd_update_buffer(self.cmd, dst, off + (i * 65536) as u64, chunk) };
         }
+    }
+
+    pub fn update_u32(&mut self, dst: vk::Buffer, off: u64, data: &[u32]) {
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+        self.update_bytes(dst, off, bytes);
     }
 
     pub fn fill_u32(&mut self, dst: vk::Buffer, size: u64, value: u32) {

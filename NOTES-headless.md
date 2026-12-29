@@ -249,3 +249,13 @@
   (previously repeated 4-token passes, re-decoding weights). CPU expert bench (`LMX_EXPBENCH=13x20 LMX_EXPBENCH_K=13`)
   3.30 -> 2.75 ms/layer (~20%); k=6 0.94 ms for 14 experts. Decode k=1-2 is memory-bound and unchanged. Dev knobs:
   `LMX_EXPBENCH_K`, `LMX_DECSTATS`, `LMX_LATE_SHARE`, `LMX_LATE_CAP`, `LMX_LAG`, `LMX_SWAPMOST`, `LMX_SHARE` (defaults unchanged).
+- **Batched state copies + transfer-command tables + top-k routing.**
+  - `copy_plan.comp` copies all 71 snapshot/guard/trail states in one dispatch (mode 0..8) instead of 71 `vkCmdCopyBuffer`
+    calls per rollback/snapshot/restore; CLI ZS output IDENT, decode `copy` time 14.1 -> 8.6 ms (856 -> 456 calls) per 27 tokens.
+  - `moe_batch` / `experts_gpu` / `moe_single` now send routing tables and CPU-expert outputs with `vkCmdUpdateBuffer`
+    (`update_u32` / `update_bytes`) instead of writing host BAR buffers and copying them to VRAM; output IDENT (CLI ZS & no-ZS),
+    removes ~400 tiny copies and the 90 KB meta copy per layer-half on prefill.
+  - `Model::route_biased` selects top-k with an insertion top-k over exact (score desc, index asc) order instead of sorting all
+    256 experts with Vec allocations; bit-identical selection/weights, unit test `top_k_matches_full_sort`.
+  API phase (512K/m200): code 51.9 -> 60.7 tok/s, explain 41.6 -> 46.4, agent 30.1 -> 33.3, copy 46.2 -> 51.0; smoke PASS;
+  tests 53/53.

@@ -138,6 +138,8 @@ pub struct GpuModel {
     mla_cache: Vec<Option<B>>,
     lscale: Vec<f32>,
     stream: Option<(u64, vk::Buffer, *mut u8)>,
+    copy_plan: u64,
+    copy_n: u32,
     stream_cap: usize,
     streamed: u64,
     kv_pt: usize,
@@ -858,6 +860,8 @@ impl GpuModel {
             mla_cache,
             lscale,
             stream,
+            copy_plan: 0,
+            copy_n: 0,
             stream_cap,
             streamed: 0,
         };
@@ -942,6 +946,7 @@ impl GpuModel {
             let stream = if gm.stream.is_some() { Some(gm.g.host_buffer(gm.stream_cap as u64)?) } else { None };
             gm.bank = Some(Bank { sc: full, hin: bh, hout: bo, stream });
         }
+        gm.build_copy_plan()?;
         gm.reset()?;
         Ok(gm)
     }
@@ -1064,30 +1069,61 @@ impl GpuModel {
         self.g.submit_wait()
     }
 
+    fn build_copy_plan(&mut self) -> Result<(), String> {
+        let n = self.state_bytes.len();
+        let mut bytes: Vec<u32> = Vec::with_capacity(n * 16);
+        let push_addr = |v: &mut Vec<u32>, a: u64| {
+            v.push(a as u32);
+            v.push((a >> 32) as u32);
+        };
+        for i in 0..n {
+            let (buf, size) = self.state_bytes[i];
+            let sa = self.g.addr_of(buf);
+            let ga = self.zs.as_ref().and_then(|z| z.guard.get(i)).map(|b| self.g.addr_of(*b)).unwrap_or(0);
+            let na = self.snap_bufs.get(i).map(|b| self.g.addr_of(*b)).unwrap_or(0);
+            let ba = self.base_bufs.get(i).map(|b| self.g.addr_of(*b)).unwrap_or(0);
+            let ca = self.ck.get(&sa).map(|c| c.0.a).unwrap_or(0);
+            let ta = self.trail_bufs.get(i).map(|b| self.g.addr_of(*b)).unwrap_or(0);
+            push_addr(&mut bytes, sa);
+            push_addr(&mut bytes, ga);
+            push_addr(&mut bytes, na);
+            push_addr(&mut bytes, ba);
+            push_addr(&mut bytes, ca);
+            push_addr(&mut bytes, ta);
+            bytes.push(size as u32);
+            bytes.extend_from_slice(&[0, 0, 0]);
+        }
+        let raw: Vec<u8> = bytes.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (a, b) = self.g.buffer(raw.len().max(16) as u64)?;
+        self.g.upload(b, 0, &raw)?;
+        self.copy_plan = a;
+        self.copy_n = n as u32;
+        Ok(())
+    }
+
+    fn copy_states(&mut self, mode: u32, k: u32) -> Result<(), String> {
+        if self.copy_n == 0 || self.copy_plan == 0 {
+            return Err("no state copy plan".into());
+        }
+        self.g.copy_plan(self.copy_plan, mode, k, self.copy_n);
+        Ok(())
+    }
+
     pub fn snapshot_base(&mut self) -> Result<(), String> {
         self.g.barrier();
-        for i in 0..self.state_bytes.len() {
-            let (src, n) = self.state_bytes[i];
-            self.g.copy(src, 0, self.base_bufs[i], 0, n);
-        }
+        self.copy_states(4, 0)?;
         self.g.submit_wait()
     }
 
     pub fn restore_base(&mut self) -> Result<(), String> {
         self.g.barrier();
-        for i in 0..self.state_bytes.len() {
-            let (dst, n) = self.state_bytes[i];
-            self.g.copy(self.base_bufs[i], 0, dst, 0, n);
-        }
+        self.copy_states(5, 0)?;
         self.g.submit_wait()
     }
 
     pub fn restore(&mut self) -> Result<(), String> {
         self.g.barrier();
-        for i in 0..self.state_bytes.len() {
-            let (dst, n) = self.state_bytes[i];
-            self.g.copy(self.snap_bufs[i], 0, dst, 0, n);
-        }
+        self.copy_states(3, 0)?;
         self.g.submit_wait()
     }
 
@@ -1096,20 +1132,14 @@ impl GpuModel {
             return false;
         }
         self.g.barrier();
-        for i in 0..self.state_bytes.len() {
-            let (src, n) = self.state_bytes[i];
-            self.g.copy(src, 0, self.trail_bufs[i], 0, n);
-        }
+        let _ = self.copy_states(6, 0);
         self.g.barrier();
         true
     }
 
     pub fn follow_trail(&mut self) -> Result<(), String> {
         self.g.barrier();
-        for i in 0..self.state_bytes.len() {
-            let (dst, n) = self.state_bytes[i];
-            self.g.copy(self.trail_bufs[i], 0, dst, 0, n);
-        }
+        self.copy_states(7, 0)?;
         self.g.submit_wait()
     }
 
@@ -1648,8 +1678,7 @@ impl GpuModel {
             tab.extend_from_slice(&[ga as u32, (ga >> 32) as u32, ua as u32, (ua >> 32) as u32, da as u32, (da >> 32) as u32, ex, w.to_bits()]);
         }
         let ext = (self.ebias, self.act_mode(), (l * self.dm.ne) as u32);
-        self.put_host_u32(ho.meta, &tab);
-        self.g.copy(self.hin.1, (ho.meta * 4) as u64, meta.b, 0, (tab.len() * 4) as u64);
+        self.g.update_u32(meta.b, 0, &tab);
         self.g.barrier();
         let x = self.moe_x.get(l).copied().unwrap_or(false);
         let p = Push::new().addr(meta.a).addr(m).addr(hh.a).addr(meta.a).u32(h as u32).u32(ff as u32).u32(0).addr(self.grid).u32(kg).addr(ext.0).u32(ext.1).u32(ext.2);
@@ -1780,9 +1809,11 @@ impl GpuModel {
 
     pub fn rollback_to_first(&mut self, sess: &mut GSession, before: &GSession, first: u32) -> Result<(), String> {
         self.g.barrier();
-        let list: Vec<(vk::Buffer, vk::Buffer, u64)> = self.ck.values().map(|(ck, dst, size)| (ck.b, *dst, *size)).collect();
-        for (src, dst, size) in list {
-            self.g.copy(src, 0, dst, 0, size);
+        if !self.ck.is_empty() { self.copy_states(1, 0)?; } else {
+            let list: Vec<(vk::Buffer, vk::Buffer, u64)> = self.ck.values().map(|(ck, dst, size)| (ck.b, *dst, *size)).collect();
+            for (src, dst, size) in list {
+                self.g.copy(src, 0, dst, 0, size);
+            }
         }
         self.g.submit_wait()?;
         sess.pos = before.pos + 1;
@@ -1824,9 +1855,11 @@ impl GpuModel {
 
     pub fn rollback_to(&mut self, sess: &mut GSession, before: &GSession, toks: &[u32], k: usize) -> Result<(), String> {
         self.g.barrier();
-        let list: Vec<(vk::Buffer, vk::Buffer, u64)> = self.ck.values().map(|(ck, dst, size)| (ck.b, *dst, *size)).collect();
-        for (src, dst, size) in list {
-            self.g.copy(src, size * k as u64, dst, 0, size);
+        if !self.ck.is_empty() { self.copy_states(1, k as u32)?; } else {
+            let list: Vec<(vk::Buffer, vk::Buffer, u64)> = self.ck.values().map(|(ck, dst, size)| (ck.b, *dst, *size)).collect();
+            for (src, dst, size) in list {
+                self.g.copy(src, size * k as u64, dst, 0, size);
+            }
         }
         self.g.barrier();
         sess.pos = before.pos + k + 1;
@@ -2750,11 +2783,11 @@ impl GpuModel {
         let (m, meta, bh, yexp) = (self.s("m"), self.s("meta"), self.s("bh"), self.s("yexp"));
         let hb = self.hin.1;
         if items > 0 {
-            self.put_host_u32(ho.meta, &tab);
-            self.put_host_u32(ho.meta + ho.pairs, &pairs);
-            self.put_host(ho.meta + ho.pw, &pw);
-            self.put_host_u32(ho.meta + ho.tp, &tp);
-            self.g.copy(hb, (ho.meta * 4) as u64, meta.b, 0, (ho.meta_len * 4) as u64);
+            self.g.update_u32(meta.b, 0, &tab);
+            self.g.update_u32(meta.b, (ho.pairs * 4) as u64, &pairs);
+            let pw_bytes: &[u8] = unsafe { std::slice::from_raw_parts(pw.as_ptr() as *const u8, pw.len() * 4) };
+            self.g.update_bytes(meta.b, (ho.pw * 4) as u64, pw_bytes);
+            self.g.update_u32(meta.b, (ho.tp * 4) as u64, &tp);
             self.g.barrier();
             let int8 = self.g.dot8 && std::env::var("LMX_DOT8").is_ok() && n > 8 && kg == 3 && kd == 3 && dm.h % 256 == 0 && dm.ff % 256 == 0 && self.act_mode() != 1;
             if int8 {
@@ -2800,9 +2833,9 @@ impl GpuModel {
         let dt = t1.elapsed().as_secs_f64();
         self.t_experts += dt;
         self.mark_cold(dt, miss.len());
-        self.put_host(ho.routed, &routed);
         let (rt, sg, sh, y) = (self.s("routed"), self.s("sg"), self.s("sh"), self.s("y"));
-        self.g.copy(hb, (ho.routed * 4) as u64, rt.b, 0, (n * dm.h * 4) as u64);
+        let routed_bytes: &[u8] = unsafe { std::slice::from_raw_parts(routed.as_ptr() as *const u8, routed.len() * 4) };
+        self.g.update_bytes(rt.b, 0, routed_bytes);
         self.g.barrier();
         self.ew(rt.a, sg.a, sh.a, y.a, n * dm.h, 8, dm.h, 1.0);
         if items > 0 {
@@ -2867,9 +2900,9 @@ impl GpuModel {
             self.slow_calls += 1;
             self.t_slow += dt;
         }
-        self.put_host(ho.routed, &routed);
         let (rt, sg, sh, y) = (self.s("routed"), self.s("sg"), self.s("sh"), self.s("y"));
-        self.g.copy(self.hin.1, (ho.routed * 4) as u64, rt.b, 0, (dm.h * 4) as u64);
+        let routed_bytes: &[u8] = unsafe { std::slice::from_raw_parts(routed.as_ptr() as *const u8, routed.len() * 4) };
+        self.g.update_bytes(rt.b, 0, routed_bytes);
         self.g.barrier();
         self.ew(rt.a, sg.a, sh.a, y.a, dm.h, 8, dm.h, 1.0);
         if !hit_list.is_empty() {
@@ -3199,12 +3232,7 @@ impl GpuModel {
             }
         }
         if guarded {
-            let guard = self.zs.as_ref().map(|z| z.guard.clone()).unwrap_or_default();
-            for i in 0..self.state_bytes.len().min(guard.len()) {
-                let (src, size) = self.state_bytes[i];
-                self.g.copy(src, 0, guard[i], 0, size);
-            }
-            self.g.barrier();
+            self.copy_states(0, 0)?;
         }
         for l in 0..c.n_layer {
             let al = self.layer_pre(l, pos0, n);
@@ -3297,11 +3325,14 @@ impl GpuModel {
         if !guarded {
             return Err(LATE.into());
         }
-        let guard = z.guard.clone();
         self.g.barrier();
-        for i in 0..self.state_bytes.len().min(guard.len()) {
-            let (dst, size) = self.state_bytes[i];
-            self.g.copy(guard[i], 0, dst, 0, size);
+        if z.guard.len() >= self.state_bytes.len() {
+            self.copy_states(8, 0)?;
+        } else {
+            for i in 0..self.state_bytes.len().min(z.guard.len()) {
+                let (dst, size) = self.state_bytes[i];
+                self.g.copy(z.guard[i], 0, dst, 0, size);
+            }
         }
         self.g.submit_wait()?;
         sess.pos = before.0;

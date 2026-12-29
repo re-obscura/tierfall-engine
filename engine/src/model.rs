@@ -135,6 +135,42 @@ fn meta_arr_u64(g: &gguf::Gguf, key: &str) -> Vec<u64> {
     g.get(key).and_then(|v| v.as_arr()).map(|a| a.iter().filter_map(|x| x.as_u64()).collect()).unwrap_or_default()
 }
 
+
+#[inline]
+fn better_route(a: usize, sa: f32, b: usize, sb: f32) -> bool {
+    match sa.total_cmp(&sb) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Equal => a < b,
+        _ => false,
+    }
+}
+
+/// Select the best `k` indices by (score descending, index ascending) without sorting all scores.
+fn top_k_scores(n: usize, k: usize, skip: &[usize], score: impl Fn(usize) -> f32) -> Vec<usize> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let mut best: Vec<(usize, f32)> = Vec::with_capacity(k + 1);
+    for e in 0..n {
+        if skip.contains(&e) {
+            continue;
+        }
+        let s = score(e);
+        let mut pos = best.len();
+        if pos == k && !better_route(e, s, best[pos - 1].0, best[pos - 1].1) {
+            continue;
+        }
+        while pos > 0 && better_route(e, s, best[pos - 1].0, best[pos - 1].1) {
+            pos -= 1;
+        }
+        best.insert(pos, (e, s));
+        if best.len() > k {
+            best.pop();
+        }
+    }
+    best.into_iter().map(|(i, _)| i).collect()
+}
+
 impl Model {
     pub fn load(path: &Path, threads: usize) -> Result<Model, String> {
         let gm = gguf::Model::open(path)?;
@@ -474,15 +510,15 @@ impl Model {
         };
         let mx = score.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let mn = score.iter().cloned().fold(f32::INFINITY, f32::min);
-        let mut idx: Vec<usize> = (0..p.len()).collect();
-        idx.sort_by(|a, b| score[*b].total_cmp(&score[*a]).then(a.cmp(b)));
         let b = lam * (mx - mn);
         let keep = prot.min(c.n_used);
-        if b > 0.0 && keep < c.n_used {
-            let s = |e: usize| if resident(e) { score[e] + b } else { score[e] };
-            idx[keep..].sort_by(|x, y| s(*y).total_cmp(&s(*x)).then(x.cmp(y)));
-        }
-        idx.truncate(c.n_used);
+        let idx: Vec<usize> = if b > 0.0 && keep < c.n_used {
+            let first = top_k_scores(p.len(), keep, &[], |e| score[e]);
+            let rest = top_k_scores(p.len(), c.n_used - keep, &first, |e| if resident(e) { score[e] + b } else { score[e] });
+            first.into_iter().chain(rest).collect()
+        } else {
+            top_k_scores(p.len(), c.n_used, &[], |e| score[e])
+        };
         let sel: f32 = idx.iter().map(|&i| p[i]).sum();
         let norm = if c.norm_topk || !c.sigmoid_gate { sel.max(1e-20) } else { 1.0 };
         let es = self.exp_scale.get(l).and_then(|v| v.as_ref());
@@ -1494,4 +1530,44 @@ pub fn draw(dist: &[(u32, f32)], rng: &mut u64) -> u32 {
         }
     }
     dist.last().map(|d| d.0).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::top_k_scores;
+
+    #[test]
+    fn top_k_matches_full_sort() {
+        let mut rng = 0x12345678u64;
+        for _ in 0..100 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let n = 1 + (rng as usize % 300);
+            let scores: Vec<f32> = (0..n)
+                .map(|_| {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    ((rng >> 32) as i32 % 11) as f32
+                })
+                .collect();
+            for k in [1usize, 3, 5, 8, 16, n] {
+                if k > n {
+                    continue;
+                }
+                let got = top_k_scores(n, k, &[], |e| scores[e]);
+                let mut all: Vec<usize> = (0..n).collect();
+                all.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]).then(a.cmp(b)));
+                assert_eq!(got, all[..k]);
+            }
+            if n >= 10 {
+                let skip = vec![0usize, 2, 4];
+                let got = top_k_scores(n, 3, &skip, |e| scores[e]);
+                let mut all: Vec<usize> = (0..n).filter(|e| !skip.contains(e)).collect();
+                all.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]).then(a.cmp(b)));
+                assert_eq!(got, all[..3]);
+            }
+        }
+    }
 }
