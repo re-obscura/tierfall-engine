@@ -1,0 +1,123 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Two-pass residual int8 GEMM small-row short batch: R=16 rows, T=32 tokens.
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32R { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    U32 w;
+    F32R sc;
+    U32 xq1;
+    F32R xd1;
+    U32 xq2;
+    F32R xd2;
+    F32 y;
+    uint cols;
+    uint rows;
+    uint n_tok;
+    uint y_stride;
+} p;
+
+const uint R = 16u;
+const uint T = 32u;
+const uint KW = 32u;
+const uint STRIDE = 33u;
+const uint WB = 8u;
+
+shared uint ws[R * STRIDE];
+shared uint xs1[T * STRIDE];
+shared uint xs2[T * STRIDE];
+shared float wd[4u * R];
+shared float xd1[4u * T];
+shared float xd2[4u * T];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint r0 = gl_WorkGroupID.x * R;
+    uint t0 = gl_WorkGroupID.y * T;
+    uint cols_w = p.cols >> 2;
+    uint nb = p.cols >> 5;
+    uint lx = tid & 31u;
+    uint ly = tid >> 5;
+    uint rp = tid & 7u;
+    uint tc = tid >> 3u;
+
+    float cA = 0.0, cB = 0.0;
+    for (uint kw0 = 0u; kw0 < cols_w; kw0 += KW) {
+        [[unroll]] for (uint it = 0u; it < 2u; it++) {
+            uint lr = ly + 8u * it;
+            uint gr = r0 + lr;
+            uint v = 0u;
+            if (gr < p.rows) v = p.w.v[gr * cols_w + kw0 + lx];
+            ws[lr * STRIDE + lx] = v;
+        }
+        [[unroll]] for (uint it = 0u; it < 4u; it++) {
+            uint lt = ly + 8u * it;
+            uint gt = t0 + lt;
+            uint v1 = 0u;
+            uint v2 = 0u;
+            if (gt < p.n_tok) {
+                v1 = p.xq1.v[gt * cols_w + kw0 + lx];
+                v2 = p.xq2.v[gt * cols_w + kw0 + lx];
+            }
+            xs1[lt * STRIDE + lx] = v1;
+            xs2[lt * STRIDE + lx] = v2;
+        }
+        uint b0 = kw0 >> 3;
+        if (tid < 64u) {
+            uint srow = tid >> 2;
+            uint sblk = tid & 3u;
+            float wv = 0.0;
+            if (r0 + srow < p.rows) wv = p.sc.v[(r0 + srow) * nb + b0 + sblk];
+            wd[sblk * R + srow] = wv;
+        }
+        if (tid < 128u) {
+            uint srow = tid >> 2;
+            uint sblk = tid & 3u;
+            float xv1 = 0.0;
+            float xv2 = 0.0;
+            if (t0 + srow < p.n_tok) {
+                xv1 = p.xd1.v[(t0 + srow) * nb + b0 + sblk];
+                xv2 = p.xd2.v[(t0 + srow) * nb + b0 + sblk];
+            }
+            xd1[sblk * T + srow] = xv1;
+            xd2[sblk * T + srow] = xv2;
+        }
+        barrier();
+        for (uint b = 0u; b < 4u; b++) {
+            float wrA = wd[b * R + rp];
+            float wrB = wd[b * R + rp + 8u];
+            float x1A = xd1[b * T + tc];
+            float x2A = xd2[b * T + tc];
+            int aA = 0, bA = 0, aB = 0, bB = 0;
+            for (uint k = 0u; k < 8u; k++) {
+                uint off = b * WB + k;
+                uint wA = ws[rp * STRIDE + off];
+                uint wB = ws[(rp + 8u) * STRIDE + off];
+                uint v1 = xs1[tc * STRIDE + off];
+                uint v2 = xs2[tc * STRIDE + off];
+                aA += dotPacked4x8EXT(int(wA), int(v1));
+                bA += dotPacked4x8EXT(int(wA), int(v2));
+                aB += dotPacked4x8EXT(int(wB), int(v1));
+                bB += dotPacked4x8EXT(int(wB), int(v2));
+            }
+            cA += wrA * (float(aA) * x1A + float(bA) * x2A);
+            cB += wrB * (float(aB) * x1A + float(bB) * x2A);
+        }
+        barrier();
+    }
+    uint rowA = r0 + rp;
+    uint rowB = r0 + rp + 8u;
+    uint tok = t0 + tc;
+    if (tok < p.n_tok) {
+        if (rowA < p.rows) p.y.v[tok * p.y_stride + rowA] = cA;
+        if (rowB < p.rows) p.y.v[tok * p.y_stride + rowB] = cB;
+    }
+}

@@ -1,0 +1,141 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Small-row two-pass residual int8 GEMM tile: R=16 rows, T=64 tokens, 256 threads.
+// Same per-output accumulation order as mm8.comp; higher occupancy for narrow matrices.
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32R { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    U32 w;
+    F32R sc;
+    U32 xq1;
+    F32R xd1;
+    U32 xq2;
+    F32R xd2;
+    F32 y;
+    uint cols;
+    uint rows;
+    uint n_tok;
+    uint y_stride;
+} p;
+
+const uint R = 16u;
+const uint T = 64u;
+const uint KW = 32u;
+const uint STRIDE = 33u;
+const uint WB = 8u;
+
+shared uint ws[R * STRIDE];
+shared uint xs1[T * STRIDE];
+shared uint xs2[T * STRIDE];
+shared float wd[4u * R];
+shared float xd1[4u * T];
+shared float xd2[4u * T];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint r0 = gl_WorkGroupID.x * R;
+    uint t0 = gl_WorkGroupID.y * T;
+    uint cols_w = p.cols >> 2;
+    uint nb = p.cols >> 5;
+    uint lx = tid & 31u;
+    uint ly = tid >> 5;
+    uint rp = tid & 7u;
+    uint tp = tid >> 3u;
+
+    float cAA = 0.0, cAB = 0.0, cBA = 0.0, cBB = 0.0;
+    for (uint kw0 = 0u; kw0 < cols_w; kw0 += KW) {
+        [[unroll]] for (uint it = 0u; it < 2u; it++) {
+            uint lr = ly + 8u * it;
+            uint gr = r0 + lr;
+            uint v = 0u;
+            if (gr < p.rows) v = p.w.v[gr * cols_w + kw0 + lx];
+            ws[lr * STRIDE + lx] = v;
+        }
+        [[unroll]] for (uint it = 0u; it < 8u; it++) {
+            uint lt = ly + 8u * it;
+            uint gt = t0 + lt;
+            uint v1 = 0u;
+            uint v2 = 0u;
+            if (gt < p.n_tok) {
+                v1 = p.xq1.v[gt * cols_w + kw0 + lx];
+                v2 = p.xq2.v[gt * cols_w + kw0 + lx];
+            }
+            xs1[lt * STRIDE + lx] = v1;
+            xs2[lt * STRIDE + lx] = v2;
+        }
+        uint b0 = kw0 >> 3;
+        if (tid < 64u) {
+            uint srow = tid >> 2;
+            uint sblk = tid & 3u;
+            float wv = 0.0;
+            if (r0 + srow < p.rows) wv = p.sc.v[(r0 + srow) * nb + b0 + sblk];
+            wd[sblk * R + srow] = wv;
+        }
+        {
+            uint srow = tid >> 2;
+            uint sblk = tid & 3u;
+            float xv1 = 0.0;
+            float xv2 = 0.0;
+            if (t0 + srow < p.n_tok) {
+                xv1 = p.xd1.v[(t0 + srow) * nb + b0 + sblk];
+                xv2 = p.xd2.v[(t0 + srow) * nb + b0 + sblk];
+            }
+            xd1[sblk * T + srow] = xv1;
+            xd2[sblk * T + srow] = xv2;
+        }
+        barrier();
+        for (uint b = 0u; b < 4u; b++) {
+            float wrA = wd[b * R + rp];
+            float wrB = wd[b * R + rp + 8u];
+            float x1A = xd1[b * T + tp];
+            float x1B = xd1[b * T + tp + 32u];
+            float x2A = xd2[b * T + tp];
+            float x2B = xd2[b * T + tp + 32u];
+            int aAA = 0, bAA = 0, aAB = 0, bAB = 0;
+            int aBA = 0, bBA = 0, aBB = 0, bBB = 0;
+            for (uint k = 0u; k < 8u; k++) {
+                uint off = b * WB + k;
+                uint wA = ws[rp * STRIDE + off];
+                uint wB = ws[(rp + 8u) * STRIDE + off];
+                uint v1A = xs1[tp * STRIDE + off];
+                uint v1B = xs1[(tp + 32u) * STRIDE + off];
+                uint v2A = xs2[tp * STRIDE + off];
+                uint v2B = xs2[(tp + 32u) * STRIDE + off];
+                aAA += dotPacked4x8EXT(int(wA), int(v1A));
+                bAA += dotPacked4x8EXT(int(wA), int(v2A));
+                aAB += dotPacked4x8EXT(int(wA), int(v1B));
+                bAB += dotPacked4x8EXT(int(wA), int(v2B));
+                aBA += dotPacked4x8EXT(int(wB), int(v1A));
+                bBA += dotPacked4x8EXT(int(wB), int(v2A));
+                aBB += dotPacked4x8EXT(int(wB), int(v1B));
+                bBB += dotPacked4x8EXT(int(wB), int(v2B));
+            }
+            cAA += wrA * (float(aAA) * x1A + float(bAA) * x2A);
+            cAB += wrA * (float(aAB) * x1B + float(bAB) * x2B);
+            cBA += wrB * (float(aBA) * x1A + float(bBA) * x2A);
+            cBB += wrB * (float(aBB) * x1B + float(bBB) * x2B);
+        }
+        barrier();
+    }
+
+    uint rowA = r0 + rp;
+    uint rowB = r0 + rp + 8u;
+    uint tokA = t0 + tp;
+    uint tokB = t0 + tp + 32u;
+    if (rowA < p.rows) {
+        if (tokA < p.n_tok) p.y.v[tokA * p.y_stride + rowA] = cAA;
+        if (tokB < p.n_tok) p.y.v[tokB * p.y_stride + rowA] = cAB;
+    }
+    if (rowB < p.rows) {
+        if (tokA < p.n_tok) p.y.v[tokA * p.y_stride + rowB] = cBA;
+        if (tokB < p.n_tok) p.y.v[tokB * p.y_stride + rowB] = cBB;
+    }
+}

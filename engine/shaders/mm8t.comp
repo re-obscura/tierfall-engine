@@ -1,0 +1,169 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Two-pass residual int8 GEMM tile for short prefill batches: R=64 rows, T=32 tokens.
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32R { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    U32 w;
+    F32R sc;
+    U32 xq1;
+    F32R xd1;
+    U32 xq2;
+    F32R xd2;
+    F32 y;
+    uint cols;
+    uint rows;
+    uint n_tok;
+    uint y_stride;
+} p;
+
+const uint R = 64u;
+const uint T = 32u;
+const uint KW = 32u;
+const uint STRIDE = 33u;
+const uint WB = 8u;
+
+shared uint ws[R * STRIDE];
+shared uint xs1[T * STRIDE];
+shared uint xs2[T * STRIDE];
+shared float wd[4u * R];
+shared float xd1[4u * T];
+shared float xd2[4u * T];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint r0 = gl_WorkGroupID.x * R;
+    uint t0 = gl_WorkGroupID.y * T;
+    uint cols_w = p.cols >> 2;
+    uint nb = p.cols >> 5;
+    uint lx = tid & 31u;
+    uint ly = tid >> 5;
+    uint tr = tid & 15u;
+    uint tt = tid >> 4u;
+
+    float c00 = 0.0, c01 = 0.0, c10 = 0.0, c11 = 0.0;
+    float c20 = 0.0, c21 = 0.0, c30 = 0.0, c31 = 0.0;
+    for (uint kw0 = 0u; kw0 < cols_w; kw0 += KW) {
+        [[unroll]] for (uint it = 0u; it < 8u; it++) {
+            uint lr = ly + 8u * it;
+            uint gr = r0 + lr;
+            uint v = 0u;
+            if (gr < p.rows) v = p.w.v[gr * cols_w + kw0 + lx];
+            ws[lr * STRIDE + lx] = v;
+        }
+        [[unroll]] for (uint it = 0u; it < 4u; it++) {
+            uint lt = ly + 8u * it;
+            uint gt = t0 + lt;
+            uint v1 = 0u;
+            uint v2 = 0u;
+            if (gt < p.n_tok) {
+                v1 = p.xq1.v[gt * cols_w + kw0 + lx];
+                v2 = p.xq2.v[gt * cols_w + kw0 + lx];
+            }
+            xs1[lt * STRIDE + lx] = v1;
+            xs2[lt * STRIDE + lx] = v2;
+        }
+        uint b0 = kw0 >> 3;
+        {
+            uint srow = tid >> 2;
+            uint sblk = tid & 3u;
+            float wv = 0.0;
+            if (r0 + srow < p.rows) wv = p.sc.v[(r0 + srow) * nb + b0 + sblk];
+            wd[sblk * R + srow] = wv;
+        }
+        if (tid < 128u) {
+            uint srow = tid >> 2;
+            uint sblk = tid & 3u;
+            float xv1 = 0.0;
+            float xv2 = 0.0;
+            if (t0 + srow < p.n_tok) {
+                xv1 = p.xd1.v[(t0 + srow) * nb + b0 + sblk];
+                xv2 = p.xd2.v[(t0 + srow) * nb + b0 + sblk];
+            }
+            xd1[sblk * T + srow] = xv1;
+            xd2[sblk * T + srow] = xv2;
+        }
+        barrier();
+        for (uint b = 0u; b < 4u; b++) {
+            float wr0 = wd[b * R + tr];
+            float wr1 = wd[b * R + tr + 16u];
+            float wr2 = wd[b * R + tr + 32u];
+            float wr3 = wd[b * R + tr + 48u];
+            float x1A = xd1[b * T + tt];
+            float x1B = xd1[b * T + tt + 16u];
+            float x2A = xd2[b * T + tt];
+            float x2B = xd2[b * T + tt + 16u];
+            int a00 = 0, b00 = 0, a01 = 0, b01 = 0;
+            int a10 = 0, b10 = 0, a11 = 0, b11 = 0;
+            int a20 = 0, b20 = 0, a21 = 0, b21 = 0;
+            int a30 = 0, b30 = 0, a31 = 0, b31 = 0;
+            for (uint k = 0u; k < 8u; k++) {
+                uint off = b * WB + k;
+                uint w0 = ws[(tr + 0u) * STRIDE + off];
+                uint w1 = ws[(tr + 16u) * STRIDE + off];
+                uint w2 = ws[(tr + 32u) * STRIDE + off];
+                uint w3 = ws[(tr + 48u) * STRIDE + off];
+                uint v1A = xs1[tt * STRIDE + off];
+                uint v1B = xs1[(tt + 16u) * STRIDE + off];
+                uint v2A = xs2[tt * STRIDE + off];
+                uint v2B = xs2[(tt + 16u) * STRIDE + off];
+                a00 += dotPacked4x8EXT(int(w0), int(v1A));
+                b00 += dotPacked4x8EXT(int(w0), int(v2A));
+                a01 += dotPacked4x8EXT(int(w0), int(v1B));
+                b01 += dotPacked4x8EXT(int(w0), int(v2B));
+                a10 += dotPacked4x8EXT(int(w1), int(v1A));
+                b10 += dotPacked4x8EXT(int(w1), int(v2A));
+                a11 += dotPacked4x8EXT(int(w1), int(v1B));
+                b11 += dotPacked4x8EXT(int(w1), int(v2B));
+                a20 += dotPacked4x8EXT(int(w2), int(v1A));
+                b20 += dotPacked4x8EXT(int(w2), int(v2A));
+                a21 += dotPacked4x8EXT(int(w2), int(v1B));
+                b21 += dotPacked4x8EXT(int(w2), int(v2B));
+                a30 += dotPacked4x8EXT(int(w3), int(v1A));
+                b30 += dotPacked4x8EXT(int(w3), int(v2A));
+                a31 += dotPacked4x8EXT(int(w3), int(v1B));
+                b31 += dotPacked4x8EXT(int(w3), int(v2B));
+            }
+            c00 += wr0 * (float(a00) * x1A + float(b00) * x2A);
+            c01 += wr0 * (float(a01) * x1B + float(b01) * x2B);
+            c10 += wr1 * (float(a10) * x1A + float(b10) * x2A);
+            c11 += wr1 * (float(a11) * x1B + float(b11) * x2B);
+            c20 += wr2 * (float(a20) * x1A + float(b20) * x2A);
+            c21 += wr2 * (float(a21) * x1B + float(b21) * x2B);
+            c30 += wr3 * (float(a30) * x1A + float(b30) * x2A);
+            c31 += wr3 * (float(a31) * x1B + float(b31) * x2B);
+        }
+        barrier();
+    }
+
+    uint row0 = r0 + tr;
+    uint row1 = r0 + tr + 16u;
+    uint row2 = r0 + tr + 32u;
+    uint row3 = r0 + tr + 48u;
+    uint tok0 = t0 + tt;
+    uint tok1 = t0 + tt + 16u;
+    if (row0 < p.rows) {
+        if (tok0 < p.n_tok) p.y.v[tok0 * p.y_stride + row0] = c00;
+        if (tok1 < p.n_tok) p.y.v[tok1 * p.y_stride + row0] = c01;
+    }
+    if (row1 < p.rows) {
+        if (tok0 < p.n_tok) p.y.v[tok0 * p.y_stride + row1] = c10;
+        if (tok1 < p.n_tok) p.y.v[tok1 * p.y_stride + row1] = c11;
+    }
+    if (row2 < p.rows) {
+        if (tok0 < p.n_tok) p.y.v[tok0 * p.y_stride + row2] = c20;
+        if (tok1 < p.n_tok) p.y.v[tok1 * p.y_stride + row2] = c21;
+    }
+    if (row3 < p.rows) {
+        if (tok0 < p.n_tok) p.y.v[tok0 * p.y_stride + row3] = c30;
+        if (tok1 < p.n_tok) p.y.v[tok1 * p.y_stride + row3] = c31;
+    }
+}

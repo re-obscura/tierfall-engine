@@ -64,6 +64,8 @@ pub struct Gpu {
     mm8_q2: u64,
     mm8_d2: u64,
     mm8_cap: usize,
+    mvi_cache: Option<(u64, usize, usize, usize, u64, u64)>,
+    mm8_cache: Option<(u64, usize, usize, usize)>,
     tag: Option<&'static str>,
     wave: u32,
     porter: Option<Porter>,
@@ -248,7 +250,7 @@ impl Gpu {
         let share = std::iter::once(qfam).chain(tfam).collect();
         let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 128 }];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }.map_err(|e| e.to_string())?;
-        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), forms: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, vram_used: 0, chunk: ARENA_CHUNK, held: None, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, mm8_q: 0, mm8_d: 0, mm8_q2: 0, mm8_d2: 0, mm8_cap: 0, tag: None, wave, porter, relay, share, _vkc: vkc };
+        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), forms: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, vram_used: 0, chunk: ARENA_CHUNK, held: None, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, mm8_q: 0, mm8_d: 0, mm8_q2: 0, mm8_d2: 0, mm8_cap: 0, mvi_cache: None, mm8_cache: None, tag: None, wave, porter, relay, share, _vkc: vkc };
         g.staging = Some(g.alloc_raw(STAGING, Mem::Upload)?);
         g.mm_part = g.buffer(MM_PART)?.0;
         if std::env::var("LMX_PROF").is_ok() && fams[qfam as usize].timestamp_valid_bits > 0 {
@@ -340,6 +342,9 @@ impl Gpu {
             ("moe_fin", MOE_FIN),
             ("q8rows", Q8ROWS),
             ("q8rows2", Q8ROWS2),
+            ("mm8s", MM8S),
+            ("mm8t", MM8T),
+            ("mm8s32", MM8S32),
         ] {
             if cfg!(target_os = "macos") && matches!(n, "t_attf" | "t_attbq") {
                 continue;
@@ -1265,12 +1270,22 @@ pub fn mm_int8(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: u
     }
     let nb = w.cols / 32;
     let rps = 256 / nb;
-    let k = g.mvi_next % MVI_RING;
-    g.mvi_next += 1;
-    let (q, d, s) = (g.mvi_q + k * MVI_SLOT, g.mvi_d + k * 8 * 256 * 4, g.mvi_s + k * 8 * 256 * 4);
-    let p = Push::new().addr(x).addr(q).addr(d).addr(s).u32(w.cols as u32).u32((n * nb) as u32).u32(x_stride as u32);
-    g.dispatch("q8rows", &p, (n * nb).div_ceil(32) as u32);
-    g.barrier();
+    let use_cache = std::env::var("LMX_NOQ8C").is_err();
+    let hit = if use_cache { g.mvi_cache.filter(|c| c.0 == x && c.1 == x_stride && c.2 == w.cols && c.3 == n) } else { None };
+    let (q, d) = if let Some(c) = hit {
+        (c.4, c.5)
+    } else {
+        let k = g.mvi_next % MVI_RING;
+        g.mvi_next += 1;
+        let (q, d, s) = (g.mvi_q + k * MVI_SLOT, g.mvi_d + k * 8 * 256 * 4, g.mvi_s + k * 8 * 256 * 4);
+        let p = Push::new().addr(x).addr(q).addr(d).addr(s).u32(w.cols as u32).u32((n * nb) as u32).u32(x_stride as u32);
+        g.dispatch("q8rows", &p, (n * nb).div_ceil(32) as u32);
+        g.barrier();
+        if use_cache {
+            g.mvi_cache = Some((x, x_stride, w.cols, n, q, d));
+        }
+        (q, d)
+    };
     let p = Push::new().addr(w.qs).addr(w.sc).addr(q).addr(d).addr(y).u32(w.cols as u32).u32(w.rows as u32).u32(n as u32).u32(w.rows as u32);
     g.tag_shape(pipe, w.rows, w.cols);
     static MVIG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -1280,6 +1295,7 @@ pub fn mm_int8(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: u
 }
 
 pub fn mm_tiled(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize, y_stride: usize, accumulate: bool) {
+    g.tag_shape("mm", w.rows, w.cols);
     let push = Push::new()
         .addr(w.qs)
         .addr(w.sc)
@@ -1334,7 +1350,8 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
     if kid == 0
         && n > 8
         && g.dot8
-        && x_stride == w.cols
+        && x_stride % 4 == 0
+        && (x_stride == w.cols || std::env::var("LMX_MM8X").is_ok())
         && w.cols % 128 == 0
         && x % 16 == 0
         && *MM8ON.get_or_init(|| {
@@ -1345,12 +1362,37 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
         if g.ensure_mm8(words).is_ok() {
             let nb = w.cols / 32;
             let (q1, d1, q2, d2) = (g.mm8_q, g.mm8_d, g.mm8_q2, g.mm8_d2);
-            let p = Push::new().addr(x).addr(q1).addr(d1).addr(q2).addr(d2).u32(w.cols as u32).u32((n * nb) as u32).u32(w.cols as u32);
-            g.dispatch("q8rows2", &p, (n * nb).div_ceil(32) as u32);
-            g.barrier();
-            g.tag_shape("mm8", w.rows, w.cols);
+            let use_cache = std::env::var("LMX_NOQ8C").is_err();
+            let hit = if use_cache { g.mm8_cache == Some((x, x_stride, w.cols, n)) } else { false };
+            if !hit {
+                let p = Push::new().addr(x).addr(q1).addr(d1).addr(q2).addr(d2).u32(w.cols as u32).u32((n * nb) as u32).u32(x_stride as u32);
+                g.dispatch("q8rows2", &p, (n * nb).div_ceil(32) as u32);
+                g.barrier();
+                if use_cache {
+                    g.mm8_cache = Some((x, x_stride, w.cols, n));
+                }
+            }
+            let mode = std::env::var("LMX_MM8S").unwrap_or_default();
+            let small = match mode.as_str() {
+                "1" | "all" => true,
+                "0" | "old" => false,
+                _ => w.rows <= 1024,
+            };
+            let short = n <= 32 && mode != "old" && mode != "no32";
             let p = Push::new().addr(w.qs).addr(w.sc).addr(q1).addr(d1).addr(q2).addr(d2).addr(y).u32(w.cols as u32).u32(w.rows as u32).u32(n as u32).u32(w.rows as u32);
-            g.dispatch2("mm8", &p, w.rows.div_ceil(64) as u32, n.div_ceil(64) as u32);
+            if short && small {
+                g.tag_shape("mm8s32", w.rows, w.cols);
+                g.dispatch2("mm8s32", &p, w.rows.div_ceil(16) as u32, n.div_ceil(32) as u32);
+            } else if short {
+                g.tag_shape("mm8t", w.rows, w.cols);
+                g.dispatch2("mm8t", &p, w.rows.div_ceil(64) as u32, n.div_ceil(32) as u32);
+            } else if small {
+                g.tag_shape("mm8s", w.rows, w.cols);
+                g.dispatch2("mm8s", &p, w.rows.div_ceil(16) as u32, n.div_ceil(64) as u32);
+            } else {
+                g.tag_shape("mm8", w.rows, w.cols);
+                g.dispatch2("mm8", &p, w.rows.div_ceil(64) as u32, n.div_ceil(64) as u32);
+            }
             return;
         }
     }
@@ -1438,5 +1480,6 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
         .u32(kind_id(w.kind))
         .u32(0)
         .f32(1.0);
+    g.tag_shape("mm", w.rows, w.cols);
     g.dispatch2("mm", &push, w.rows.div_ceil(64) as u32, n.div_ceil(64) as u32);
 }

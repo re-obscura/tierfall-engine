@@ -259,3 +259,16 @@
     256 experts with Vec allocations; bit-identical selection/weights, unit test `top_k_matches_full_sort`.
   API phase (512K/m200): code 51.9 -> 60.7 tok/s, explain 41.6 -> 46.4, agent 30.1 -> 33.3, copy 46.2 -> 51.0; smoke PASS;
   tests 53/53.
+- **Short-batch and narrow-row mm8 tiles + q8 activation reuse cache.**
+  - `mm8s.comp` (R=16×T=64) for narrow matrices (rows<=1024); `mm8t.comp` (R=64×T=32) and `mm8s32.comp` (R=16×T=32)
+    for short prefill suffixes (<=32 tokens). Measured suffix lengths after the 338-token tools/STYLE base: code 23,
+    explain 28, tool 23, copy 77, agent 90. Same per-output accumulation order as `mm8` -> CLI outputs IDENT.
+    Dispatch: `LMX_MM8S=1|0|old` overrides, default auto (small rows <=1024; short n<=32).
+  - `mm_int8`/`mm8` reuse the last x quantization when consecutive matmuls use the same x vector (q/k/v, gate/up, shared
+    expert, drafter q/k/v and gate/up). CLI 27-token decode: `q8rows` 2543 -> 1729 calls, prefill `q8rows2` 766 -> 478,
+    output IDENT, GPU busy 248 -> 246 ms. Off: `LMX_NOQ8C=1`. `LMX_MM8X=1` opt-in relaxes x_stride==cols for mm8
+    (hc up); default keeps old FP32 `mm` path (prefill wall neutral).
+  - API 5-scenario (`prof_api`, 512K/m200): code 57.6, explain 43.6, agent 32.8, copy 52.3, tool 40.1 tok/s.
+    CLI decode 56.1 tok/s (forward 16.5 ms/token). Smoke PASS; tests 53/53.
+  - Sweeps: more expert slots (454->664 via CTX=16384) only +1% hit rate, not worth freeing kblk; LMX_NOPIPE slower
+    (0.63 vs 0.55 s agent prefill); LMX_CBIAS/LMX_CPROT/T=8 threads no consistent win.
