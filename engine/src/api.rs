@@ -184,6 +184,7 @@ fn respond(stream: &mut TcpStream, status: u16, headers: &str, body: &str) {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         408 => "Request Timeout",
         411 => "Length Required",
         413 => "Content Too Large",
@@ -234,7 +235,7 @@ fn route(stream: &mut TcpStream, api: &Arc<Api>) -> Result<(), Fail> {
     check_local(&req)?;
     let (method, allow) = match req.path.as_str() {
         "/health" | "/v1/models" | "/stats" | "/v1/stats" => ("GET", "Allow: GET\r\n"),
-        "/v1/chat/completions" => ("POST", "Allow: POST\r\n"),
+        "/v1/chat/completions" | "/v1/model/load" | "/v1/model/unload" | "/model/load" | "/model/unload" => ("POST", "Allow: POST\r\n"),
         _ => return Err(fail(404, format!("there is no {}", req.path))),
     };
     if req.method != method {
@@ -244,6 +245,19 @@ fn route(stream: &mut TcpStream, api: &Arc<Api>) -> Result<(), Fail> {
         "/health" => respond(stream, 200, "", r#"{"status":"ok"}"#),
         "/v1/models" => respond(stream, 200, "", &models_json()),
         "/stats" | "/v1/stats" => respond(stream, 200, "Access-Control-Allow-Origin: *\r\n", &crate::telemetry::snapshot_json(api.context)),
+        "/v1/model/unload" | "/model/unload" => {
+            if read_body(stream, &mut req)? {
+                model_unload(api)?;
+                respond(stream, 200, "", r#"{"ok":true,"loaded":false}"#);
+            }
+        }
+        "/v1/model/load" | "/model/load" => {
+            if read_body(stream, &mut req)? {
+                model_load(api)?;
+                let loaded = crate::telemetry::is_loaded();
+                respond(stream, 200, "", &Json::obj().set("ok", true).set("loaded", loaded).set("loading", !loaded).to_string());
+            }
+        }
         _ => {
             if read_body(stream, &mut req)? {
                 chat(stream, &req.body, api)?;
@@ -810,6 +824,58 @@ fn begin(id: &str, model: &str, max_tokens: usize, deep: bool, effort: tokenizer
         }
     }
     (params, reply)
+}
+
+/// Take the single answer slot without waiting. Used by model unload/load.
+fn take_local_slot(api: &Arc<Api>) -> Result<Slot, Fail> {
+    let mut busy = api.busy();
+    if *busy {
+        return Err(fail(409, "the engine is busy with another request"));
+    }
+    *busy = true;
+    Ok(Slot(Arc::clone(api)))
+}
+
+fn model_unload(api: &Arc<Api>) -> Result<(), Fail> {
+    let slot = take_local_slot(api)?;
+    {
+        let mut s = crate::lock(&api.state);
+        crate::unload(&mut s);
+    }
+    drop(slot);
+    Ok(())
+}
+
+fn model_load(api: &Arc<Api>) -> Result<(), Fail> {
+    let slot = take_local_slot(api)?;
+    if crate::telemetry::is_loaded() {
+        drop(slot);
+        return Ok(());
+    }
+    if !crate::telemetry::try_start_loading() {
+        drop(slot);
+        return Ok(());
+    }
+    let (mut model, mut variant, _) = crate::telemetry::model_info();
+    if model.is_empty() {
+        model = api.model.clone().unwrap_or_else(|| "qwen4-35b-a3b".to_string());
+    }
+    if variant.is_none() {
+        variant = api.variant.clone();
+    }
+    let context = api.context;
+    let api2 = Arc::clone(api);
+    let spawned = std::thread::Builder::new().name("lmx-model-load".into()).spawn(move || {
+        let _slot = slot;
+        if let Err(e) = crate::load(&api2.state, &model, context, variant.as_deref(), true) {
+            crate::telemetry::load_failed(&e);
+        }
+    });
+    if let Err(e) = spawned {
+        crate::telemetry::load_failed(&format!("cannot start model load: {e}"));
+        return Err(fail(500, format!("cannot start model load: {e}")));
+    }
+    Ok(())
 }
 
 fn chat(stream: &mut TcpStream, body: &[u8], api: &Arc<Api>) -> Result<(), Fail> {

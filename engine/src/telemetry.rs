@@ -170,6 +170,7 @@ pub fn set_engine(model: &str, variant: Option<&str>, context: usize, turbo: boo
     s.vram_budget = vram_budget;
     s.slots_used = slots_used;
     s.slots_total = slots_total;
+    s.error = None;
     if s.phase == Phase::Loading {
         s.phase = Phase::Idle;
     }
@@ -178,12 +179,41 @@ pub fn set_engine(model: &str, variant: Option<&str>, context: usize, turbo: boo
 pub fn set_unloaded() {
     let mut s = lock();
     s.loaded = false;
-    s.model.clear();
-    s.variant.clear();
     s.phase = Phase::Idle;
     s.request_start = None;
     s.decode_start = None;
     s.decode_tokens = 0;
+    s.prefill_read = 0;
+    s.prefill_total = 0;
+    s.ttft_ms = 0.0;
+    s.vram_used = 0;
+    s.vram_budget = 0;
+    s.slots_used = 0;
+    s.slots_total = 0;
+}
+
+/// Claim the loading state for a background `/v1/model/load`.
+pub fn try_start_loading() -> bool {
+    let mut s = lock();
+    if s.loaded || s.phase == Phase::Loading {
+        return false;
+    }
+    s.phase = Phase::Loading;
+    s.error = None;
+    true
+}
+
+pub fn load_failed(message: &str) {
+    let mut s = lock();
+    s.loaded = false;
+    s.phase = Phase::Idle;
+    s.error = Some(message.to_string());
+}
+
+pub fn model_info() -> (String, Option<String>, usize) {
+    let s = lock();
+    let variant = if s.variant.is_empty() { None } else { Some(s.variant.clone()) };
+    (s.model.clone(), variant, s.context)
 }
 
 pub fn cache_base(hits: u64, misses: u64, swaps: u64) {
