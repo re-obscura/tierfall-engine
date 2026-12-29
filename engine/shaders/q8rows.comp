@@ -1,13 +1,15 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 32) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4R { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32R { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
 
 layout(push_constant) uniform P {
-    F32 x;
+    V4R x;
     U32 q;
     F32 d;
     F32 s;
@@ -16,31 +18,45 @@ layout(push_constant) uniform P {
     uint x_stride;
 } p;
 
+uint pack4(vec4 a, float inv) {
+    ivec4 q = clamp(ivec4(round(a * inv)), ivec4(-127), ivec4(127));
+    return (uint(q.x) & 255u) | ((uint(q.y) & 255u) << 8u) | ((uint(q.z) & 255u) << 16u) | ((uint(q.w) & 255u) << 24u);
+}
+
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= p.total) return;
     uint nb = p.cols / 32u;
     uint r = i / nb;
     uint b = i - r * nb;
-    uint base = r * p.x_stride + b * 32u;
-    float amax = 0.0;
-    float sum = 0.0;
-    for (uint k = 0u; k < 32u; k++) {
-        float v = p.x.v[base + k];
-        amax = max(amax, abs(v));
-        sum += v;
-    }
+    uint xb = (r * p.x_stride + b * 32u) >> 2u;
+    vec4 a0 = p.x.v[xb];
+    vec4 a1 = p.x.v[xb + 1u];
+    vec4 a2 = p.x.v[xb + 2u];
+    vec4 a3 = p.x.v[xb + 3u];
+    vec4 a4 = p.x.v[xb + 4u];
+    vec4 a5 = p.x.v[xb + 5u];
+    vec4 a6 = p.x.v[xb + 6u];
+    vec4 a7 = p.x.v[xb + 7u];
+    vec4 m0 = max(max(abs(a0), abs(a1)), max(abs(a2), abs(a3)));
+    vec4 m1 = max(max(abs(a4), abs(a5)), max(abs(a6), abs(a7)));
+    vec4 m = max(m0, m1);
+    float amax = max(max(m.x, m.y), max(m.z, m.w));
+    float sum = a0.x + a0.y + a0.z + a0.w + a1.x + a1.y + a1.z + a1.w
+              + a2.x + a2.y + a2.z + a2.w + a3.x + a3.y + a3.z + a3.w
+              + a4.x + a4.y + a4.z + a4.w + a5.x + a5.y + a5.z + a5.w
+              + a6.x + a6.y + a6.z + a6.w + a7.x + a7.y + a7.z + a7.w;
     float dd = amax / 127.0;
     float inv = dd > 0.0 ? 1.0 / dd : 0.0;
     uint qb = r * (p.cols / 4u) + b * 8u;
-    for (uint w = 0u; w < 8u; w++) {
-        uint word = 0u;
-        for (uint e = 0u; e < 4u; e++) {
-            int q = clamp(int(round(p.x.v[base + 4u * w + e] * inv)), -127, 127);
-            word |= (uint(q) & 0xFFu) << (8u * e);
-        }
-        p.q.v[qb + w] = word;
-    }
+    p.q.v[qb] = pack4(a0, inv);
+    p.q.v[qb + 1u] = pack4(a1, inv);
+    p.q.v[qb + 2u] = pack4(a2, inv);
+    p.q.v[qb + 3u] = pack4(a3, inv);
+    p.q.v[qb + 4u] = pack4(a4, inv);
+    p.q.v[qb + 5u] = pack4(a5, inv);
+    p.q.v[qb + 6u] = pack4(a6, inv);
+    p.q.v[qb + 7u] = pack4(a7, inv);
     p.d.v[i] = dd;
     p.s.v[i] = sum;
 }

@@ -209,3 +209,5 @@
 - Final API after dense-decode pass (2060, 512K/m200, 429 slots, IQ4_XS, Universal):
   code **29.8** (228 tok), explain **25.6** (350), agent **10.6** (42), copy **19.8** (103), tool 7.8 (25 tok).
   `cargo test --release` 52/52 pass.
+- `q8rows` vectorized (8 `vec4` loads, `pack4`, 32-thread WG): 16.1 -> 7.1 ms per 2585 calls decode; output identical.
+  Decode profile now: GPU busy 386.8 ms / 27 tokens, forward 25.0 ms/token, generated 37.5 tok/s (ctx 4096, 644 slots).

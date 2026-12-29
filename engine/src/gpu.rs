@@ -1234,7 +1234,7 @@ pub fn mm_int8(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: u
         8192 => "mvi_l256",
         _ => return false,
     };
-    if g.mvi_q == 0 || w.kind != "mv_q8" || n > 8 {
+    if g.mvi_q == 0 || w.kind != "mv_q8" || n > 8 || x_stride % 4 != 0 {
         return false;
     }
     let nb = w.cols / 32;
@@ -1243,7 +1243,7 @@ pub fn mm_int8(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: u
     g.mvi_next += 1;
     let (q, d, s) = (g.mvi_q + k * MVI_SLOT, g.mvi_d + k * 8 * 256 * 4, g.mvi_s + k * 8 * 256 * 4);
     let p = Push::new().addr(x).addr(q).addr(d).addr(s).u32(w.cols as u32).u32((n * nb) as u32).u32(x_stride as u32);
-    g.dispatch("q8rows", &p, (n * nb).div_ceil(64) as u32);
+    g.dispatch("q8rows", &p, (n * nb).div_ceil(32) as u32);
     g.barrier();
     let p = Push::new().addr(w.qs).addr(w.sc).addr(q).addr(d).addr(y).u32(w.cols as u32).u32(w.rows as u32).u32(n as u32).u32(w.rows as u32);
     g.tag_shape(pipe, w.rows, w.cols);
@@ -1317,7 +1317,7 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
             let nb = w.cols / 32;
             let (q, d, s) = (g.mm8_q, g.mm8_d, g.mm8_s);
             let p = Push::new().addr(x).addr(q).addr(d).addr(s).u32(w.cols as u32).u32((n * nb) as u32).u32(w.cols as u32);
-            g.dispatch("q8rows", &p, (n * nb).div_ceil(64) as u32);
+            g.dispatch("q8rows", &p, (n * nb).div_ceil(32) as u32);
             g.barrier();
             g.tag_shape("mm8", w.rows, w.cols);
             let p = Push::new().addr(w.qs).addr(w.sc).addr(q).addr(d).addr(y).u32(w.cols as u32).u32(w.rows as u32).u32(n as u32).u32(w.rows as u32);
