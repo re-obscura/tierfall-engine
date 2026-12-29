@@ -129,7 +129,7 @@ const uint G2S = 1536u;
 const uint G3XXS = 3584u;
 const uint G3S = 3840u;
 const uint GKV = 4352u;
-#ifdef DS
+#if defined(DS) || defined(IQ1)
 const uint G1S = 4356u;
 #endif
 
@@ -296,7 +296,10 @@ uint ks(uint v) {
 }
 
 uint iq_bsz(uint kind) {
-#ifdef DS
+#if defined(DS) || defined(IQ1)
+#ifdef IQ1
+    if (kind == 17u) return 56u;
+#endif
     return kind == 15u ? 50u : kind == 4u ? 66u : kind == 5u ? 74u : kind == 6u ? 82u : kind == 7u ? 98u : kind == 8u ? 110u : 136u;
 }
 
@@ -307,9 +310,31 @@ uint g1s(U32 grid, uint i) {
 #endif
 }
 
+#ifdef IQ1
+float iq1m_d(U32 w, uint blk) {
+    uint a = w.v[(blk >> 2) + 12u];
+    uint b = w.v[(blk >> 2) + 13u];
+    return unpackHalf2x16(((a >> 12) & 15u) | ((a >> 24) & 0xF0u) | ((b >> 4) & 0xF00u) | ((b >> 16) & 0xF000u)).x;
+}
+
+uint iq1m_sc(U32 w, uint blk, uint ib) {
+    return (w.v[(blk >> 2) + 12u + (ib >> 2)] >> (16u * ((ib >> 1) & 1u) + 6u * (ib & 1u))) & 63u;
+}
+#endif
+
 void iq8(uint kind, U32 w, U32 grid, uint blk, uint ib, uint l, out float v[8]) {
+#ifdef IQ1
+    if (kind == 17u) {
+        uint h = rb(w, blk + 32u + 2u * ib + (l >> 1)) >> (4u * (l & 1u));
+        uint g = g1s(grid, rb(w, blk + 4u * ib + l) | ((h & 7u) << 8));
+        float dl = iq1m_d(w, blk) * float(2u * ((iq1m_sc(w, blk, ib) >> (3u * (l >> 1))) & 7u) + 1u);
+        float sh = (h & 8u) != 0u ? -1.125 : -0.875;
+        for (uint e = 0u; e < 8u; e++) v[e] = dl * (float((g >> (2u * e)) & 3u) + sh);
+        return;
+    }
+#endif
     float d = unpackHalf2x16(rh(w, blk)).x;
-#ifdef DS
+#if defined(DS) || defined(IQ1)
     if (kind == 15u) {
         uint h = rh(w, blk + 34u + 2u * ib);
         uint g = g1s(grid, rb(w, blk + 2u + 4u * ib + l) | (((h >> (3u * l)) & 7u) << 8));
@@ -404,7 +429,9 @@ void dec8x(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
         }
         return;
     }
-#ifdef DS
+#if defined(IQ1)
+    if (kind >= 10u && kind != 15u && kind != 17u) {
+#elif defined(DS)
     if (kind >= 10u && kind != 15u) {
 #else
     if (kind >= 10u) {
@@ -536,9 +563,14 @@ float xsub(uint kind, U32 w, U32 grid, uint row, uint cols, uint j, F32 x, uint 
         }
         return tot;
     }
-#ifdef DS
+#if defined(DS) || defined(IQ1)
+#ifdef IQ1
+    if (kind == 15u || kind == 17u) {
+        uint bk = (row * (cols >> 8) + (j >> 3)) * iq_bsz(kind);
+#else
     if (kind == 15u) {
         uint bk = row * ((cols >> 8) * 50u) + (j >> 3) * 50u;
+#endif
         float s = 0.0;
         float v[8];
         for (uint part = 0u; part < 4u; part++) {

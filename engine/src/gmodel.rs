@@ -257,6 +257,56 @@ fn kv_words_h(hd: usize, q8: bool) -> usize {
     if q8 { hd / 4 + hd / 64 } else { hd / 2 }
 }
 
+pub fn gpu_kind(ty: u32) -> Option<u32> {
+    match ty {
+        12 => Some(3),
+        16 => Some(4),
+        17 => Some(5),
+        22 => Some(6),
+        18 => Some(7),
+        21 => Some(8),
+        23 => Some(9),
+        14 => Some(10),
+        13 => Some(11),
+        8 => Some(12),
+        39 => Some(13),
+        2 => Some(14),
+        19 => Some(15),
+        29 => Some(17),
+        _ => None,
+    }
+}
+
+pub fn expert_pipe(name: &'static str, kind: u32) -> &'static str {
+    if !matches!(kind, 15 | 17) {
+        return name;
+    }
+    gpu::IQ1.iter().map(|p| p.0).find(|n| n[4..] == *name).expect("expert shader without an IQ1 build")
+}
+
+pub fn expert_grid() -> Vec<u32> {
+    let mut gt = vec![0u32; 4356];
+    for (i, v) in crate::iqgrid::IQ2XXS_GRID.iter().enumerate() {
+        gt[2 * i] = *v as u32;
+        gt[2 * i + 1] = (*v >> 32) as u32;
+    }
+    for (i, v) in crate::iqgrid::IQ2XS_GRID.iter().enumerate() {
+        gt[512 + 2 * i] = *v as u32;
+        gt[512 + 2 * i + 1] = (*v >> 32) as u32;
+    }
+    for (i, v) in crate::iqgrid::IQ2S_GRID.iter().enumerate() {
+        gt[1536 + 2 * i] = *v as u32;
+        gt[1536 + 2 * i + 1] = (*v >> 32) as u32;
+    }
+    gt[3584..3840].copy_from_slice(&crate::iqgrid::IQ3XXS_GRID);
+    gt[3840..4352].copy_from_slice(&crate::iqgrid::IQ3S_GRID);
+    for (i, k) in crate::quant::KVALUES_IQ4NL.iter().enumerate() {
+        gt[4352 + i / 4] |= (*k as u8 as u32) << (8 * (i % 4));
+    }
+    gt.extend(crate::iq1grid::IQ1_PACKED.chunks(2).map(|c| c[0] as u32 | (c[1] as u32) << 16));
+    gt
+}
+
 impl GpuModel {
     pub fn load(cpu: Arc<Model>, gpu_index: usize, max_t: usize, vram_budget: u64, draft: bool) -> Result<GpuModel, String> {
         if cpu.cfg.gemma && std::env::var("LMX_GEMMA_GPU").is_err() {
@@ -621,21 +671,6 @@ impl GpuModel {
         let hin = g.host_buffer(((ho.brope + (NB / 4 + 2) * dm.rd) * 4) as u64)?;
         let bank_host = if bank_sc.is_empty() { None } else { Some((g.host_buffer(((ho.brope + (NB / 4 + 2) * dm.rd) * 4) as u64)?, g.readback_buffer(((NB * (dm.h + dm.ne) + c.vocab) * 4) as u64)?)) };
         let hout = g.readback_buffer(((NB * (dm.h + dm.ne) + c.vocab) * 4) as u64)?;
-        let gpu_kind = |ty: u32| match ty {
-            12 => Some(3u32),
-            16 => Some(4),
-            17 => Some(5),
-            22 => Some(6),
-            18 => Some(7),
-            21 => Some(8),
-            23 => Some(9),
-            14 => Some(10),
-            13 => Some(11),
-            8 => Some(12),
-            39 => Some(13),
-            2 => Some(14),
-            _ => None,
-        };
         let mut exp_sizes = Vec::with_capacity(c.n_layer);
         let mut exp_kind = Vec::with_capacity(c.n_layer);
         let mut gpu_exp = true;
@@ -651,24 +686,12 @@ impl GpuModel {
                 }
             }
         }
-        let mut gt = vec![0u32; 4356];
-        for (i, v) in crate::iqgrid::IQ2XXS_GRID.iter().enumerate() {
-            gt[2 * i] = *v as u32;
-            gt[2 * i + 1] = (*v >> 32) as u32;
+        if exp_kind.iter().flatten().any(|k| matches!(k, 15 | 17)) {
+            for (n, spv) in gpu::IQ1 {
+                g.add_pipeline(n, spv)?;
+            }
         }
-        for (i, v) in crate::iqgrid::IQ2XS_GRID.iter().enumerate() {
-            gt[512 + 2 * i] = *v as u32;
-            gt[512 + 2 * i + 1] = (*v >> 32) as u32;
-        }
-        for (i, v) in crate::iqgrid::IQ2S_GRID.iter().enumerate() {
-            gt[1536 + 2 * i] = *v as u32;
-            gt[1536 + 2 * i + 1] = (*v >> 32) as u32;
-        }
-        gt[3584..3840].copy_from_slice(&crate::iqgrid::IQ3XXS_GRID);
-        gt[3840..4352].copy_from_slice(&crate::iqgrid::IQ3S_GRID);
-        for (i, k) in crate::quant::KVALUES_IQ4NL.iter().enumerate() {
-            gt[4352 + i / 4] |= (*k as u8 as u32) << (8 * (i % 4));
-        }
+        let gt = expert_grid();
         let gbytes: Vec<u8> = gt.iter().flat_map(|v| v.to_le_bytes()).collect();
         let (grid, gbuf, goff) = g.arena_alloc(gbytes.len() as u64)?;
         g.upload(gbuf, goff, &gbytes)?;
@@ -1167,13 +1190,13 @@ impl GpuModel {
                 let tr = ta + ((r % batches) * nu * 32) as u64;
                 let p = Push::new().addr(tr).addr(xa).addr(ha).addr(tr).u32(h as u32).u32(ff as u32).u32(0).addr(grid).u32(kg).addr(eb).u32(act).u32(lne);
                 if x {
-                    g.dispatch2("moe1_gux", &p, ff.div_ceil(8) as u32, nu as u32);
+                    g.dispatch2(expert_pipe("moe1_gux", kg), &p, ff.div_ceil(8) as u32, nu as u32);
                 } else {
-                    g.dispatch2("moe1_gu", &p, ff as u32, nu as u32);
+                    g.dispatch2(expert_pipe("moe1_gu", kg), &p, ff as u32, nu as u32);
                 }
                 g.barrier();
                 let p = Push::new().addr(tr).addr(ha).addr(ya).addr(tr).u32(ff as u32).u32(h as u32).u32(nu as u32).u32(0).addr(grid).u32(kd).addr(eb).u32(act).u32(lne);
-                g.dispatch(if x { "moe1_dnx" } else { "moe1_down" }, &p, h.div_ceil(16) as u32);
+                g.dispatch(expert_pipe(if x { "moe1_dnx" } else { "moe1_down" }, kd), &p, h.div_ceil(16) as u32);
                 g.barrier();
             }
             g.submit_wait()?;
@@ -1617,13 +1640,13 @@ impl GpuModel {
         let x = self.moe_x.get(l).copied().unwrap_or(false);
         let p = Push::new().addr(meta.a).addr(m).addr(hh.a).addr(meta.a).u32(h as u32).u32(ff as u32).u32(0).addr(self.grid).u32(kg).addr(ext.0).u32(ext.1).u32(ext.2);
         if x {
-            self.g.dispatch2("moe1_gux", &p, ff.div_ceil(8) as u32, hits.len() as u32);
+            self.g.dispatch2(expert_pipe("moe1_gux", kg), &p, ff.div_ceil(8) as u32, hits.len() as u32);
         } else {
-            self.g.dispatch2("moe1_gu", &p, ff as u32, hits.len() as u32);
+            self.g.dispatch2(expert_pipe("moe1_gu", kg), &p, ff as u32, hits.len() as u32);
         }
         self.g.barrier();
         let p = Push::new().addr(meta.a).addr(hh.a).addr(yh.a).addr(meta.a).u32(ff as u32).u32(h as u32).u32(hits.len() as u32).u32(0).addr(self.grid).u32(kd).addr(ext.0).u32(ext.1).u32(ext.2);
-        self.g.dispatch(if x { "moe1_dnx" } else { "moe1_down" }, &p, h.div_ceil(16) as u32);
+        self.g.dispatch(expert_pipe(if x { "moe1_dnx" } else { "moe1_down" }, kd), &p, h.div_ceil(16) as u32);
         self.g.barrier();
     }
 
@@ -1820,19 +1843,19 @@ impl GpuModel {
             self.g.dispatch("share1", &p, 1);
             self.g.barrier();
             let p = Push::new().addr(o.a).addr(m.a).addr(o.at(512)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(grid).u32(kg).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-            self.g.dispatch2("moen_gu", &p, dm.ff as u32, (n * dm.nu) as u32);
+            self.g.dispatch2(expert_pipe("moen_gu", kg), &p, dm.ff as u32, (n * dm.nu) as u32);
             self.g.barrier();
             let p = Push::new().addr(o.a).addr(bh.a).addr(yx.a).addr(o.at(576)).u32(dm.ff as u32).u32(dm.h as u32).addr(grid).u32(kd).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-            self.g.dispatch2("moen_down", &p, groups(dm.h, 4), (n * dm.nu) as u32);
+            self.g.dispatch2(expert_pipe("moen_down", kd), &p, groups(dm.h, 4), (n * dm.nu) as u32);
         }
         let alone = if both.is_some() { 0 } else { n };
         for t in 0..alone {
             let tb = tab.a + (t * ts * 4) as u64;
             let p = Push::new().addr(tb + 32).addr(m.at(t * dm.h)).addr(bh.at(t * dm.nu * dm.ff)).addr(tb).u32(dm.h as u32).u32(dm.ff as u32).u32(1).addr(grid).u32(kg).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
             if x {
-                self.g.dispatch2("moe1_gux", &p, dm.ff.div_ceil(8) as u32, dm.nu as u32);
+                self.g.dispatch2(expert_pipe("moe1_gux", kg), &p, dm.ff.div_ceil(8) as u32, dm.nu as u32);
             } else {
-                self.g.dispatch2("moe1_gu", &p, dm.ff as u32, dm.nu as u32);
+                self.g.dispatch2(expert_pipe("moe1_gu", kg), &p, dm.ff as u32, dm.nu as u32);
             }
         }
         if alone > 0 {
@@ -1841,7 +1864,7 @@ impl GpuModel {
         for t in 0..alone {
             let tb = tab.a + (t * ts * 4) as u64;
             let p = Push::new().addr(tb + 32).addr(bh.at(t * dm.nu * dm.ff)).addr(yx.at(t * dm.h)).addr(tb).u32(dm.ff as u32).u32(dm.h as u32).u32(0).u32(1).addr(grid).u32(kd).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-            self.g.dispatch(if x { "moe1_dnx" } else { "moe1_down" }, &p, dm.h.div_ceil(16) as u32);
+            self.g.dispatch(expert_pipe(if x { "moe1_dnx" } else { "moe1_down" }, kd), &p, dm.h.div_ceil(16) as u32);
         }
     }
 
@@ -2709,16 +2732,16 @@ impl GpuModel {
             if !int8 {
                 let p = Push::new().addr(meta.a).addr(m.a).addr(meta.at(ho.pairs)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(self.grid).u32(kg).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
                 if n <= 8 {
-                    self.g.dispatch2("moen_gu", &p, dm.ff as u32, items as u32);
+                    self.g.dispatch2(expert_pipe("moen_gu", kg), &p, dm.ff as u32, items as u32);
                 } else {
-                    self.g.dispatch2("moe_gu", &p, groups(dm.ff, 64), items as u32);
+                    self.g.dispatch2(expert_pipe("moe_gu", kg), &p, groups(dm.ff, 64), items as u32);
                 }
                 self.g.barrier();
                 let p = Push::new().addr(meta.a).addr(bh.a).addr(yexp.a).addr(meta.at(ho.pw)).u32(dm.ff as u32).u32(dm.h as u32).addr(self.grid).u32(kd).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
                 if n <= 8 {
-                    self.g.dispatch2("moen_down", &p, groups(dm.h, 4), items as u32);
+                    self.g.dispatch2(expert_pipe("moen_down", kd), &p, groups(dm.h, 4), items as u32);
                 } else {
-                    self.g.dispatch2("moe_down", &p, groups(dm.h, 64), items as u32);
+                    self.g.dispatch2(expert_pipe("moe_down", kd), &p, groups(dm.h, 64), items as u32);
                 }
                 if !self.pipe {
                     self.g.submit()?;

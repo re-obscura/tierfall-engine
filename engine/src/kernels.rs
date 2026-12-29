@@ -102,7 +102,7 @@ unsafe fn quantize_k_avx2(x: &[f32]) -> Q8K {
 }
 
 pub fn k_path(ty: u32, cols: usize) -> bool {
-    matches!(ty, 12 | 13 | 14 | 16 | 17 | 18 | 19 | 21 | 22 | 23) && cols % 256 == 0 && has_avx2() && !exact()
+    matches!(ty, 12 | 13 | 14 | 16 | 17 | 18 | 19 | 21 | 22 | 23 | 29) && cols % 256 == 0 && has_avx2() && !exact()
 }
 
 fn exact() -> bool {
@@ -120,6 +120,7 @@ macro_rules! dispatch_k {
             17 => dot_iq2xs_n::<$n>($row, $qx),
             22 => dot_iq2s_n::<$n>($row, $qx),
             19 => dot_iq1s_n::<$n>($row, $qx),
+            29 => dot_iq1m_n::<$n>($row, $qx),
             18 => dot_iq3xxs_n::<$n>($row, $qx),
             21 => dot_iq3s_n::<$n>($row, $qx),
             _ => dot_iq4xs_n::<$n>($row, $qx),
@@ -425,6 +426,51 @@ unsafe fn dot_iq1s_n<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
         return dot_iq1s_deposit::<N>(row, qx);
     }
     dot_iq1s_shuffle::<N>(row, qx)
+}
+
+static IQ1M_CODES: [u64; 4096] = {
+    let mut t = [0u64; 4096];
+    let mut i = 0;
+    while i < 4096 {
+        let shift = if i & 2048 != 0 { -1 } else { 1 };
+        let mut j = 0;
+        while j < 8 {
+            let c = ((crate::iq1grid::IQ1_PACKED[i & 2047] >> (2 * j)) & 3) as i32;
+            t[i] |= ((8 * (c - 1) + shift) as i8 as u8 as u64) << (8 * j);
+            j += 1;
+        }
+        i += 1;
+    }
+    t
+};
+
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma,f16c"))]
+unsafe fn dot_iq1m_n<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
+    let g = &IQ1M_CODES;
+    let xq: [*const i8; N] = std::array::from_fn(|t| qx[t].q.as_ptr());
+    let xd: [*const f32; N] = std::array::from_fn(|t| qx[t].d.as_ptr());
+    let mut acc = [_mm256_setzero_ps(); N];
+    for (sb, b) in row.chunks_exact(56).enumerate() {
+        let d = 0.125 * quant::iq1m_scale(b);
+        let mut sumi = [_mm256_setzero_si256(); N];
+        for ib in 0..8 {
+            let at = |l: usize| g[b[4 * ib + l] as usize | ((b[32 + 2 * ib + l / 2] >> (4 * (l % 2))) as usize & 15) << 8] as i64;
+            let w = _mm256_set_epi64x(at(3), at(2), at(1), at(0));
+            let s = (b[48 + ib / 2 * 2] as u32 | (b[49 + ib / 2 * 2] as u32) << 8) >> (6 * (ib % 2));
+            let (s0, s1) = (0x1_0001 * (2 * (s & 7) + 1) as i64, 0x1_0001 * (2 * (s >> 3 & 7) + 1) as i64);
+            let (s0, s1) = (s0 | s0 << 32, s1 | s1 << 32);
+            let sc = _mm256_set_epi64x(s1, s1, s0, s0);
+            let aw = _mm256_sign_epi8(w, w);
+            for t in 0..N {
+                let x = _mm256_loadu_si256(xq[t].add(sb * 256 + 32 * ib) as *const __m256i);
+                sumi[t] = _mm256_add_epi32(sumi[t], dot_scaled!(aw, _mm256_sign_epi8(x, w), sc));
+            }
+        }
+        for t in 0..N {
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * *xd[t].add(sb)), _mm256_cvtepi32_ps(sumi[t]), acc[t]);
+        }
+    }
+    std::array::from_fn(|t| hsum(acc[t]))
 }
 
 pub fn dot_ff(a: &[f32], b: &[f32]) -> f32 {

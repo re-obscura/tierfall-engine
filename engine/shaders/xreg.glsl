@@ -187,9 +187,26 @@ float dot8s_r(uint lo, uint hi, uint s, float xr[32], uint xo) {
 }
 
 float iq_dot32_r(uint kind, U32 w, U32 grid, uint blk, uint ib, float xr[32]) {
+#ifdef IQ1
+    if (kind == 17u) {
+        uint hh = w.v[(blk >> 2) + 8u + (ib >> 1)] >> (16u * (ib & 1u));
+        uint q = w.v[(blk >> 2) + ib];
+        uint sc = iq1m_sc(w, blk, ib);
+        float tot = 0.0;
+        [[unroll]] for (uint l = 0u; l < 4u; l++) {
+            uint h = (hh >> (4u * l)) & 15u;
+            uint g = g1s(grid, ((q >> (8u * l)) & 255u) | ((h & 7u) << 8));
+            float sh = (h & 8u) != 0u ? -1.125 : -0.875;
+            float s = 0.0;
+            [[unroll]] for (uint e = 0u; e < 8u; e++) s += (float((g >> (2u * e)) & 3u) + sh) * xr[8u * l + e];
+            tot += float(2u * ((sc >> (3u * (l >> 1))) & 7u) + 1u) * s;
+        }
+        return iq1m_d(w, blk) * tot;
+    }
+#endif
     float d = unpackHalf2x16(rh(w, blk)).x;
     float sum = 0.0;
-#ifdef DS
+#if defined(DS) || defined(IQ1)
     if (kind == 15u) {
         uint h = rh(w, blk + 34u + 2u * ib);
         uint q = rw(w, blk + 2u + 4u * ib);
