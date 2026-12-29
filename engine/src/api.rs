@@ -23,14 +23,15 @@ const HOLD: usize = 72;
 pub struct Api {
     state: crate::Shared,
     model: Option<String>,
+    variant: Option<String>,
     context: usize,
     busy: Mutex<bool>,
     freed: Condvar,
 }
 
 impl Api {
-    fn new(model: Option<&str>, context: usize) -> Api {
-        Api { state: Arc::new(Mutex::new(crate::State::default())), model: model.map(str::to_string), context, busy: Mutex::new(false), freed: Condvar::new() }
+    fn new(model: Option<&str>, context: usize, variant: Option<&str>) -> Api {
+        Api { state: Arc::new(Mutex::new(crate::State::default())), model: model.map(str::to_string), variant: variant.filter(|s| !s.is_empty()).map(str::to_string), context, busy: Mutex::new(false), freed: Condvar::new() }
     }
 
     fn busy(&self) -> MutexGuard<'_, bool> {
@@ -38,14 +39,14 @@ impl Api {
     }
 }
 
-pub fn run(port: u16, model: Option<&str>, context: usize, idle_secs: u64) {
+pub fn run(port: u16, model: Option<&str>, context: usize, idle_secs: u64, variant: Option<&str>) {
     crate::ipc::API.store(true, Ordering::Relaxed);
     if let Some(Err(f)) = model.map(usable) {
         eprintln!("{}", f.message);
         std::process::exit(1);
     }
     crate::pool::init(crate::compute_threads());
-    let api = Arc::new(Api::new(model, context));
+    let api = Arc::new(Api::new(model, context, variant));
     crate::lock(&api.state).idle_unload_secs = idle_secs;
     crate::spawn_idle_watch(Arc::clone(&api.state));
     crate::ensure_hw(&api.state);
@@ -774,7 +775,7 @@ fn chat(stream: &mut TcpStream, body: &[u8], api: &Arc<Api>) -> Result<(), Fail>
 
     // Keeps the idle watch away until the generation is listed in `gens`.
     crate::lock(&api.state).last_activity = Instant::now();
-    crate::load(&api.state, &model, api.context, None, true).map_err(|e| fail(500, e))?;
+    crate::load(&api.state, &model, api.context, api.variant.as_deref(), true).map_err(|e| fail(500, e))?;
     if gone(stream) {
         return Ok(()); // loading cannot be interrupted
     }
@@ -868,7 +869,7 @@ mod tests {
 
     fn served() -> TcpStream {
         let (client, server) = pair();
-        std::thread::spawn(move || handle_conn(server, &Arc::new(Api::new(None, 4096))));
+        std::thread::spawn(move || handle_conn(server, &Arc::new(Api::new(None, 4096, None))));
         client
     }
 
@@ -1178,7 +1179,7 @@ mod tests {
 
     #[test]
     fn one_slot() {
-        let api = Arc::new(Api::new(None, 4096));
+        let api = Arc::new(Api::new(None, 4096, None));
         let (client, mut server) = pair();
         let slot = take_slot(&api, &mut server, Duration::ZERO).unwrap().unwrap();
         assert_eq!(take_slot(&api, &mut server, Duration::from_millis(20)).err().unwrap().status, 503);
@@ -1218,7 +1219,7 @@ mod tests {
     #[test]
     fn panic_in_the_engine_frees_everything() {
         let _one = engine();
-        let api = Arc::new(Api::new(None, 4096));
+        let api = Arc::new(Api::new(None, 4096, None));
         let (_client, mut server) = pair();
         let id = new_id("test-");
         let running = Running { id: id.clone(), slot: take_slot(&api, &mut server, Duration::ZERO).unwrap().unwrap() };

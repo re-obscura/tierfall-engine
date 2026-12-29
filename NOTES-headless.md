@@ -64,10 +64,24 @@
 
 ## Status / TODO
 - [x] fork + engine build (API mode + tools)
-- [x] host-KV shaders + Rust patch compiled
-- [ ] model download finish + inspect quants
-- [ ] test baseline (no LMX_KV_HOST) short ctx, compare with host-KV short ctx (logits/quality)
-- [ ] test 512K context synthetic, RAM measurement
-- [ ] speed measurements on 2060 (functional), then 3070 later
-- [ ] OpenCode provider config + tool-call loop test + prefix cache check
-- [ ] run-api.sh / systemd unit
+- [x] host-KV shaders + Rust patch compiled (25 api unit tests pass)
+- [x] model download + sha256 verified (SC117 UD-Q4_K_M uncensored, 2 shards + turbo)
+- [x] inspect: 41 blocks in gguf (40 + 1 MTP stripped), 912 tensors; types Q8_0/Q5_K/Q6_K/IQ4_XS/Q4_K/IQ4_NL/BF16/F16/F32 — all supported
+- [x] baseline PPL (no host KV, ctx 4096): ppl 9.6226, top-1 50.1%, 16.49 tok/s (2060, no turbo)
+- [x] host-KV PPL (ctx 4096, same text 2165 tok): ppl 9.5883, top-1 50.0%, 18.58 tok/s — matches (sparse path + page crossing exercised)
+- [x] prefill batched path (4472-tok prompt): coherent answer, 58 tok in 3.5s (16.6 tok/s)
+- [x] 512K prealloc test (LMX_KV_PREALLOC=524288): 3230 host pages (~5.7 GB) allocated, generation works: VRAM 5.27 GB, 490 slots, budget 5.51 GB
+- [x] API: /health, /v1/models, chat completions (SSE + non-stream usage), tool_calls OK (get_weather -> {"city":"Paris"})
+- [x] prefix reuse across turns: req2 17.8 tok/s (206 tokens prompt reused), req3 13.1 tok/s
+- [x] --variant <dir> added to api; run-api.sh default PORT=8789, variant sc117-ud-q4_k_m
+- [x] OpenCode provider `localmaxxer` added to ~/.config/opencode/opencode.jsonc (baseURL 127.0.0.1:8789/v1, ctx 524288, tools)
+- [ ] 3070: bench, turbo on, speed target 70+ agent (uncensored UD-Q4_K_M is heavier: experts avg ~5.1 bpw (down Q5_K/Q6_K 5.71, gate/up IQ4_XS/Q4_K/Q5_K 4.67), attn Q8_0/Q5_K 8.23 → 20.2 GB experts + ~3 GB body; slower than official Q4_K_M)
+- [ ] if 3070 speed < 70: try SC117 UD-IQ4_XS (32.0 GB) or Abiray i1-Q4_K_M (36.0 GB) — knownBuilds in PR #60
+- [ ] iGPU BIOS + monitor on motherboard when 3070 arrives
+
+## Notes
+- Ports 8787 (node limitesd.mjs) and 8788 (python3) are busy on this box -> use 8789.
+- Freed before model tests (user approved): 80 leaked OpenCode MCP server procs (~2.5 GB), Chrome (~1.1 GB + 160 MB VRAM), Sunshine (restarted itself via launcher).
+- 2060 6 GB: no room for Turbo drafter (mtp_extra ~1 GB), use LMX_NOTURBO=1; on 3070 leave Turbo on.
+- API streaming holds short answers (HOLD=72 tokens) -> short replies arrive at the end; non-stream has usage.
+- LMX_KV_PREALLOC is a test knob only (re-runs ensure_kv on every new session); do not use in production.

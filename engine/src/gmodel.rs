@@ -1005,7 +1005,17 @@ impl GpuModel {
         for (b, n) in list {
             self.g.fill_zero(b, n);
         }
-        self.g.submit_wait()
+        self.g.submit_wait()?;
+        if self.kv_host {
+            // Testing aid: preallocate the host KV pages up to N tokens (LMX_KV_PREALLOC).
+            if let Ok(v) = std::env::var("LMX_KV_PREALLOC") {
+                if let Ok(n) = v.parse::<usize>() {
+                    self.ensure_kv(n.min(self.max_t))?;
+                    self.g.submit_wait()?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn snapshot(&mut self) -> Result<(), String> {
