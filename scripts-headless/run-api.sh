@@ -14,11 +14,13 @@
 #   LMX_SPEC_STATS=1 log spec acceptance stats per API request
 #   LMX_KV_PREALLOC=N  test only: allocate host KV for N tokens at every session start
 #   LMX_NOMM8=1      disable two-pass int8 dense prefill (default on; bit-identical old path)
+#   LMX_STREAM=0     heavy GPU cache misses handled by CPU experts (default 0); N>0 streams them to GPU via host BAR (old 48, slow on PCIe)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 export LMX_MODELS="${LMX_MODELS:-$HOME/.local/share/LocalMaxxer/models}"
 export LMX_KV_HOST="${LMX_KV_HOST:-1}"
 export LMX_MARGIN_MB="${LMX_MARGIN_MB:-200}"
+export LMX_STREAM="${LMX_STREAM:-0}"
 PORT="${PORT:-8789}"
 CTX="${CTX:-524288}"
 MODEL="${MODEL:-qwen4-35b-a3b}"

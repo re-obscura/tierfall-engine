@@ -328,6 +328,7 @@ impl Gpu {
             ("attn_gqa_g", ATTN_GQA_G),
             ("moen_gu", MOEN_GU),
             ("moen_down", MOEN_DOWN),
+            ("moen_down_k3", MOEN_DOWN_K3),
             ("wait1", WAIT1),
             ("wait2", WAIT2),
             ("share1", SHARE1),

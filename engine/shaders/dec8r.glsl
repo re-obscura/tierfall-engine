@@ -327,3 +327,23 @@ void dec3_words(uint a, uint b, uint shift, float d, float m, out float v[8]) {
     v[6] = d * float((b >> 16u) & 15u) - m;
     v[7] = d * float((b >> 24u) & 15u) - m;
 }
+
+void dec3r_k(U32 w, uint cols, uint row, uint k0, uint part, out float v[8]) {
+    uint j = k0 >> 5;
+    uint sb = j >> 3;
+    uint s = j & 7u;
+    uint base = row * ((cols >> 8) * 36u) + sb * 36u;
+    vec2 dm = unpackHalf2x16(w.v[base]);
+    uint scv;
+    uint mn;
+    if (s < 4u) {
+        scv = q4k_byte(w, base + 1u, s) & 63u;
+        mn = q4k_byte(w, base + 1u, s + 4u) & 63u;
+    } else {
+        scv = (q4k_byte(w, base + 1u, s + 4u) & 0xFu) | ((q4k_byte(w, base + 1u, s - 4u) >> 6u) << 4u);
+        mn = (q4k_byte(w, base + 1u, s + 4u) >> 4u) | ((q4k_byte(w, base + 1u, s) >> 6u) << 4u);
+    }
+    uint qb = base + 4u + 8u * (s >> 1) + part * 2u;
+    uint shift = 4u * (s & 1u);
+    dec3_words(w.v[qb] >> shift, w.v[qb + 1u] >> shift, 0u, dm.x * float(scv), dm.y * float(mn), v);
+}

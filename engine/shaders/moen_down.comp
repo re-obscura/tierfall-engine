@@ -79,7 +79,11 @@ void main() {
         uint q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u, q4 = 0u, q5 = 0u, q6 = 0u, q7 = 0u;
         float dq = 0.0;
         float mq = 0.0;
+#ifdef K3ONLY
+        if (live) {
+#else
         if (p.kind == 3u && live) {
+#endif
             uint sb = j >> 3;
             uint ss = j & 7u;
             uint base = r * ((p.cols >> 8) * 36u) + sb * 36u;
@@ -109,6 +113,11 @@ void main() {
             float v[8];
             [[unroll]] for (uint e = 0u; e < 8u; e++) v[e] = 0.0;
             if (live) {
+#ifdef K3ONLY
+                uint a = part == 0u ? q0 : (part == 1u ? q2 : (part == 2u ? q4 : q6));
+                uint b = part == 0u ? q1 : (part == 1u ? q3 : (part == 2u ? q5 : q7));
+                dec3_words(a, b, 4u * (j & 1u), dq, mq, v);
+#else
                 if (p.kind == 3u) {
                     uint a = part == 0u ? q0 : (part == 1u ? q2 : (part == 2u ? q4 : q6));
                     uint b = part == 0u ? q1 : (part == 1u ? q3 : (part == 2u ? q5 : q7));
@@ -117,6 +126,7 @@ void main() {
                     uint k0 = j << 5;
                     dec8r(dw, p.grid, p.kind, p.cols, r, k0, part, v);
                 }
+#endif
             }
             uint nv = pc * pic;
             for (uint i = tid; i < nv; i += 256u) {
@@ -150,7 +160,11 @@ void main() {
                 uint k0 = jj << 5;
                 for (uint part = 0u; part < 4u; part++) {
                     float v[8];
+#ifdef K3ONLY
+                    dec3r_k(dw, p.cols, r, k0, part, v);
+#else
                     dec8r(dw, p.grid, p.kind, p.cols, r, k0, part, v);
+#endif
                     uint jv = jj * 8u + part * 2u;
                     DTOKV(0, a0)
                     DTOKV(1, a1)

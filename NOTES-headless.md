@@ -219,3 +219,20 @@
   **Enabled by default** (`LMX_NOMM8=1` or `LMX_MM8=0` to disable; opt-out stays bit-identical to old path).
   API 5-scenario with mm8 (2060, 512K/m200, 429 slots): code **31.3**, explain **28.8**, agent **12.4**, copy **22.6**,
   tool **12.4** tok/s (agent output 42 tok vs 9.4-10.6 before; copy 91 tok).
+- **Big decode win: disable host-BAR GPU expert streaming (`LMX_STREAM=0`, now default).**
+  Heavy GPU cache misses (`list.len() >= 3`) were copied into `Mem::Upload` host memory and read by GPU shaders over PCIe
+  (~5 GB/s); 2140/12800 pairs (21.7%) were streamed in the 27-token 512K/m200 run. GPU kernel time was therefore dominated
+  by PCIe latency in `moen_gu`/`moen_down`: stream=48 GPU busy **383 ms**, `moen_gu` **139 ms**, `moen_down` **79 ms**;
+  stream=0 GPU busy **293 ms**, `moen_gu` **62 ms**, `moen_down` **31 ms**; CPU experts 4.7 -> 7.2 ms/token (overlapped).
+  `LMX_STREAM=0` API (2060, 512K/m200, 430 slots, IQ4_XS, Universal):
+  code **38.6** (was 29.1), explain **33.1** (28.3), agent **15.7** (12.4), copy **30.5** (19.2), tool **18.0** (8.4) tok/s
+  in the paired run; default rerun: code 42.0, explain 31.5, agent 15.2, copy 24.9, tool 14.1 (short outputs vary).
+  `LMX_STREAM=N` (N>0) re-enables the old host streaming path; smoke PASS, `cargo test --release` 52/52.
+  Caveat: previous streamed heavy misses are now computed by CPU experts (Q8K per-256) instead of GPU FP32, so outputs can
+  differ slightly from the streaming path; this is the same pre-existing CPU/GPU expert precision mismatch recorded above.
+- Kernel-shader occupancy probe (`VK_KHR_pipeline_executable_properties` stats via a temporary dev tool):
+  `moen_gu` generic = 64 regs / 226 KB binary -> 2x512-thread WGs/SM (full occupancy), fastest.
+  K9-only specialization = 81 regs / 39 KB -> 1 WG/SM, slower (139 -> 151 ms); hoisted K9 = 83 regs / 170 ms;
+  WS codebook table = 64 regs / 33 KB / 141 ms; WG256/384 = 80 regs / 140-144 ms; sequential gate/up = 83 regs / 164 ms.
+  Kept generic `moen_gu`. `moen_down_k3` (kind3 compile-time specialization) = 64 regs, binary 106 -> 16 KB, ~0.5-1 ms
+  win per 27 tokens, output bit-identical; kept.

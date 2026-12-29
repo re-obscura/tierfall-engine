@@ -285,6 +285,9 @@ pub fn gpu_kind(ty: u32) -> Option<u32> {
 }
 
 pub fn expert_pipe(name: &'static str, kind: u32) -> &'static str {
+    if name == "moen_down" && kind == 3 {
+        return "moen_down_k3";
+    }
     if !matches!(kind, 15 | 17) {
         return name;
     }
@@ -744,7 +747,7 @@ impl GpuModel {
         }
         let n = slots.len();
         let stream_slot = layer_size.iter().copied().max().unwrap_or(0) as usize;
-        let stream_n = std::env::var("LMX_STREAM").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(48);
+        let stream_n = std::env::var("LMX_STREAM").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let stream_cap = stream_slot * stream_n;
         let stream = if gpu_exp && stream_cap > 0 { Some(g.host_buffer(stream_cap as u64)?) } else { None };
         let mut gm = GpuModel {

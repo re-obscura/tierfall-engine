@@ -42,6 +42,12 @@ fn main() {
             add(&src, &format!("iq1_{name}"), "IQ1", false);
         }
     }
+    {
+        let dst = out.join("moen_down_k3.spv");
+        let src = shaders.join("moen_down.comp");
+        compile_defs(&glslang, &src, &shaders, &dst, &["K3ONLY"]);
+        list.push_str(&format!("pub const MOEN_DOWN_K3: &[u8] = include_bytes!(r\"{}\");\n", dst.display()));
+    }
     list.push_str(&format!("pub const DEEP: &[(&str, &[u8])] = &[{deep}];\n"));
     list.push_str(&format!("pub const IQ1: &[(&str, &[u8])] = &[{iq1}];\n"));
     std::fs::write(out.join("shaders.rs"), list).unwrap();
@@ -59,6 +65,22 @@ fn compile(glslang: &Path, src: &Path, shaders: &Path, dst: &Path, with: &str) {
     match cmd.arg("-o").arg(dst).arg(src).status() {
         Ok(s) if s.success() => {}
         Ok(s) => panic!("shader compile failed ({s}) for {}", src.display()),
+        Err(e) => panic!("cannot run glslang at {}: {e}", glslang.display()),
+    }
+}
+
+fn compile_defs(glslang: &Path, src: &Path, shaders: &Path, dst: &Path, defs: &[&str]) {
+    let mut cmd = Command::new(glslang);
+    cmd.args(["-V", "--target-env", "vulkan1.3", "-O"]);
+    if src.parent() != Some(shaders) {
+        cmd.arg(format!("-I{}", shaders.display()));
+    }
+    for d in defs {
+        cmd.arg(format!("-D{d}=1"));
+    }
+    match cmd.arg("-o").arg(dst).arg(src).status() {
+        Ok(s) if s.success() => {}
+        Ok(s) => panic!("shader compile failed ({s}) for {} [{defs:?}]", src.display()),
         Err(e) => panic!("cannot run glslang at {}: {e}", glslang.display()),
     }
 }
