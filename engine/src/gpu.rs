@@ -408,6 +408,16 @@ impl Gpu {
             for (n, spv) in MVI_PIPES {
                 g.add_pipeline(n, spv)?;
             }
+        }
+        if std::env::var("LMX_KQ_NATIVE").is_ok() {
+            if !g.dot8 {
+                return Err("LMX_KQ_NATIVE needs Vulkan 1.3 shader_integer_dot_product".into());
+            }
+            for (n, spv) in MVIQ6_PIPES {
+                g.add_pipeline(n, spv)?;
+            }
+        }
+        if g.dot8 && (std::env::var("LMX_NOMVI").is_err() || std::env::var("LMX_KQ_NATIVE").is_ok()) {
             g.mvi_q = g.buffer(MVI_RING * MVI_SLOT)?.0;
             g.mvi_d = g.buffer(MVI_RING * 8 * 256 * 4)?.0;
             g.mvi_s = g.buffer(MVI_RING * 8 * 256 * 4)?.0;
@@ -1190,9 +1200,23 @@ pub fn upload_weight(g: &mut Gpu, ty: u32, rows: usize, cols: usize, row_bytes: 
             g.upload(b, o, data)?;
             Ok(GpuWeight { kind: if ty == 30 { "mv_bf16" } else { "mv_f32" }, qs: a, sc: 0, rows, cols })
         }
+        14 if std::env::var("LMX_KQ_NATIVE").is_ok() => upload_raw(g, rows, cols, row_bytes, data),
         t if crate::quant::supported(t) && cols % 32 == 0 => upload_weight_q8(g, t, rows, cols, row_bytes, data),
         other => Err(format!("GPU upload of ggml type {other} not supported yet")),
     }
+}
+
+pub fn upload_raw(g: &mut Gpu, rows: usize, cols: usize, row_bytes: usize, data: &[u8]) -> Result<GpuWeight, String> {
+    if cols % 256 != 0 || row_bytes != cols / 256 * 210 {
+        return Err(format!("mv_q6k needs cols % 256 == 0 and row_bytes={}, got cols={cols} row_bytes={row_bytes}", cols / 256 * 210));
+    }
+    if data.len() < rows * row_bytes {
+        return Err(format!("mv_q6k data too short: {} < {}", data.len(), rows * row_bytes));
+    }
+    let size = rows * row_bytes;
+    let (a, b, o) = g.arena_alloc(size as u64)?;
+    g.upload(b, o, &data[..size])?;
+    Ok(GpuWeight { kind: "mv_q6k", qs: a, sc: 0, rows, cols })
 }
 
 pub fn upload_weight_q8(g: &mut Gpu, t: u32, rows: usize, cols: usize, row_bytes: usize, data: &[u8]) -> Result<GpuWeight, String> {
@@ -1244,6 +1268,16 @@ impl RawOut {
 pub static MVX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 pub fn mv(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, first_row: usize, rows: usize, accumulate: bool, alpha: f32) {
+    if w.kind == "mv_q6k" {
+        if first_row != 0 || accumulate || alpha != 1.0 || rows > w.rows {
+            panic!("mv_q6k supports only full-row GEMV (first_row=0, accumulate=false, alpha=1.0)");
+        }
+        let sub = GpuWeight { rows, ..*w };
+        if !mm_q6k(g, &sub, x, y, 1, w.cols) {
+            panic!("mv_q6k: no matching Q6_K GEMV pipeline (cols={})", w.cols);
+        }
+        return;
+    }
     static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let q = matches!(w.kind, "mv_q8" | "mv_q4k");
     let push = Push::new().addr(w.qs).addr(w.sc).addr(x).addr(y).u32(w.cols as u32).u32(first_row as u32).u32(accumulate as u32).f32(alpha);
@@ -1369,6 +1403,71 @@ fn mvi_pipe(cols: usize, n: usize) -> Option<&'static str> {
     MVI_PIPES.get(li * 8 + n - 1).map(|(name, _)| *name)
 }
 
+const MVIQ6_PIPES: [(&str, &[u8]); 48] = [
+    ("mviq6_l8_n1", MVIQ6_L8_N1), ("mviq6_l8_n2", MVIQ6_L8_N2), ("mviq6_l8_n3", MVIQ6_L8_N3), ("mviq6_l8_n4", MVIQ6_L8_N4),
+    ("mviq6_l8_n5", MVIQ6_L8_N5), ("mviq6_l8_n6", MVIQ6_L8_N6), ("mviq6_l8_n7", MVIQ6_L8_N7), ("mviq6_l8_n8", MVIQ6_L8_N8),
+    ("mviq6_l16_n1", MVIQ6_L16_N1), ("mviq6_l16_n2", MVIQ6_L16_N2), ("mviq6_l16_n3", MVIQ6_L16_N3), ("mviq6_l16_n4", MVIQ6_L16_N4),
+    ("mviq6_l16_n5", MVIQ6_L16_N5), ("mviq6_l16_n6", MVIQ6_L16_N6), ("mviq6_l16_n7", MVIQ6_L16_N7), ("mviq6_l16_n8", MVIQ6_L16_N8),
+    ("mviq6_l32_n1", MVIQ6_L32_N1), ("mviq6_l32_n2", MVIQ6_L32_N2), ("mviq6_l32_n3", MVIQ6_L32_N3), ("mviq6_l32_n4", MVIQ6_L32_N4),
+    ("mviq6_l32_n5", MVIQ6_L32_N5), ("mviq6_l32_n6", MVIQ6_L32_N6), ("mviq6_l32_n7", MVIQ6_L32_N7), ("mviq6_l32_n8", MVIQ6_L32_N8),
+    ("mviq6_l64_n1", MVIQ6_L64_N1), ("mviq6_l64_n2", MVIQ6_L64_N2), ("mviq6_l64_n3", MVIQ6_L64_N3), ("mviq6_l64_n4", MVIQ6_L64_N4),
+    ("mviq6_l64_n5", MVIQ6_L64_N5), ("mviq6_l64_n6", MVIQ6_L64_N6), ("mviq6_l64_n7", MVIQ6_L64_N7), ("mviq6_l64_n8", MVIQ6_L64_N8),
+    ("mviq6_l128_n1", MVIQ6_L128_N1), ("mviq6_l128_n2", MVIQ6_L128_N2), ("mviq6_l128_n3", MVIQ6_L128_N3), ("mviq6_l128_n4", MVIQ6_L128_N4),
+    ("mviq6_l128_n5", MVIQ6_L128_N5), ("mviq6_l128_n6", MVIQ6_L128_N6), ("mviq6_l128_n7", MVIQ6_L128_N7), ("mviq6_l128_n8", MVIQ6_L128_N8),
+    ("mviq6_l256_n1", MVIQ6_L256_N1), ("mviq6_l256_n2", MVIQ6_L256_N2), ("mviq6_l256_n3", MVIQ6_L256_N3), ("mviq6_l256_n4", MVIQ6_L256_N4),
+    ("mviq6_l256_n5", MVIQ6_L256_N5), ("mviq6_l256_n6", MVIQ6_L256_N6), ("mviq6_l256_n7", MVIQ6_L256_N7), ("mviq6_l256_n8", MVIQ6_L256_N8),
+];
+
+fn mviq6_pipe(cols: usize, n: usize) -> Option<&'static str> {
+    if n == 0 || n > 8 || cols % 256 != 0 {
+        return None;
+    }
+    let li = match cols / 32 {
+        8 => 0,
+        16 => 1,
+        32 => 2,
+        64 => 3,
+        128 => 4,
+        256 => 5,
+        _ => return None,
+    };
+    MVIQ6_PIPES.get(li * 8 + n - 1).map(|(name, _)| *name)
+}
+
+pub fn mm_q6k(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize) -> bool {
+    let pipe = match mviq6_pipe(w.cols, n) {
+        Some(p) => p,
+        None => return false,
+    };
+    if g.mvi_q == 0 || w.kind != "mv_q6k" || x_stride % 4 != 0 || !g.dot8 {
+        return false;
+    }
+    let nb = w.cols / 32;
+    let rps = 256 / nb;
+    let use_cache = std::env::var("LMX_NOQ8C").is_err();
+    let hit = if use_cache { g.mvi_cache.filter(|c| c.0 == x && c.1 == x_stride && c.2 == w.cols && c.3 == n) } else { None };
+    let (q, d) = if let Some(c) = hit {
+        (c.4, c.5)
+    } else {
+        let k = g.mvi_next % MVI_RING;
+        g.mvi_next += 1;
+        let (q, d, s) = (g.mvi_q + k * MVI_SLOT, g.mvi_d + k * 8 * 256 * 4, g.mvi_s + k * 8 * 256 * 4);
+        let p = Push::new().addr(x).addr(q).addr(d).addr(s).u32(w.cols as u32).u32((n * nb) as u32).u32(x_stride as u32);
+        g.dispatch("q8rows", &p, (n * nb).div_ceil(32) as u32);
+        g.barrier();
+        if use_cache {
+            g.mvi_cache = Some((x, x_stride, w.cols, n, q, d));
+        }
+        (q, d)
+    };
+    let p = Push::new().addr(w.qs).addr(0).addr(q).addr(d).addr(y).u32(w.cols as u32).u32(w.rows as u32).u32(n as u32).u32(w.rows as u32);
+    g.tag_shape(pipe, w.rows, w.cols);
+    static KQG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let cap = *KQG.get_or_init(|| std::env::var("LMX_KQVG").or_else(|_| std::env::var("LMX_MVIG")).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(224).max(1));
+    g.dispatch(pipe, &p, w.rows.div_ceil(rps).min(cap as usize) as u32);
+    true
+}
+
 pub fn mm_int8(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize) -> bool {
     let pipe = match mvi_pipe(w.cols, n) {
         Some(p) => p,
@@ -1441,6 +1540,17 @@ pub fn mm_tiled(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: 
 }
 
 pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize) {
+    if w.kind == "mv_q6k" {
+        let mut c = 0;
+        while c < n {
+            let cnt = (n - c).min(8);
+            if !mm_q6k(g, w, x + (c * x_stride * 4) as u64, y + (c * w.rows * 4) as u64, cnt, x_stride) {
+                panic!("mv_q6k: no matching Q6_K GEMV pipeline (cols={}, n={cnt})", w.cols);
+            }
+            c += cnt;
+        }
+        return;
+    }
     if w.kind == "mv_q40" {
         mm_tiled(g, w, x, y, n, x_stride, w.rows, false);
         return;
@@ -1596,4 +1706,121 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
         .f32(1.0);
     g.tag_shape("mm", w.rows, w.cols);
     g.dispatch2("mm", &push, w.rows.div_ceil(64) as u32, n.div_ceil(64) as u32);
+}
+
+#[cfg(test)]
+mod q6k_tests {
+    fn rd32(b: &[u8], o: usize) -> u32 {
+        u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+    }
+
+    fn load_w(b: &[u8], base: usize, i: usize, sh: u32) -> u32 {
+        let w = base + i;
+        let a = rd32(b, 4 * w);
+        if sh == 0 { a } else { (a >> sh) | (rd32(b, 4 * (w + 1)) << (32 - sh)) }
+    }
+
+    /// Scalar mirror of mviq6.glsl for one 32-column lane of one row.
+    fn lane_q6k(b: &[u8], lane: usize) -> ([i32; 32], f32, [f32; 2]) {
+        let c0 = lane * 32;
+        let sbase = (c0 / 256) * 210;
+        let co = c0 % 256;
+        let hf = co >> 7;
+        let oo = co - hf * 128;
+        let g = oo >> 5;
+        let nib = if g & 2 != 0 { 4 } else { 0 };
+        let qhs = 2 * g;
+        let wbase = sbase;
+        let d = crate::quant::f16_to_f32(u16::from_le_bytes([b[wbase + 208], b[wbase + 209]]));
+        let scb = wbase + 192 + (co >> 4);
+        let sr = [b[scb] as i8 as f32, b[scb + 1] as i8 as f32];
+        let qlb = wbase + hf * 64 + (g & 1) * 32 + (oo & 31);
+        let qhb = wbase + 128 + hf * 32 + (oo & 31);
+        let shlr = (qlb & 3) * 8;
+        let shhr = (qhb & 3) * 8;
+        let mut q6 = [0i32; 32];
+        for k in 0..8 {
+            let qlw = load_w(b, qlb >> 2, k, shlr as u32);
+            let qhw = load_w(b, qhb >> 2, k, shhr as u32);
+            for e in 0..4 {
+                let shift = 8 * e;
+                let v = ((qlw >> (nib + shift)) & 15) | (((qhw >> (qhs + shift)) & 3) << 4);
+                q6[4 * k + e] = v as i32 - 32;
+            }
+        }
+        (q6, d, sr)
+    }
+
+    #[test]
+    fn q6k_scalar_matches_quant_dequant() {
+        let cols = 512usize;
+        let row_bytes = cols / 256 * 210;
+        let mut state = 0x1234_5678u32;
+        let mut b = vec![0u8; row_bytes];
+        for v in &mut b {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = (state >> 24) as u8;
+        }
+        for sb in 0..2 {
+            let fp16 = if sb == 0 { 0x3000u16 } else { 0x2c00u16 }; // 0.125, 0.0625
+            let off = sb * 210 + 208;
+            b[off] = fp16 as u8;
+            b[off + 1] = (fp16 >> 8) as u8;
+        }
+        let mut want = vec![0f32; cols];
+        crate::quant::dequantize(14, &b, cols, &mut want).unwrap();
+        for lane in 0..(cols / 32) {
+            let (q6, d, sr) = lane_q6k(&b, lane);
+            for j in 0..32 {
+                let got = d * sr[j / 16] * q6[j] as f32;
+                let e = want[lane * 32 + j];
+                assert!((got - e).abs() <= 1e-6 * e.abs().max(1e-4), "lane {lane} j {j}: {got} vs {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn q6k_q8_dot_matches_dequant_dot() {
+        let cols = 512usize;
+        let row_bytes = cols / 256 * 210;
+        let mut state = 0x9e37_79b9u32;
+        let mut b = vec![0u8; row_bytes];
+        for v in &mut b {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = (state >> 24) as u8;
+        }
+        let off = 208;
+        b[off] = 0x00;
+        b[off + 1] = 0x30; // 0.125
+        b[210 + 208] = 0x00;
+        b[210 + 209] = 0x30;
+        let mut want = vec![0f32; cols];
+        crate::quant::dequantize(14, &b, cols, &mut want).unwrap();
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32 * 0.7713).sin() * 0.5) + ((i % 7) as f32 - 3.0) * 0.05).collect();
+        let nb = cols / 32;
+        let mut xq = vec![0i8; cols];
+        let mut xs = vec![0f32; nb];
+        for blk in 0..nb {
+            let chunk = &x[blk * 32..blk * 32 + 32];
+            let amax = chunk.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let dd = amax / 127.0;
+            xs[blk] = dd;
+            for (i, v) in chunk.iter().enumerate() {
+                xq[blk * 32 + i] = if dd > 0.0 { (v / dd).round().clamp(-127.0, 127.0) as i8 } else { 0 };
+            }
+        }
+        let mut got = 0f64;
+        let mut exact = 0f64;
+        for lane in 0..nb {
+            let (q6, d, sr) = lane_q6k(&b, lane);
+            let mut d0 = 0i32;
+            let mut d1 = 0i32;
+            for j in 0..32 {
+                if j < 16 { d0 += q6[j] * xq[lane * 32 + j] as i32; } else { d1 += q6[j] * xq[lane * 32 + j] as i32; }
+                exact += want[lane * 32 + j] as f64 * (xq[lane * 32 + j] as f64 * xs[lane] as f64);
+            }
+            got += ((d0 as f32 * sr[0] + d1 as f32 * sr[1]) * d * xs[lane]) as f64;
+        }
+        assert!((got - exact).abs() <= 1e-5 * exact.abs().max(1e-3), "q8 dot {got} vs {exact}");
+    }
 }

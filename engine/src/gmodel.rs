@@ -650,6 +650,12 @@ impl GpuModel {
                 gpu::upload_weight_q8(&mut g, wt.ty, wt.rows, wt.cols, wt.row_bytes(), wt.bytes())?
             } else if wt.cols % 32 == 0 && ((wt.ty == 30 && side8 >= 1) || (wt.ty == 0 && side8 >= 2)) {
                 gpu::upload_weight_q8(&mut g, wt.ty, wt.rows, wt.cols, wt.row_bytes(), wt.bytes())?
+            } else if wt.ty == 14 && std::env::var("LMX_KQ_NATIVE").is_ok() {
+                if name == "output.weight" {
+                    gpu::upload_raw(&mut g, wt.rows, wt.cols, wt.row_bytes(), wt.bytes())?
+                } else {
+                    gpu::upload_weight_q8(&mut g, wt.ty, wt.rows, wt.cols, wt.row_bytes(), wt.bytes())?
+                }
             } else {
                 gpu::upload_weight(&mut g, wt.ty, wt.rows, wt.cols, wt.row_bytes(), wt.bytes())?
             };

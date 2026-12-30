@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LPR 64u
+#define NT_TOK 4u
+#include "mviq6.glsl"
