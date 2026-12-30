@@ -1,0 +1,56 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    U32 sel;
+    U32 entries;
+    U32 uniq;
+    U32 remap;
+    uint slots;
+    uint nsel;
+    uint tlen;
+    uint epoch;
+} p;
+
+// entries[b] = (epoch << SLOT_BITS) | slot, where slot is the request index of
+// the thread that first claimed block b in this call. No slots are wasted.
+const uint SLOT_BITS = 13u;
+const uint SLOT_MASK = (1u << SLOT_BITS) - 1u;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.slots) return;
+    uint stride = p.nsel + 1u;
+    uint tk = idx / stride;
+    uint jj = idx - tk * stride;
+    uint b;
+    if (jj < p.nsel) {
+        b = p.sel.v[tk * p.nsel + jj];
+    } else {
+        uint pos = p.tlen - 1u + tk;
+        b = pos >> 2;
+    }
+    uint ep = p.epoch;
+    uint want = (ep << SLOT_BITS) | idx;
+    uint slot = idx;
+    for (;;) {
+        uint cur = atomicOr(p.entries.v[b], 0u);
+        if ((cur >> SLOT_BITS) == ep) {
+            slot = cur & SLOT_MASK;
+            break;
+        }
+        uint prev = atomicCompSwap(p.entries.v[b], cur, want);
+        if (prev == cur) {
+            slot = idx;
+            p.uniq.v[idx] = b;
+            break;
+        }
+    }
+    p.remap.v[idx] = slot;
+}

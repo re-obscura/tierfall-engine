@@ -1,0 +1,46 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+#include "kvpage.glsl"
+
+layout(push_constant) uniform P {
+    U32 kc;
+    U32 vc;
+    U32 kg;
+    U32 vg;
+    U32 uniq;
+    uint nslots;
+    uint pt;
+    uint n_kv;
+    uint hw;
+} p;
+
+const uint INVALID = 0xFFFFFFFFu;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint rw = p.n_kv * p.hw;
+    uint total = 4u * rw;
+    for (uint s = gl_WorkGroupID.x; s < p.nslots; s += gl_NumWorkGroups.x) {
+        uint b = p.uniq.v[s];
+        if (b != INVALID) {
+            for (uint ix = tid; ix < total; ix += 256u) {
+                uint r = ix / rw;
+                uint w = ix - r * rw;
+                uint kpos = b * 4u + r;
+                uint src = (kpos % p.pt) * rw + w;
+                uint dst = s * total + ix;
+                KVP sk = kv_page(p.kc, kpos, p.pt);
+                KVP sv = kv_page(p.vc, kpos, p.pt);
+                p.kg.v[dst] = sk.v[src];
+                p.vg.v[dst] = sv.v[src];
+            }
+        }
+    }
+}

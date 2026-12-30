@@ -38,6 +38,8 @@ layout(push_constant) uniform P {
     uint window;
     uint has_sink;
     uint nkmax;
+    U32 remap;
+    uint dedup;
 } p;
 
 const uint G = 8u;
@@ -84,7 +86,16 @@ void main() {
         float s1 = -3.0e38;
         if (jj < cnt) {
             uint jx = j0 + jj;
-            KVP kr = kv_scr(p.kg, (tk * p.nkmax + jx) * p.n_kv + kvh, hw);
+            uint krw;
+            if (p.dedup != 0u) {
+                uint rb = tk * (p.nsel + 1u);
+                uint slot = jx < p.nsel * 4u ? p.remap.v[rb + (jx >> 2)] : p.remap.v[rb + p.nsel];
+                uint r = jx < p.nsel * 4u ? (jx & 3u) : (jx - p.nsel * 4u);
+                krw = (slot * 4u + r) * p.n_kv + kvh;
+            } else {
+                krw = (tk * p.nkmax + jx) * p.n_kv + kvh;
+            }
+            KVP kr = kv_scr(p.kg, krw, hw);
             uint ha = 2u * hp;
             float a0 = 0.0;
             float a1 = 0.0;
@@ -140,7 +151,16 @@ void main() {
         if (tid < p.hd) {
             for (uint k = 0u; k < cnt; k++) {
                 uint jx = j0 + k;
-                KVP vr = kv_scr(p.vg, (tk * p.nkmax + jx) * p.n_kv + kvh, hw);
+                uint vrw;
+                if (p.dedup != 0u) {
+                    uint rb = tk * (p.nsel + 1u);
+                    uint slot = jx < p.nsel * 4u ? p.remap.v[rb + (jx >> 2)] : p.remap.v[rb + p.nsel];
+                    uint r = jx < p.nsel * 4u ? (jx & 3u) : (jx - p.nsel * 4u);
+                    vrw = (slot * 4u + r) * p.n_kv + kvh;
+                } else {
+                    vrw = (tk * p.nkmax + jx) * p.n_kv + kvh;
+                }
+                KVP vr = kv_scr(p.vg, vrw, hw);
                 float v = kv_val(vr, 0u, tid, p.hd, p.kvq);
                 float v2 = tid + 256u < p.hd ? kv_val(vr, 0u, tid + 256u, p.hd, p.kvq) : 0.0;
                 for (uint h = 0u; h < G; h++) {
