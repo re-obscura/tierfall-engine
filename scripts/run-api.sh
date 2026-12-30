@@ -34,7 +34,10 @@ if [ -z "${LMX_SCOPE:-}" ] && command -v systemd-run >/dev/null 2>&1 && systemct
 fi
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 if [ -z "${LMX_MODELS:-}" ]; then
-  if [ -d "$HOME/.local/share/tierfall/models" ]; then
+  PROJECT_MODELS="$(cd "$HERE/.." && pwd)/models"
+  if [ -d "$PROJECT_MODELS" ]; then
+    export LMX_MODELS="$PROJECT_MODELS"
+  elif [ -d "$HOME/.local/share/tierfall/models" ]; then
     export LMX_MODELS="$HOME/.local/share/tierfall/models"
   elif [ -d "$HOME/.local/share/LocalMaxxer/models" ]; then
     export LMX_MODELS="$HOME/.local/share/LocalMaxxer/models"
