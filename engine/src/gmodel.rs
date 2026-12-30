@@ -613,7 +613,7 @@ impl GpuModel {
         } else {
             (None, None)
         };
-        let kv_dedup_on = std::env::var("LMX_KV_DEDUP").map(|v| v != "0").unwrap_or(true);
+        let kv_dedup_on = std::env::var("LMX_KV_DEDUP").map(|v| !matches!(v.as_str(), "0" | "false" | "off")).unwrap_or(true);
         let (kv_dedup, kv_entries, kv_uniq, kv_remap) = if kv_host && kv_dedup_on {
             let eb = nblk;
             let (ea, ebuf) = g.buffer((eb * 4) as u64)?;
@@ -1970,7 +1970,9 @@ impl GpuModel {
             let sub = (n - t0).min(ZT);
             let tlen = (pos0 + t0 + 1) as u32;
             let sel_a = sel.a + (t0 * NSEL * 4) as u64;
-            let dedup = self.kv_dedup && (pos0 + t0) / 4 > NSEL;
+            // Block dedup only pays off when several tokens share the same 512-block selection.
+            // A single token (plain decode, sub == 1) has 513 distinct blocks: use plain gather.
+            let dedup = self.kv_dedup && sub > 1 && (pos0 + t0) / 4 > NSEL;
             let remap_a = if dedup { self.kv_remap.expect("host kv dedup remap").a } else { kg.a };
             if dedup {
                 let entries = self.kv_entries.expect("host kv dedup entries");
