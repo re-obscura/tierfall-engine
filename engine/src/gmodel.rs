@@ -2311,7 +2311,8 @@ impl GpuModel {
                     .u32(tlen).u32(dm.nkv as u32).u32(dm.hd as u32).u32(group).u32(NSEL as u32)
                     .f32(scale).u32(dm.nh as u32).u32(self.kv_q8 as u32).u32(win as u32).u32(sinks.is_some() as u32).u32(nkmax)
                     .addr(remap_a).u32(dedup);
-                self.g.dispatch(if dm.hd <= 256 { "attn_gqa_g256" } else { "attn_gqa_g" }, &p, (sub * dm.nkv) as u32);
+                let fast = std::env::var("LMX_ATTN_FAST").as_deref() == Ok("1");
+                self.g.dispatch(if dm.hd <= 256 { if fast { "attn_gqa_g256f" } else { "attn_gqa_g256" } } else { "attn_gqa_g" }, &p, (sub * dm.nkv) as u32);
             }
             t0 += sub;
             if t0 < n {
