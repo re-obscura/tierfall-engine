@@ -6,7 +6,7 @@ use crate::model;
 use crate::tokenizer::{self, ChatMessage, Effort, StreamDecoder};
 use crate::tools;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -266,6 +266,68 @@ fn env_verify_argmax() -> bool {
         Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"),
         None => true,
     }
+}
+
+/// Native MTP phase timing (env-gated `LMX_MTP_STATS=1`, default off).
+fn mtp_stats_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LMX_MTP_STATS").is_ok())
+}
+
+/// Accumulated nanoseconds/counts for `spec_mtp_once`, read as a per-request
+/// delta at the end of `turn_once` so no logging runs in the hot loop.
+struct MtpStats {
+    draft_ns: AtomicU64,
+    draft_calls: AtomicU64,
+    verify_ns: AtomicU64,
+    rollback_ns: AtomicU64,
+    restore_ns: AtomicU64,
+    catchup_ns: AtomicU64,
+    save_ns: AtomicU64,
+    maintain_ns: AtomicU64,
+    verifies: AtomicU64,
+    offered: AtomicU64,
+    accepted: AtomicU64,
+}
+
+impl MtpStats {
+    const fn new() -> Self {
+        Self {
+            draft_ns: AtomicU64::new(0),
+            draft_calls: AtomicU64::new(0),
+            verify_ns: AtomicU64::new(0),
+            rollback_ns: AtomicU64::new(0),
+            restore_ns: AtomicU64::new(0),
+            catchup_ns: AtomicU64::new(0),
+            save_ns: AtomicU64::new(0),
+            maintain_ns: AtomicU64::new(0),
+            verifies: AtomicU64::new(0),
+            offered: AtomicU64::new(0),
+            accepted: AtomicU64::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> [u64; 11] {
+        [
+            self.draft_ns.load(Ordering::Relaxed),
+            self.draft_calls.load(Ordering::Relaxed),
+            self.verify_ns.load(Ordering::Relaxed),
+            self.rollback_ns.load(Ordering::Relaxed),
+            self.restore_ns.load(Ordering::Relaxed),
+            self.catchup_ns.load(Ordering::Relaxed),
+            self.save_ns.load(Ordering::Relaxed),
+            self.maintain_ns.load(Ordering::Relaxed),
+            self.verifies.load(Ordering::Relaxed),
+            self.offered.load(Ordering::Relaxed),
+            self.accepted.load(Ordering::Relaxed),
+        ]
+    }
+}
+
+static MTP_STATS: MtpStats = MtpStats::new();
+
+fn mtp_stats_add(cell: &AtomicU64, t: Instant) {
+    cell.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
 fn envf(name: &str, dflt: f32, lo: f32, hi: f32) -> f32 {
@@ -765,12 +827,16 @@ impl GpuState {
         let q = s.pos;
         let mut drafts: Vec<u32> = Vec::with_capacity(reach);
         let mut qdists: Vec<Vec<(u32, f32)>> = Vec::new();
+        let stats = mtp_stats_on();
         let greedy = params.temp <= 0.0;
         if !greedy {
             qdists.reserve(reach);
         }
         let mut tok = anchor;
+        let mut draft_steps = 0u64;
+        let td = stats.then(Instant::now);
         for i in 0..reach {
+            draft_steps += 1;
             let r = if i == 0 { self.model.mtp_draft_prev(tok, q) } else { self.model.mtp_draft_chain(tok, q + i) };
             let lg = match r {
                 Ok(lg) => lg,
@@ -799,6 +865,10 @@ impl GpuState {
                 break;
             }
         }
+        if let Some(t) = td {
+            mtp_stats_add(&MTP_STATS.draft_ns, t);
+            MTP_STATS.draft_calls.fetch_add(draft_steps, Ordering::Relaxed);
+        }
         if drafts.is_empty() {
             return Ok(None);
         }
@@ -806,60 +876,112 @@ impl GpuState {
         toks.push(anchor);
         toks.extend_from_slice(&drafts);
         let before = s.clone();
-        let lg = match self.model.forward_verify(s, &toks, false) {
-            Ok(v) => v,
-            Err(e) => {
-                if e != crate::gmodel::LATE {
-                    self.live = None;
+        let tv = stats.then(Instant::now);
+        // In the greedy path with no bans the verify only needs the argmax of
+        // each row (same dmax fast path as `spec_once`): LMX_VERIFY_ARGMAX=0
+        // keeps the old full-logits verify + CPU scan.
+        let fast = greedy && bans.is_empty() && env_verify_argmax();
+        let (acc, next) = if fast {
+            let t = match self.model.forward_verify_argmax(s, &toks) {
+                Ok(v) => v,
+                Err(e) => {
+                    if e != crate::gmodel::LATE {
+                        self.live = None;
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
-        };
-        let vocab = self.model.cpu.cfg.vocab;
-        let mut acc = 0usize;
-        let next = if greedy {
-            loop {
-                let row = &lg[acc * vocab..(acc + 1) * vocab];
-                let t = draw_but(row, bans, params.temp, params.top_k, params.top_p, rng);
-                if acc < drafts.len() && t == drafts[acc] {
-                    acc += 1;
-                    continue;
-                }
-                break t;
-            }
+            };
+            greedy_accept(&t, &drafts, drafts.len())
         } else {
-            loop {
-                let row = &lg[acc * vocab..(acc + 1) * vocab];
-                if acc == drafts.len() {
-                    break draw_but(row, bans, params.temp, params.top_k, params.top_p, rng);
+            let lg = match self.model.forward_verify(s, &toks, false) {
+                Ok(v) => v,
+                Err(e) => {
+                    if e != crate::gmodel::LATE {
+                        self.live = None;
+                    }
+                    return Err(e);
                 }
-                let p = dist_but(row, bans, params.temp, params.top_k, params.top_p);
-                match crate::ngpool::mix_accept(&p, &qdists[acc], None, 0.0, drafts[acc], rng) {
-                    None => {
+            };
+            if let Some(t) = tv {
+                mtp_stats_add(&MTP_STATS.verify_ns, t);
+            }
+            let vocab = self.model.cpu.cfg.vocab;
+            if greedy {
+                let mut acc = 0usize;
+                let next = loop {
+                    let row = &lg[acc * vocab..(acc + 1) * vocab];
+                    let t = draw_but(row, bans, params.temp, params.top_k, params.top_p, rng);
+                    if acc < drafts.len() && t == drafts[acc] {
                         acc += 1;
                         continue;
                     }
-                    Some(t) => break t,
-                }
+                    break t;
+                };
+                (acc, next)
+            } else {
+                let mut acc = 0usize;
+                let next = loop {
+                    let row = &lg[acc * vocab..(acc + 1) * vocab];
+                    if acc == drafts.len() {
+                        break draw_but(row, bans, params.temp, params.top_k, params.top_p, rng);
+                    }
+                    let p = dist_but(row, bans, params.temp, params.top_k, params.top_p);
+                    match crate::ngpool::mix_accept(&p, &qdists[acc], None, 0.0, drafts[acc], rng) {
+                        None => {
+                            acc += 1;
+                            continue;
+                        }
+                        Some(t) => break t,
+                    }
+                };
+                (acc, next)
             }
         };
+        if let Some(t) = tv {
+            if fast {
+                mtp_stats_add(&MTP_STATS.verify_ns, t);
+            }
+            MTP_STATS.verifies.fetch_add(1, Ordering::Relaxed);
+            MTP_STATS.offered.fetch_add(drafts.len() as u64, Ordering::Relaxed);
+            MTP_STATS.accepted.fetch_add(acc as u64, Ordering::Relaxed);
+        }
         if acc < drafts.len() {
+            let t = stats.then(Instant::now);
             if let Err(e) = self.model.rollback_to(s, &before, &toks, acc) {
                 self.live = None;
                 return Err(e);
             }
+            if let Some(t) = t {
+                mtp_stats_add(&MTP_STATS.rollback_ns, t);
+            }
         }
+        let t = stats.then(Instant::now);
         self.model.mtp_restore_ik();
+        if let Some(t) = t {
+            mtp_stats_add(&MTP_STATS.restore_ns, t);
+        }
         if acc > 0 {
+            let t = stats.then(Instant::now);
             if let Err(e) = self.model.mtp_fill_catchup(&drafts[..acc], q + 1) {
                 self.live = None;
                 return Err(e);
             }
+            if let Some(t) = t {
+                mtp_stats_add(&MTP_STATS.catchup_ns, t);
+            }
         }
+        let t = stats.then(Instant::now);
         self.model.mtp_save_hprev_from_x(acc);
+        if let Some(t) = t {
+            mtp_stats_add(&MTP_STATS.save_ns, t);
+        }
+        let t = stats.then(Instant::now);
         if let Err(e) = self.model.maintain_n(acc + 1, 3) {
             self.live = None;
             return Err(e);
+        }
+        if let Some(t) = t {
+            mtp_stats_add(&MTP_STATS.maintain_ns, t);
         }
         c.extend_from_slice(&toks[..=acc]);
         Ok(Some((drafts[..acc].to_vec(), next)))
@@ -1436,6 +1558,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     };
     let tok = &engine.tok;
     let cpu = engine.model.as_deref().ok_or("no model is loaded")?;
+    let mtp0 = if mtp_stats_on() { Some(MTP_STATS.snapshot()) } else { None };
     let start = Instant::now();
     let mut gpu_guard = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(st) = gpu_guard.as_ref() {
@@ -1844,6 +1967,21 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     }
     let client = out.end();
     let n = out.n;
+    if let Some(a) = mtp0 {
+        let b = MTP_STATS.snapshot();
+        let d: Vec<u64> = (0..a.len()).map(|i| b[i].saturating_sub(a[i])).collect();
+        let v = d[8];
+        if v > 0 {
+            let per_v = |ns: u64| ns as f64 / (v as f64 * 1e6);
+            let tok_v = (d[10] + v) as f64 / v as f64;
+            let dpp = d[1] as f64 / v as f64;
+            let per_draft = if d[1] > 0 { d[0] as f64 / (d[1] as f64 * 1e6) } else { 0.0 };
+            ipc::log("info", format!(
+                "mtp stats: {v} verifies, {:.2} tok/verify ({} accepted / {} drafted); per verify: draft {:.2} ms ({:.1} drafts, {:.2} ms/draft), verify {:.2} ms, rollback {:.2} ms, restore_ik {:.2} ms, catchup {:.2} ms, save_hprev {:.2} ms, maintain_n {:.2} ms; per token: draft {:.2} ms",
+                tok_v, d[10], d[9], per_v(d[0]), dpp, per_draft, per_v(d[2]), per_v(d[3]), per_v(d[4]), per_v(d[5]), per_v(d[6]), per_v(d[7]), per_v(d[0]) / tok_v
+            ));
+        }
+    }
     if std::env::var("LMX_SPEC_STATS").is_ok() {
         let per = |t: u32, k: u32| if k > 0 { t as f64 / k as f64 } else { 0.0 };
         ipc::log("info", format!("spec stats: {spec_n} verifies, {spec_tok} tokens ({:.2}/verify); copy {copy_n} checks, {copy_tok} tokens ({:.2}/check); gate skipped {skip_n}, warm plain {warm_n}; cooldown {cool_trig} probes {probes}/{probe_ok}; total {n} tokens; ng {}/{} pool={}", per(spec_tok, spec_n), per(copy_tok, copy_n), ng_stats.0, ng_stats.1, ng_stats.2));
@@ -4024,6 +4162,45 @@ mod spec_tests {
         fit.prev_chance = 0.9;
         assert!(!fit.pre_gate(0.7, 2), "recovered confidence resets skipping");
         assert!(!fit.pre_gate(0.7, 2));
+    }
+
+    /// Greedy MTP verify with no bans accepts the same prefix and next token
+    /// whether it reads GPU argmax rows (`greedy_accept`) or scans full logits
+    /// with the old `draw_but` loop, even with top_k/top_p set (ignored at temp 0).
+    #[test]
+    fn mtp_greedy_fast_path_matches_logits_scan() {
+        let vocab = 64usize;
+        let rows = |toks: &[u32]| -> Vec<f32> {
+            toks.iter().flat_map(|&t| {
+                let mut row: Vec<f32> = (0..vocab).map(|i| ((i * 37 + t as usize * 11) % 23) as f32 * -0.25).collect();
+                row[t as usize] = 9.5;
+                row
+            }).collect()
+        };
+        let old = |lg: &[f32], d: &[u32], k: usize, rng: &mut u64| -> (usize, u32) {
+            let mut acc = 0usize;
+            let next = loop {
+                let row = &lg[acc * vocab..(acc + 1) * vocab];
+                let t = draw_but(row, &[], 0.0, 40, 0.95, rng);
+                if acc < k && t == d[acc] {
+                    acc += 1;
+                    continue;
+                }
+                break t;
+            };
+            (acc, next)
+        };
+        let cases = [
+            (vec![5, 17, 42, 3], vec![5, 17, 42], 3), // full match, next from last row
+            (vec![5, 17, 9, 3], vec![5, 17, 42], 3),  // mismatch at 2
+            (vec![9, 17, 42, 3], vec![5, 17, 42], 3), // mismatch at 0
+            (vec![8, 4], vec![8], 1),                 // k=1 full match
+        ];
+        for (t, d, k) in cases {
+            let lg = rows(&t);
+            let mut rng = 7u64;
+            assert_eq!(greedy_accept(&t, &d, k), old(&lg, &d, k, &mut rng), "t={t:?} d={d:?} k={k}");
+        }
     }
 
     #[test]
