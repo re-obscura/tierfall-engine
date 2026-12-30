@@ -5,6 +5,11 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_control_flow_attributes : require
 
+// Q6_K GEMV: one lane owns one 32-weight sub-block of a row and keeps its
+// activation quants for all tokens in registers across rows.  The 32 ql bytes
+// and 32 qh bytes are fetched with 16-byte aligned U4 loads (a 2-byte-aligned
+// row start of 210*B bytes is handled by a register shift of the aligned
+// vectors), then expanded SWAR-style into 8 DP4A words.
 layout(local_size_x = 256) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
@@ -37,13 +42,29 @@ const uint CPR = LPR / CL;
 
 shared float red[(256u / CL) * NT];
 
-uint load_w(uint base, uint i, uint sh) {
-    uint a = p.w.v[base + i];
-    return sh == 0u ? a : (a >> sh) | (p.w.v[base + i + 1u] << (32u - sh));
-}
-
 float signed_byte(uint b) {
     return float(int(b) - (b >= 128u ? 256 : 0));
+}
+
+// Right-shift the 256-bit concat (a, b) by (ws * 32 + bs) bits, branchless.
+uvec4 sh128(uvec4 a, uvec4 b, uint ws, uint bs) {
+    bool s2 = (ws & 2u) != 0u;
+    bool s1 = (ws & 1u) != 0u;
+    uvec4 x = mix(a, uvec4(a.z, a.w, b.x, b.y), bvec4(s2));
+    uvec4 y = mix(b, uvec4(b.z, b.w, 0u, 0u), bvec4(s2));
+    uvec4 lo = mix(x, uvec4(x.y, x.z, x.w, y.x), bvec4(s1));
+    uvec4 y2 = mix(y, uvec4(y.y, y.z, y.w, 0u), bvec4(s1));
+    uvec4 hi = uvec4(lo.y, lo.z, lo.w, y2.x);
+    uvec4 r = (lo >> bs) | (hi << ((32u - bs) & 31u));
+    return mix(r, lo, bvec4(bs == 0u));
+}
+
+uint pack_q6(uint ql, uint qh, uint nib, uint qhs) {
+    uint q = ((ql >> nib) & 0x0F0F0F0Fu) | (((qh >> qhs) & 0x03030303u) << 4u);
+    // q holds 4 six-bit unsigned values; XOR 0x20 makes them six-bit signed,
+    // then sign-extend to bytes with a carry-free ((t & 0x20) * 6) == 0xC0.
+    uint t = q ^ 0x20202020u;
+    return t | ((t & 0x20202020u) * 6u);
 }
 
 void main() {
@@ -73,6 +94,7 @@ void main() {
     uint qhs = 2u * g;
     uint row_bytes = p.cols / 256u * 210u;
     uint steps = (p.rows + RPS - 1u) / RPS;
+    U4 w4 = U4(p.w);
     for (uint st = gl_WorkGroupID.x; st < steps; st += gl_NumWorkGroups.x) {
         uint row = st * RPS + rj;
         float acc[NT];
@@ -90,20 +112,31 @@ void main() {
             float sr1 = signed_byte((scw >> 8u) & 255u);
             uint qlb = wbase + hf * 64u + (g & 1u) * 32u + (oo & 31u);
             uint qhb = wbase + 128u + hf * 32u + (oo & 31u);
-            uint shlr = (qlb & 3u) * 8u;
-            uint shhr = (qhb & 3u) * 8u;
-            uint qlr = qlb >> 2u;
-            uint qhr = qhb >> 2u;
+            // qhb - qlb is a multiple of 16 bytes, so both windows share the
+            // same byte offset within their aligned 16-byte base.
+            uint b4 = qlb >> 4u;
+            uint ws = (qlb & 15u) >> 2u;
+            uint bs = (qlb & 3u) * 8u;
+            uint dqh = ((qhb - qlb) >> 4u);
+            uvec4 a0 = w4.v[b4];
+            uvec4 a1 = w4.v[b4 + 1u];
+            uvec4 a2 = w4.v[b4 + 2u];
+            uvec4 ql0 = sh128(a0, a1, ws, bs);
+            uvec4 ql1 = sh128(a1, a2, ws, bs);
+            uvec4 b0 = w4.v[b4 + dqh];
+            uvec4 b1 = w4.v[b4 + dqh + 1u];
+            uvec4 b2 = w4.v[b4 + dqh + 2u];
+            uvec4 qh0 = sh128(b0, b1, ws, bs);
+            uvec4 qh1 = sh128(b1, b2, ws, bs);
             uint wq[8];
-            [[unroll]] for (uint k = 0u; k < 8u; k++) {
-                uint qlw = load_w(qlr, k, shlr);
-                uint qhw = load_w(qhr, k, shhr);
-                uint q0 = ((((qlw >> (nib + 0u)) & 15u) | (((qhw >> (qhs + 0u)) & 3u) << 4u)) - 32u) & 255u;
-                uint q1 = ((((qlw >> (nib + 8u)) & 15u) | (((qhw >> (qhs + 8u)) & 3u) << 4u)) - 32u) & 255u;
-                uint q2 = ((((qlw >> (nib + 16u)) & 15u) | (((qhw >> (qhs + 16u)) & 3u) << 4u)) - 32u) & 255u;
-                uint q3 = ((((qlw >> (nib + 24u)) & 15u) | (((qhw >> (qhs + 24u)) & 3u) << 4u)) - 32u) & 255u;
-                wq[k] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
-            }
+            wq[0] = pack_q6(ql0.x, qh0.x, nib, qhs);
+            wq[1] = pack_q6(ql0.y, qh0.y, nib, qhs);
+            wq[2] = pack_q6(ql0.z, qh0.z, nib, qhs);
+            wq[3] = pack_q6(ql0.w, qh0.w, nib, qhs);
+            wq[4] = pack_q6(ql1.x, qh1.x, nib, qhs);
+            wq[5] = pack_q6(ql1.y, qh1.y, nib, qhs);
+            wq[6] = pack_q6(ql1.z, qh1.z, nib, qhs);
+            wq[7] = pack_q6(ql1.w, qh1.w, nib, qhs);
             [[unroll]] for (uint t = 0u; t < NT; t++) {
                 int d0 = dotPacked4x8EXT(int(wq[0]), int(xw0[t].x)) + dotPacked4x8EXT(int(wq[1]), int(xw0[t].y))
                        + dotPacked4x8EXT(int(wq[2]), int(xw0[t].z)) + dotPacked4x8EXT(int(wq[3]), int(xw0[t].w));

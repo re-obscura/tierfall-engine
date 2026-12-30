@@ -1668,7 +1668,7 @@ pub fn mm_q6k(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: us
     let p = Push::new().addr(w.qs).addr(0).addr(q).addr(d).addr(y).u32(w.cols as u32).u32(w.rows as u32).u32(n as u32).u32(w.rows as u32);
     g.tag_shape(pipe, w.rows, w.cols);
     static KQG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let cap = *KQG.get_or_init(|| std::env::var("LMX_KQVG").or_else(|_| std::env::var("LMX_MVIG")).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(224).max(1));
+    let cap = *KQG.get_or_init(|| std::env::var("LMX_KQVG").or_else(|_| std::env::var("LMX_MVIG")).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(896).max(1));
     g.dispatch(pipe, &p, w.rows.div_ceil(rps).min(cap as usize) as u32);
     true
 }
