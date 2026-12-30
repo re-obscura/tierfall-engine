@@ -790,7 +790,7 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
                     let retry = cut < 3 * step;
                     match GpuModel::load(Arc::clone(&model), i, context, budget, tdir.is_some()) {
                         Ok(mut g) => {
-                            ipc::log("info", format!("GPU: {:.2} GB in VRAM, {} expert cache slots, budget {:.2} GB, context {context}", g.g.vram_used as f64 / 1e9, g.cached_experts().1, budget as f64 / 1e9));
+                            ipc::log("info", format!("GPU: {:.2} GB in VRAM, {} expert cache slots, budget {:.2} GB, context {context}, df_ck {}", g.g.vram_used as f64 / 1e9, g.cached_experts().1, budget as f64 / 1e9, g.df_ck));
                             if let Some(dir) = &tdir {
                                 let (v0, s0) = (g.g.vram_used, g.g.slack());
                                 match g.attach_drafter(dir) {
@@ -2189,7 +2189,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         }
         if !written.is_empty() {
             written.push(t);
-            let guess = if out.call.is_some() { seen_before(&written, left.min(7)) } else { Vec::new() };
+            let guess = if out.call.is_some() { seen_before(&written, left.min(gpu_guard.as_ref().map(|st| st.model.df_ck).unwrap_or(crate::gmodel::DF_CK_DEFAULT))) } else { Vec::new() };
             if guess.len() >= 2 {
                 match gpu_guard.as_mut().unwrap().check(t, &guess, params, &mut rng) {
                     Ok((acc, nt)) => {
@@ -2215,7 +2215,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         if has_df && cool == 0 {
             let st = gpu_guard.as_mut().unwrap();
             static DFK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            let k = left.min(*DFK.get_or_init(|| std::env::var("LMX_DFK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(7).clamp(1, 7)));
+            let k = left.min(*DFK.get_or_init(|| std::env::var("LMX_DFK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(7).clamp(1, 7))).min(st.model.df_ck);
             let ts = Instant::now();
             match st.spec(t, k, params, &mut rng) {
                 Ok((acc, nt)) => {
