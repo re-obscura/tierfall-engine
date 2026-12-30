@@ -55,6 +55,15 @@ thread_local! {
 fn dot_scratch<R>(f: impl FnOnce(&mut Vec<f32>) -> R) -> R {
     DOT_SCRATCH.with(|cell| f(&mut cell.borrow_mut()))
 }
+
+/// Grow a reusable scratch buffer to `n` floats without zeroing; every caller
+/// completely writes the range before reading it.
+unsafe fn scratch_len(v: &mut Vec<f32>, n: usize) {
+    if v.capacity() < n {
+        v.reserve(n - v.len());
+    }
+    v.set_len(n);
+}
 use crate::os::MappedFile;
 use std::collections::HashMap;
 use std::path::Path;
@@ -173,6 +182,7 @@ pub struct Model {
     t: HashMap<String, W>,
     pub threads: usize,
     exp_bias: Vec<Option<Vec<f32>>>,
+    has_exp_bias: Vec<bool>,
     router_bias: Vec<Option<Vec<f32>>>,
     router_scale: Vec<Option<Vec<f32>>>,
     exp_scale: Vec<Option<Vec<f32>>>,
@@ -412,7 +422,12 @@ impl Model {
             softcap: meta.get(&format!("{a}.final_logit_softcapping")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
             embed_scale: if a == "gemma4" { bf16_round((hidden as f32).sqrt()) } else { 1.0 },
         };
-        Ok(Model { _maps: maps, _ple: ple_shards, _owned: owned, cfg, t, threads: threads.max(1), exp_bias, router_bias, router_scale, exp_scale })
+        let has_exp_bias: Vec<bool> = (0..n_blocks).map(|l| {
+            t.contains_key(&format!("blk.{l}.ffn_gate_exps.bias"))
+                || t.contains_key(&format!("blk.{l}.ffn_up_exps.bias"))
+                || t.contains_key(&format!("blk.{l}.ffn_down_exps.bias"))
+        }).collect();
+        Ok(Model { _maps: maps, _ple: ple_shards, _owned: owned, cfg, t, threads: threads.max(1), exp_bias, has_exp_bias, router_bias, router_scale, exp_scale })
     }
 
     pub fn attach(&mut self, path: &Path) -> Result<usize, String> {
@@ -638,7 +653,7 @@ impl Model {
                 s.eb.extend(idx.iter().map(|&e| self.bias3(l, e)));
             }
             let eb = &s.eb;
-            s.mid.resize(ne * ff, 0.0);
+            unsafe { scratch_len(&mut s.mid, ne * ff) };
             let chunk1 = 32usize;
             let per1 = ff.div_ceil(chunk1);
             let mid_ptr = OutPtr(s.mid.as_mut_ptr());
@@ -680,7 +695,7 @@ impl Model {
             let mid = &s.mid;
             let qmid = &s.qmid;
             let qmidk = &s.qmidk;
-            s.outs.resize(ne * hid, 0.0);
+            unsafe { scratch_len(&mut s.outs, ne * hid) };
             let chunk2 = 64usize;
             let per2 = hid.div_ceil(chunk2);
             let out_ptr = OutPtr(s.outs.as_mut_ptr());
@@ -705,10 +720,7 @@ impl Model {
             });
             let mut y = vec![0f32; hid];
             for k in 0..ne {
-                let w = weights[k];
-                for i in 0..hid {
-                    y[i] += w * s.outs[k * hid + i];
-                }
+                kernels::axpy_exact(weights[k], &s.outs[k * hid..(k + 1) * hid], &mut y);
             }
             y
         })
@@ -768,7 +780,7 @@ impl Model {
                 s.eb.extend(groups.iter().map(|&(e, _)| self.bias3(l, e)));
             }
             let eb = &s.eb;
-            s.mid.resize(np * ff, 0.0);
+            unsafe { scratch_len(&mut s.mid, np * ff) };
             s.order.clear();
             s.order.extend(0..ng);
             if std::env::var("LMX_NOSORT").is_err() {
@@ -870,7 +882,7 @@ impl Model {
             let mid = &s.mid;
             let qmid = &s.qmid;
             let qmidk = &s.qmidk;
-            s.outs.resize(np * hid, 0.0);
+            unsafe { scratch_len(&mut s.outs, np * hid) };
             let out_ptr = OutPtr(s.outs.as_mut_ptr());
             pool.run(ntasks, |task| {
                 let ti = task / npart;
@@ -927,9 +939,7 @@ impl Model {
                 for (pi, &(t, w)) in list.iter().enumerate() {
                     let src = &s.outs[(base + pi) * hid..(base + pi + 1) * hid];
                     let dst = &mut y[t * hid..(t + 1) * hid];
-                    for i in 0..hid {
-                        dst[i] += w * src[i];
-                    }
+                    kernels::axpy_exact(w, src, dst);
                 }
             }
             y
@@ -1284,9 +1294,7 @@ impl Model {
     /// Most models carry no `ffn_*_exps.bias` tensors at all; callers use this
     /// to skip building the expert index and bias vectors completely.
     fn has_expert_bias(&self, l: usize) -> bool {
-        self.has(&format!("blk.{l}.ffn_gate_exps.bias"))
-            || self.has(&format!("blk.{l}.ffn_up_exps.bias"))
-            || self.has(&format!("blk.{l}.ffn_down_exps.bias"))
+        self.has_exp_bias.get(l).copied().unwrap_or(false)
     }
 
     /// Per-expert biases for one layer. See `has_expert_bias`.

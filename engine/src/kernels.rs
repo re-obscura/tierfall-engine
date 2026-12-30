@@ -626,6 +626,40 @@ unsafe fn dot_ff_avx(a: &[f32], b: &[f32]) -> f32 {
     r
 }
 
+/// Exact `y[i] += a * x[i]` (separate mul and add, no FMA contraction) so
+/// expert combine stays bit-identical to the scalar loop.
+pub fn axpy_exact(a: f32, x: &[f32], y: &mut [f32]) {
+    if has_avx2() {
+        unsafe { axpy_exact_avx(a, x, y) };
+    } else {
+        let n = x.len().min(y.len());
+        for i in 0..n {
+            y[i] += a * x[i];
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+unsafe fn axpy_exact_avx(a: f32, x: &[f32], y: &mut [f32]) {
+    let n = x.len().min(y.len());
+    if n == 0 {
+        return;
+    }
+    let v = _mm256_set1_ps(a);
+    let xp = x.as_ptr();
+    let yp = y.as_mut_ptr();
+    let mut i = 0;
+    while i + 8 <= n {
+        let o = yp.add(i);
+        _mm256_storeu_ps(o, _mm256_add_ps(_mm256_mul_ps(v, _mm256_loadu_ps(xp.add(i))), _mm256_loadu_ps(o)));
+        i += 8;
+    }
+    while i < n {
+        *yp.add(i) += a * *xp.add(i);
+        i += 1;
+    }
+}
+
 pub fn axpy(a: f32, x: &[f32], y: &mut [f32]) {
     unsafe { axpy_avx(a, x, y) }
 }
