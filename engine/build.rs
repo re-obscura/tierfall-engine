@@ -5,7 +5,7 @@ const SHARED: [&str; 5] = ["mm", "moe1_gux", "moe1_dnx", "moen_gu", "moen_down"]
 const IQ1: [&str; 8] = ["moe1_down", "moe1_dnx", "moe1_gu", "moe1_gux", "moe_down", "moe_gu", "moen_down", "moen_gu"];
 const DEEP: [&str; 7] = ["e_dn", "e_gu", "pre8", "q8", "v4", "v4gu", "v8"];
 const SPEC_GU: [u32; 6] = [4, 5, 6, 7, 8, 17];
-const SPEC_DOWN: [u32; 3] = [6, 7, 8];
+const SPEC_DOWN: [u32; 5] = [4, 5, 6, 7, 8];
 
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -72,6 +72,16 @@ fn main() {
             compile_defs(&glslang, &src, &shaders, &dst, &drefs);
             list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", name.to_uppercase(), dst.display()));
             spec.push_str(&format!("(\"{name}\", {}), ", name.to_uppercase()));
+            if base == "moen_gu" || base == "moen_down" {
+                let m4 = format!("{name}_m4");
+                let dst = out.join(format!("{m4}.spv"));
+                let mut m4defs = defs.clone();
+                m4defs.push("MAXPC=4u".to_string());
+                let m4refs: Vec<&str> = m4defs.iter().map(|s| s.as_str()).collect();
+                compile_defs(&glslang, &src, &shaders, &dst, &m4refs);
+                list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", m4.to_uppercase(), dst.display()));
+                spec.push_str(&format!("(\"{m4}\", {}), ", m4.to_uppercase()));
+            }
         }
     }
     list.push_str(&format!("pub const DEEP: &[(&str, &[u8])] = &[{deep}];\n"));
