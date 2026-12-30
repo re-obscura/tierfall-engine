@@ -307,10 +307,15 @@ unsafe fn two_scales(lo: i16, hi: i16) -> __m256i {
     _mm256_set_m128i(_mm_set1_epi16(hi), _mm_set1_epi16(lo))
 }
 
+fn iq_unroll() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("LMX_IQU2").ok().as_deref() != Some("0"))
+}
+
 macro_rules! iq_dot {
-    ($name:ident, $bsz:expr, $dmul:expr, |$b:ident, $ib:ident| $decode:block) => {
+    ($base:ident, $u2:ident, $dispatch:ident, $bsz:expr, $dmul:expr, $u2_ok:expr, |$b:ident, $ib:ident| $decode:block) => {
         #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma,f16c"))]
-        unsafe fn $name<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
+        unsafe fn $base<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
             let nsb = row.len() / $bsz;
             let mut acc = [_mm256_setzero_ps(); N];
             let p = row.as_ptr();
@@ -336,6 +341,85 @@ macro_rules! iq_dot {
                 out[t] = hsum(acc[t]);
             }
             out
+        }
+
+        /// Two superblocks per iteration with independent integer accumulators,
+        /// exposing more load/decode ILP at small N (the dominant decode shape).
+        /// Accumulation order is unchanged: each superblock's integer sum is
+        /// folded into `acc` in ascending `sb` order (bit-identical to `$base`).
+        #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma,f16c"))]
+        unsafe fn $u2<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
+            const U: usize = 2;
+            let nsb = row.len() / $bsz;
+            let xq: [*const i8; N] = std::array::from_fn(|t| qx[t].q.as_ptr());
+            let xd: [*const f32; N] = std::array::from_fn(|t| qx[t].d.as_ptr());
+            let mut acc = [_mm256_setzero_ps(); N];
+            let p = row.as_ptr();
+            let mut sb = 0usize;
+            while sb + U <= nsb {
+                let bs: [*const u8; U] = std::array::from_fn(|u| p.add((sb + u) * $bsz));
+                let mut d = [0f32; U];
+                for u in 0..U {
+                    _mm_prefetch(bs[u].add(512) as *const i8, _MM_HINT_T0);
+                    d[u] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(rd16p(bs[u]) as i32))) * $dmul;
+                }
+                let mut s = [[_mm256_setzero_si256(); N]; U];
+                for $ib in 0..8usize {
+                    let mut w = [_mm256_setzero_si256(); U];
+                    let mut sg = [_mm256_setzero_si256(); U];
+                    let mut sc = [_mm256_setzero_si256(); U];
+                    for u in 0..U {
+                        let $b = bs[u];
+                        let (wv, sgv, scv): (__m256i, __m256i, __m256i) = $decode;
+                        w[u] = wv;
+                        sg[u] = sgv;
+                        sc[u] = scv;
+                    }
+                    for t in 0..N {
+                        for u in 0..U {
+                            let x = _mm256_loadu_si256(xq[t].add((sb + u) * 256 + 32 * $ib) as *const __m256i);
+                            s[u][t] = _mm256_add_epi32(s[u][t], dot_scaled!(w[u], _mm256_sign_epi8(x, sg[u]), sc[u]));
+                        }
+                    }
+                }
+                for t in 0..N {
+                    for u in 0..U {
+                        acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d[u] * *xd[t].add(sb + u)), _mm256_cvtepi32_ps(s[u][t]), acc[t]);
+                    }
+                }
+                sb += U;
+            }
+            while sb < nsb {
+                let $b = p.add(sb * $bsz);
+                _mm_prefetch($b.add(512) as *const i8, _MM_HINT_T0);
+                let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(rd16p($b) as i32))) * $dmul;
+                let mut sumi = [_mm256_setzero_si256(); N];
+                for $ib in 0..8usize {
+                    let (w, sg, sc): (__m256i, __m256i, __m256i) = $decode;
+                    for t in 0..N {
+                        let x = _mm256_loadu_si256(xq[t].add(sb * 256 + 32 * $ib) as *const __m256i);
+                        sumi[t] = _mm256_add_epi32(sumi[t], dot_scaled!(w, _mm256_sign_epi8(x, sg), sc));
+                    }
+                }
+                for t in 0..N {
+                    acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * *xd[t].add(sb)), _mm256_cvtepi32_ps(sumi[t]), acc[t]);
+                }
+                sb += 1;
+            }
+            let mut out = [0f32; N];
+            for t in 0..N {
+                out[t] = hsum(acc[t]);
+            }
+            out
+        }
+
+        #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma,f16c"))]
+        unsafe fn $dispatch<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
+            if N <= 2 && iq_unroll() && $u2_ok {
+                $u2(row, qx)
+            } else {
+                $base(row, qx)
+            }
         }
     };
 }
@@ -560,7 +644,7 @@ unsafe fn axpy_avx(a: f32, x: &[f32], y: &mut [f32]) {
     }
 }
 
-iq_dot!(dot_iq2xxs_n, 66, 0.125, |b, ib| {
+iq_dot!(dot_iq2xxs_base_n, dot_iq2xxs_u2_n, dot_iq2xxs_n, 66, 0.125, true, |b, ib| {
     let q = b.add(2 + 8 * ib);
     let (idx, ss) = (rd32(q), rd32(q.add(4)));
     let g = &crate::iqgrid::IQ2XXS_GRID;
@@ -568,7 +652,7 @@ iq_dot!(dot_iq2xxs_n, 66, 0.125, |b, ib| {
     (w, signs_k(ss), _mm256_set1_epi16((2 * (ss >> 28) + 1) as i16))
 });
 
-iq_dot!(dot_iq2xs_n, 74, 0.125, |b, ib| {
+iq_dot!(dot_iq2xs_base_n, dot_iq2xs_u2_n, dot_iq2xs_n, 74, 0.125, true, |b, ib| {
     let q = b.add(2 + 8 * ib);
     let (q0, q1, q2, q3) = (rd16p(q), rd16p(q.add(2)), rd16p(q.add(4)), rd16p(q.add(6)));
     let g = &crate::iqgrid::IQ2XS_GRID;
@@ -578,7 +662,7 @@ iq_dot!(dot_iq2xs_n, 74, 0.125, |b, ib| {
     (w, sg, two_scales(2 * (sc & 15) as i16 + 1, 2 * (sc >> 4) as i16 + 1))
 });
 
-iq_dot!(dot_iq2s_n, 82, 0.125, |b, ib| {
+iq_dot!(dot_iq2s_base_n, dot_iq2s_u2_n, dot_iq2s_n, 82, 0.125, true, |b, ib| {
     let qs = b.add(2 + 4 * ib);
     let h = *b.add(66 + ib) as usize;
     let g = &crate::iqgrid::IQ2S_GRID;
@@ -588,7 +672,7 @@ iq_dot!(dot_iq2s_n, 82, 0.125, |b, ib| {
     (w, signs_r(rd32(b.add(34 + 4 * ib))), two_scales(2 * (sc & 15) as i16 + 1, 2 * (sc >> 4) as i16 + 1))
 });
 
-iq_dot!(dot_iq3xxs_n, 98, 0.25, |b, ib| {
+iq_dot!(dot_iq3xxs_base_n, dot_iq3xxs_u2_n, dot_iq3xxs_n, 98, 0.25, true, |b, ib| {
     let qs = b.add(2 + 8 * ib);
     let aux = rd32(b.add(66 + 4 * ib));
     let g = &crate::iqgrid::IQ3XXS_GRID;
@@ -597,7 +681,7 @@ iq_dot!(dot_iq3xxs_n, 98, 0.25, |b, ib| {
     (w, signs_k(aux), _mm256_set1_epi16((2 * (aux >> 28) + 1) as i16))
 });
 
-iq_dot!(dot_iq3s_n, 110, 1.0, |b, ib| {
+iq_dot!(dot_iq3s_base_n, dot_iq3s_u2_n, dot_iq3s_n, 110, 1.0, true, |b, ib| {
     let qs = b.add(2 + 8 * ib);
     let h = *b.add(66 + ib) as usize;
     let g = &crate::iqgrid::IQ3S_GRID;
@@ -608,7 +692,7 @@ iq_dot!(dot_iq3s_n, 110, 1.0, |b, ib| {
     (w, signs_r(rd32(b.add(74 + 4 * ib))), _mm256_set1_epi16(2 * nib as i16 + 1))
 });
 
-iq_dot!(dot_iq4xs_n, 136, 1.0, |b, ib| {
+iq_dot!(dot_iq4xs_base_n, dot_iq4xs_u2_n, dot_iq4xs_n, 136, 1.0, false, |b, ib| {
     let sh = rd16p(b.add(2)) as u32;
     let sl = *b.add(4 + ib / 2) as u32;
     let ls = ((sl >> (4 * (ib % 2))) & 15) | (((sh >> (2 * ib)) & 3) << 4);
