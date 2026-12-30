@@ -186,7 +186,7 @@ pub fn warm(engine: std::sync::Weak<Engine>) {
     }
 }
 
-struct Fit {
+pub(crate) struct Fit {
     seen: [f32; 12],
     right: [f32; 12],
     n: f32,
@@ -197,7 +197,7 @@ struct Fit {
 }
 
 impl Fit {
-    fn new() -> Fit {
+    pub(crate) fn new() -> Fit {
         let mut right = [0f32; 12];
         for (i, r) in right.iter_mut().enumerate() {
             *r = 4.0 * ((i as f32 + 0.5) / 12.0).powf(0.6);
@@ -233,6 +233,19 @@ impl Fit {
         (self.t + b * (n as f32 - self.n)).max(0.2 * self.t)
     }
 
+    pub(crate) fn conf_k(&self, sure: &[f32], most: usize, conf: f32) -> usize {
+        let mut cum = 1.0f32;
+        let mut out = 0usize;
+        for i in 0..most.min(sure.len()) {
+            cum *= self.chance(sure[i]).max(1e-3);
+            if cum < conf {
+                return i.max(1);
+            }
+            out = i + 1;
+        }
+        out
+    }
+
     fn many(&self, sure: &[f32], most: usize, spent: f32) -> usize {
         let (mut cum, mut words, mut best) = (1f32, 1f32, (0f32, 1usize));
         for (i, p) in sure.iter().enumerate().take(most.max(1)) {
@@ -245,6 +258,16 @@ impl Fit {
         }
         best.1
     }
+}
+
+fn env_dconf() -> Option<f32> {
+    static V: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LMX_DCONF").ok().and_then(|v| v.parse::<f32>().ok()).filter(|x| x.is_finite() && *x > 0.0))
+}
+
+fn env_dmax() -> Option<usize> {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LMX_DMAX").ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v.clamp(1, 7)))
 }
 
 fn mix(h: u64, v: u64) -> u64 {
@@ -261,6 +284,7 @@ fn sum_of(b: &[u8]) -> u64 {
 
 pub struct GpuState {
     fit: Fit,
+    pool: crate::ngpool::NgramPool,
     pub model: GpuModel,
     live: Option<(GSession, Vec<u32>)>,
     snap: Option<(GSession, Vec<u32>)>,
@@ -285,7 +309,23 @@ impl GpuState {
         self.stop.as_ref().map(|s| s.load(Ordering::Relaxed)).unwrap_or(false)
     }
 
+    fn sync_pool(&mut self) {
+        if !self.pool.enabled() || self.pool.w() <= 0.0 {
+            return;
+        }
+        self.pool.reset();
+        if let Some((_, c)) = &self.live {
+            self.pool.observe_many(c);
+        }
+    }
+
     fn prepare(&mut self, ids: &[u32]) -> Result<usize, String> {
+        let r = self.prepare_raw(ids)?;
+        self.sync_pool();
+        Ok(r)
+    }
+
+    fn prepare_raw(&mut self, ids: &[u32]) -> Result<usize, String> {
         let usable = |c: &[u32]| c.len() < ids.len() && ids.starts_with(c);
         if let Some((_, c)) = &self.live {
             if usable(c) {
@@ -358,6 +398,7 @@ impl GpuState {
         self.base = None;
         let s = self.model.unpack(&b[16..])?;
         self.live = Some((s, ids.to_vec()));
+        self.sync_pool();
         self.mark_base()
     }
 
@@ -380,6 +421,7 @@ impl GpuState {
                 self.model.follow_trail()?;
                 let n = t.len();
                 self.live = Some((s, t));
+                self.sync_pool();
                 n
             }
             None => {
@@ -392,6 +434,9 @@ impl GpuState {
         self.model.careful = true;
         let r = c[from..].chunks(chunk).try_for_each(|ch| if self.stopped() { Err(STOPPED.to_string()) } else { self.feed_once(ch, false, 0).map(|_| ()) });
         self.model.careful = false;
+        if r.is_ok() {
+            self.sync_pool();
+        }
         r
     }
 
@@ -420,6 +465,10 @@ impl GpuState {
         match self.model.forward_batch(s, toks, want) {
             Ok(r) => {
                 c.extend_from_slice(toks);
+                let pool_on = self.pool.enabled() && self.pool.w() > 0.0;
+                if pool_on {
+                    self.pool.observe_many(toks);
+                }
                 self.model.maintain_n(toks.len(), swaps)?;
                 Ok(r)
             }
@@ -439,9 +488,84 @@ impl GpuState {
         let (cands, hp) = self.model.draft_cands(anchor, s.pos)?;
         let spent = td.elapsed().as_secs_f64();
         let dr = self.model.drafter.as_ref().ok_or("no drafter")?;
-        let (d, qs) = if greedy { (dr.walk(anchor, &cands, &hp, true), Vec::new()) } else { dr.walk_sample(anchor, &cands, &hp, params.temp, params.top_p, rng) };
-        let sure = dr.sure(anchor, &cands, &hp, &d);
-        let k = self.fit.many(&sure, k.min(d.len()), spent as f32);
+        let pool_on = self.pool.enabled() && self.pool.w() > 0.0;
+        let k_lim = k.min(cands.len());
+        let g: Vec<u32> = if pool_on {
+            self.pool.observe(anchor);
+            self.pool.draft(anchor, k_lim)
+        } else {
+            Vec::new()
+        };
+        let w = self.pool.w();
+        let mut ng_tok: Vec<Option<u32>> = vec![None; cands.len()];
+        let mut ng_w: Vec<f32> = vec![0.0; cands.len()];
+        let mut applied: Vec<usize> = Vec::new();
+        let d;
+        let qs;
+        let sure;
+        if !pool_on {
+            let (dd, qq) = if greedy { (dr.walk(anchor, &cands, &hp, true), Vec::new()) } else { dr.walk_sample(anchor, &cands, &hp, params.temp, params.top_p, rng) };
+            sure = dr.sure(anchor, &cands, &hp, &dd);
+            d = dd;
+            qs = qq;
+        } else if greedy {
+            let mut dd = dr.walk(anchor, &cands, &hp, true);
+            sure = dr.sure(anchor, &cands, &hp, &dd);
+            for e in 0..g.len().min(dd.len()).min(k_lim) {
+                if g[e] != dd[e] {
+                    let long_match = self.pool.match_len(e) as usize >= self.pool.n_match();
+                    if sure.get(e).copied().unwrap_or(0.0) >= self.pool.min_sure() || long_match {
+                        dd[e] = g[e];
+                        ng_tok[e] = Some(g[e]);
+                        ng_w[e] = 1.0;
+                        applied.push(e);
+                    }
+                }
+            }
+            d = dd;
+            qs = Vec::new();
+        } else {
+            let mut dd = Vec::with_capacity(cands.len());
+            let mut qq: Vec<Vec<(u32, f32)>> = Vec::with_capacity(cands.len());
+            let mut ss = Vec::with_capacity(cands.len());
+            let rank = dr.cfg.rank;
+            let mut prev = anchor;
+            for e in 0..cands.len() {
+                let hp_slice: &[f32] = if dr.sel { hp.get(e * rank..e * rank + rank).unwrap_or(&[]) } else { &[] };
+                let (mut tv, mut qv) = dr.walk_sample(prev, &cands[e..e + 1], hp_slice, params.temp, params.top_p, rng);
+                let t_d = tv.pop().unwrap_or(cands[e][0].0);
+                let q_t = qv.pop().unwrap_or_default();
+                let s_e = dr.sure(prev, &cands[e..e + 1], hp_slice, &[t_d]).into_iter().next().unwrap_or(0.0);
+                let mut tok = t_d;
+                if e < k_lim && e < g.len() && g[e] != t_d {
+                    let long_match = self.pool.match_len(e) as usize >= self.pool.n_match();
+                    if s_e >= self.pool.min_sure() || long_match {
+                        if model::uniform(rng) < w {
+                            tok = g[e];
+                            ng_tok[e] = Some(g[e]);
+                            ng_w[e] = w;
+                            applied.push(e);
+                        }
+                    }
+                }
+                dd.push(tok);
+                qq.push(q_t);
+                ss.push(s_e);
+                prev = tok;
+            }
+            d = dd;
+            qs = qq;
+            sure = ss;
+        }
+        let mut k = self.fit.many(&sure, k.min(d.len()), spent as f32);
+        if let Some(dc) = env_dconf() {
+            if !d.is_empty() && k > 0 {
+                k = k.min(self.fit.conf_k(&sure, k.min(d.len()), dc)).max(1);
+            }
+        }
+        if let Some(dm) = env_dmax() {
+            k = k.min(dm);
+        }
         let mut toks = Vec::with_capacity(k + 1);
         toks.push(anchor);
         toks.extend_from_slice(&d[..k]);
@@ -477,21 +601,29 @@ impl GpuState {
                 break t;
             }
             let p = model::sample_dist(row, params.temp, params.top_k, params.top_p);
-            let pd = p.iter().find(|x| x.0 == d[acc]).map(|x| x.1).unwrap_or(0.0);
-            let qd = qs[acc].iter().find(|x| x.0 == d[acc]).map(|x| x.1).unwrap_or(1.0).max(1e-9);
-            if model::uniform(rng) < (pd / qd).min(1.0) {
-                acc += 1;
-                continue;
+            let ng = ng_tok[acc];
+            let we = ng_w[acc];
+            match crate::ngpool::mix_accept(&p, &qs[acc], ng, we, d[acc], rng) {
+                None => {
+                    acc += 1;
+                    continue;
+                }
+                Some(t) => break t,
             }
-            let res: Vec<(u32, f32)> = p.iter().map(|&(t, pt)| (t, (pt - qs[acc].iter().find(|x| x.0 == t).map(|x| x.1).unwrap_or(0.0)).max(0.0))).collect();
-            let z: f32 = res.iter().map(|r| r.1).sum();
-            break if z > 1e-9 { model::draw(&res.iter().map(|&(t, v)| (t, v / z)).collect::<Vec<_>>(), rng) } else { model::draw(&p, rng) };
         };
         if acc < k {
             self.model.rollback_to(s, &before, &toks, acc)?;
         }
         c.extend_from_slice(&toks[..=acc]);
         self.model.maintain_n(acc + 1, 3)?;
+        if pool_on {
+            self.pool.observe_many(&toks[1..acc + 1]);
+            for &e in &applied {
+                if e < k {
+                    self.pool.record(e < acc);
+                }
+            }
+        }
         self.fit.learn(&sure, k, acc);
         self.fit.time(k + 1, tv.elapsed().as_secs_f32());
         Ok((d[..acc].to_vec(), next))
@@ -524,6 +656,10 @@ impl GpuState {
         }
         c.extend_from_slice(&toks[..=acc]);
         self.model.maintain_n(acc + 1, 3)?;
+        let pool_on = self.pool.enabled() && self.pool.w() > 0.0;
+        if pool_on {
+            self.pool.observe_many(&toks[..=acc]);
+        }
         Ok((guess[..acc].to_vec(), next))
     }
 
@@ -678,7 +814,7 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
                             let (slots_used, slots_total) = g.cached_experts();
                             crate::telemetry::set_engine(id, used.as_deref(), context, active, &g.g.name, g.g.vram_used, budget, slots_used, slots_total);
                             model.mark_random();
-                            break Some(GpuState { fit: Fit::new(), model: g, live: None, snap: None, base: None, trail: None, stop: None });
+                            break Some(GpuState { fit: Fit::new(), pool: crate::ngpool::NgramPool::from_env(), model: g, live: None, snap: None, base: None, trail: None, stop: None });
                         }
                         Err(e) if retry && e.contains("allocat") => {
                             ipc::log("info", format!("GPU load did not fit ({e}), retrying with a smaller expert cache"));
@@ -1953,6 +2089,9 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     }
     let ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
     let stops: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|return|>", "<|call|>", "<|user|>", "<|observation|>", "<turn|>"].iter().filter_map(|t| tok.special(t)).chain(Some(tok.eos)).collect();
+    if let Some(st) = gpu_guard.as_mut() {
+        st.pool.set_stops(&stops);
+    }
     let mut rng = seed(&start);
     let first = Instant::now();
     crate::telemetry::decode_started(ttft_ms);
@@ -2015,6 +2154,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     }
     let mut written: Vec<u32> = if params.copy_ahead && has_df { ids.to_vec() } else { Vec::new() };
     let (mut spec_n, mut spec_tok, mut copy_n, mut copy_tok) = (0u32, 0u32, 0u32, 0u32);
+    let mut ng_stats = (0u64, 0u64, 0usize);
     if let (false, Some(tc)) = (written.is_empty(), out.call.as_ref().and(out.tc.0)) {
         written.push(tc);
         if !out.lfm {
@@ -2144,6 +2284,11 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         if std::env::var("LMX_DECSTATS").is_ok() {
             ipc::log("info", format!("decode stats: {}", st.model.take_stats(out.n as usize)));
         }
+        let ps = st.pool.stats();
+        ng_stats = (ps.used, ps.acc, ps.len);
+        if st.pool.stats_enabled() {
+            ipc::log("info", format!("ngram stats: {}/{} pool={} ema={:.2} off={}", ps.used, ps.acc, ps.len, ps.ema, ps.off_left));
+        }
     }
     drop(gpu_guard);
     if let Some(lead) = strayed {
@@ -2158,7 +2303,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     let n = out.n;
     if std::env::var("LMX_SPEC_STATS").is_ok() {
         let per = |t: u32, k: u32| if k > 0 { t as f64 / k as f64 } else { 0.0 };
-        ipc::log("info", format!("spec stats: {spec_n} verifies, {spec_tok} tokens ({:.2}/verify); copy {copy_n} checks, {copy_tok} tokens ({:.2}/check); total {n} tokens", per(spec_tok, spec_n), per(copy_tok, copy_n)));
+        ipc::log("info", format!("spec stats: {spec_n} verifies, {spec_tok} tokens ({:.2}/verify); copy {copy_n} checks, {copy_tok} tokens ({:.2}/check); total {n} tokens; ng {}/{} pool={}", per(spec_tok, spec_n), per(copy_tok, copy_n), ng_stats.0, ng_stats.1, ng_stats.2));
     }
     Ok(Ok(Turn { text: out.raw, reasoning: out.reasoning, calls: out.calls, client, n, cancelled, full: !cancelled && n >= max_tokens && max_tokens < params.max_tokens, prompt: ids.len(), reused, ttft_ms, secs: first.elapsed().as_secs_f64() }))
 }
