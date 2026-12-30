@@ -553,6 +553,11 @@ impl GpuModel {
         let cpu = Arc::clone(&self.cpu);
         let (nl, ne) = (cpu.cfg.n_layer, cpu.cfg.n_expert);
         let mut order: Vec<(f32, usize)> = (0..nl * ne).filter(|k| !self.slot_of.contains_key(k) && !self.dense[k / ne]).map(|k| (self.counts[k], k)).collect();
+        if self.mtp && ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter().all(|suf| cpu.weights().any(|(n, _)| *n == format!("blk.{nl}.{suf}"))) {
+            for e in 0..ne {
+                order.push((0.0, nl * ne + e));
+            }
+        }
         order.sort_by(|a, b| b.0.total_cmp(&a.0));
         let order: Arc<Vec<usize>> = Arc::new(order.into_iter().map(|o| o.1).collect());
         if report {

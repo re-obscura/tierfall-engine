@@ -664,6 +664,7 @@ impl GpuState {
         let mut qdists: Vec<Vec<(u32, f32)>> = Vec::new();
         let stats = mtp_stats_on();
         let greedy = params.temp <= 0.0;
+        let fast = greedy && bans.is_empty() && env_verify_argmax();
         if !greedy {
             qdists.reserve(reach);
         }
@@ -672,27 +673,39 @@ impl GpuState {
         let td = stats.then(Instant::now);
         for i in 0..reach {
             draft_steps += 1;
-            let r = if i == 0 { self.model.mtp_draft_prev(tok, q) } else { self.model.mtp_draft_chain(tok, q + i) };
-            let lg = match r {
-                Ok(lg) => lg,
-                Err(e) => {
-                    // Target state is still untouched at this point: stop MTP,
-                    // mark it broken, and let the plain step below serve the turn.
-                    ipc::log("error", format!("MTP draft failed: {e}"));
-                    self.mtp_broken = true;
-                    return Ok(None);
+            let d = if fast {
+                let r = if i == 0 { self.model.mtp_draft_prev_argmax(tok, q) } else { self.model.mtp_draft_chain_argmax(tok, q + i) };
+                match r {
+                    Ok(d) => d,
+                    Err(e) => {
+                        ipc::log("error", format!("MTP draft failed: {e}"));
+                        self.mtp_broken = true;
+                        return Ok(None);
+                    }
                 }
-            };
-            let d = if greedy {
-                match argmax_but(&lg, bans) { Some(d) => d, None => break }
             } else {
-                let qd = dist_but(&lg, bans, params.temp, params.top_k, params.top_p);
-                if qd.is_empty() {
-                    break;
+                let r = if i == 0 { self.model.mtp_draft_prev(tok, q) } else { self.model.mtp_draft_chain(tok, q + i) };
+                let lg = match r {
+                    Ok(lg) => lg,
+                    Err(e) => {
+                        // Target state is still untouched at this point: stop MTP,
+                        // mark it broken, and let the plain step below serve the turn.
+                        ipc::log("error", format!("MTP draft failed: {e}"));
+                        self.mtp_broken = true;
+                        return Ok(None);
+                    }
+                };
+                if greedy {
+                    match argmax_but(&lg, bans) { Some(d) => d, None => break }
+                } else {
+                    let qd = dist_but(&lg, bans, params.temp, params.top_k, params.top_p);
+                    if qd.is_empty() {
+                        break;
+                    }
+                    let d = model::draw(&qd, rng);
+                    qdists.push(qd);
+                    d
                 }
-                let d = model::draw(&qd, rng);
-                qdists.push(qd);
-                d
             };
             drafts.push(d);
             tok = d;
@@ -715,7 +728,6 @@ impl GpuState {
         // In the greedy path with no bans the verify only needs the argmax of
         // each row (same dmax fast path as `spec_once`): LMX_VERIFY_ARGMAX=0
         // keeps the old full-logits verify + CPU scan.
-        let fast = greedy && bans.is_empty() && env_verify_argmax();
         let (acc, next) = if fast {
             let t = match self.model.forward_verify_argmax(s, &toks) {
                 Ok(v) => v,

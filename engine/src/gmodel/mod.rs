@@ -132,6 +132,26 @@ enum MtpSrc {
     Prev,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MtpWant {
+    None,
+    Logits,
+    Argmax,
+}
+
+struct MtpSlots {
+    slots: Vec<(u64, vk::Buffer, u64)>,
+    slot_of: Vec<Option<usize>>,
+    owner: Vec<Option<usize>>,
+    counts: Vec<f32>,
+    exp_sizes: [usize; 3],
+    exp_kind: [u32; 2],
+    moe_x: bool,
+    hits: u64,
+    misses: u64,
+    swaps: u64,
+}
+
 pub struct GpuModel {
     pub g: Gpu,
     pub cpu: Arc<Model>,
@@ -248,6 +268,7 @@ pub struct GpuModel {
     bank: Option<Bank>,
     pipe: bool,
     pub mtp: bool,
+    mtp_slots: Option<MtpSlots>,
     ck: HashMap<u64, (B, vk::Buffer, u64)>,
     ck_t: u32,
     ck_n: u32,
@@ -872,11 +893,57 @@ impl GpuModel {
         let mtp_plan = mtp || dfl_plan;
         let ck_slots = if mtp_plan { ck_cap as u64 } else { 1 };
         let mtp_extra = if mtp_plan { state_bytes.iter().map(|s| s.1).sum::<u64>() * ck_slots + (8 * c.vocab * 4) as u64 } else { 0 } + if dfl_plan { 420u64 << 20 } else { 0 };
+        let mtp_slots_want = if mtp && gpu_exp { crate::config::mtp_slots() } else { 0 };
+        let mtp_slots = if mtp_slots_want > 0 {
+            let ml = c.n_layer;
+            let has_all = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"]
+                .iter()
+                .all(|suf| cpu.weights().any(|(n, _)| *n == format!("blk.{ml}.{suf}")));
+            if has_all {
+                let ty = cpu.expert_types(ml);
+                if let (Some(a), Some(b), Some(d)) = (gpu_kind(ty[0]), gpu_kind(ty[1]), gpu_kind(ty[2])) {
+                    if a == b {
+                        let ex = cpu.expert_bytes(ml, 0);
+                        let sizes = [ex[0].len(), ex[1].len(), ex[2].len()];
+                        let sbytes = (sizes.iter().sum::<usize>() as u64 + 255) & !255;
+                        let mut ms_slots = Vec::with_capacity(mtp_slots_want);
+                        for _ in 0..mtp_slots_want {
+                            match g.arena_alloc(sbytes) {
+                                Ok(s) => ms_slots.push(s),
+                                Err(_) => break,
+                            }
+                        }
+                        let got = ms_slots.len();
+                        if got > 0 {
+                            let ms_kind = [a, d];
+                            let ms_moe_x = dm.h <= 3072;
+                            crate::ipc::log("info", format!("MTP expert cache: {got} slots ({:.1} MiB, types {ms_kind:?})", (got as u64 * sbytes) as f64 / (1u64 << 20) as f64));
+                            Some(MtpSlots {
+                                slots: ms_slots,
+                                slot_of: vec![None; c.n_expert],
+                                owner: vec![None; got],
+                                counts: vec![0.0; c.n_expert],
+                                exp_sizes: sizes,
+                                exp_kind: ms_kind,
+                                moe_x: ms_moe_x,
+                                hits: 0,
+                                misses: 0,
+                                swaps: 0,
+                            })
+                        } else {
+                            None
+                        }
+                    } else { None }
+                } else { None }
+            } else { None }
+        } else {
+            None
+        };
         let zs_on = gpu_exp && zs_requested();
         let zs_extra = if zs_on {
             let stride = (128 + dm.h + 63) & !63;
             let zsm_stride = (32 + dm.h + 31) & !31;
-            let guard: u64 = if cfg!(windows) { 0 } else { state_bytes.iter().map(|s| s.1).sum() };
+            let guard: u64 = if cfg!(windows) || crate::config::zs_noguard() { 0 } else { state_bytes.iter().map(|s| s.1).sum() };
             let mail = ((c.n_layer * ZT * stride + 64 + dm.pe) * 4) as u64;
             let late = (c.n_layer * (LATE_HEAD + ZT * dm.h) * 4) as u64;
             guard + mail + late + (c.n_layer * ZT * zsm_stride * 4) as u64 + (c.n_layer * ZT * dm.s * 4) as u64 + 704 * 4
@@ -1023,6 +1090,7 @@ impl GpuModel {
             bank: None,
             pipe: false,
             mtp,
+            mtp_slots,
             ck: HashMap::new(),
             ck_t: u32::MAX,
             ck_n: 1,
@@ -1121,11 +1189,13 @@ impl GpuModel {
                     iters = v.max(1);
                     total = iters.saturating_mul(4);
                 }
-                for i in 0..gm.state_bytes.len() {
-                    let n = gm.state_bytes[i].1;
-                    guard.push(gm.g.buffer(n)?.1);
+                if !crate::config::zs_noguard() {
+                    for i in 0..gm.state_bytes.len() {
+                        let n = gm.state_bytes[i].1;
+                        guard.push(gm.g.buffer(n)?.1);
+                    }
                 }
-                crate::ipc::log("info", format!("gpu wait budget {iters} polls per wait, {total} per step ({:.2} us each)", per * 1e6));
+                crate::ipc::log("info", format!("gpu wait budget {iters} polls per wait, {total} per step ({:.2} us each){}", per * 1e6, if crate::config::zs_noguard() { " [noguard]" } else { "" }));
             }
             let late_n = c.n_layer * (LATE_HEAD + ZT * dm.h) * 4;
             let late = gm.g.mailbox_buffer(late_n as u64)?;

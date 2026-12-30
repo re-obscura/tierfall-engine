@@ -21,9 +21,17 @@ impl GpuModel {
     /// Draft from the last processed token's hidden row (hprev), saving MTP ik state.
     pub fn mtp_draft_prev(&mut self, tok: u32, pos: usize) -> Result<Vec<f32>, String> {
         let a = self.s("hprev").a;
-        let r = self.mtp_step_src(MtpSrc::Addr(a), tok, pos, true)?;
+        let r = self.mtp_step_src(MtpSrc::Addr(a), tok, pos, MtpWant::Logits)?;
         self.mtp_save_ik();
-        Ok(r)
+        Ok(r.0)
+    }
+
+    /// Draft argmax token directly on GPU from hprev, saving MTP ik state.
+    pub fn mtp_draft_prev_argmax(&mut self, tok: u32, pos: usize) -> Result<u32, String> {
+        let a = self.s("hprev").a;
+        let r = self.mtp_step_src(MtpSrc::Addr(a), tok, pos, MtpWant::Argmax)?;
+        self.mtp_save_ik();
+        Ok(r.1)
     }
 
     pub fn mtp_save_hprev_from_x(&mut self, row: usize) {
@@ -74,7 +82,12 @@ impl GpuModel {
 
     /// Chain one draft step from the previous MTP step's widened h_nextn output.
     pub fn mtp_draft_chain(&mut self, tok: u32, pos: usize) -> Result<Vec<f32>, String> {
-        self.mtp_step_src(MtpSrc::Prev, tok, pos, true)
+        self.mtp_step_src(MtpSrc::Prev, tok, pos, MtpWant::Logits).map(|r| r.0)
+    }
+
+    /// Chain one draft step returning argmax token directly from GPU.
+    pub fn mtp_draft_chain_argmax(&mut self, tok: u32, pos: usize) -> Result<u32, String> {
+        self.mtp_step_src(MtpSrc::Prev, tok, pos, MtpWant::Argmax).map(|r| r.1)
     }
 
     pub(super) fn mtp_step(&mut self, src_tok: Option<usize>, tok: u32, pos: usize, want: bool) -> Result<Vec<f32>, String> {
@@ -82,10 +95,60 @@ impl GpuModel {
             Some(t) => MtpSrc::Target(t),
             None => MtpSrc::Xm,
         };
-        self.mtp_step_src(src, tok, pos, want)
+        self.mtp_step_src(src, tok, pos, if want { MtpWant::Logits } else { MtpWant::None }).map(|r| r.0)
     }
 
-    pub(super) fn mtp_step_src(&mut self, src: MtpSrc, tok: u32, pos: usize, want: bool) -> Result<Vec<f32>, String> {
+    pub(super) fn mtp_maintain(&mut self) -> Result<(), String> {
+        let ml = self.cpu.cfg.n_layer;
+        let Some(ms) = self.mtp_slots.as_mut() else {
+            return Ok(());
+        };
+        for c in ms.counts.iter_mut() {
+            *c *= 0.985;
+        }
+        let ne = ms.slot_of.len();
+        let mut moves: Vec<(vk::Buffer, u64, Vec<&[u8]>)> = Vec::new();
+        let cpu = Arc::clone(&self.cpu);
+        let empty: Vec<usize> = ms.owner.iter().enumerate().filter(|(_, o)| o.is_none()).map(|(s, _)| s).take(4).collect();
+        if !empty.is_empty() {
+            let mut cands: Vec<(f32, usize)> = (0..ne).filter(|&e| ms.slot_of[e].is_none() && ms.counts[e] > 0.0).map(|e| (ms.counts[e], e)).collect();
+            cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            for (slot, (_, e)) in empty.into_iter().zip(cands.into_iter()) {
+                let (_, buf, off) = ms.slots[slot];
+                moves.push((buf, off, cpu.expert_bytes(ml, e).to_vec()));
+                ms.owner[slot] = Some(e);
+                ms.slot_of[e] = Some(slot);
+                ms.swaps += 1;
+            }
+        } else {
+            let mut misses: Vec<(f32, usize)> = (0..ne).filter(|&e| ms.slot_of[e].is_none() && ms.counts[e] > 0.5).map(|e| (ms.counts[e], e)).collect();
+            misses.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            let mut used = vec![false; ms.owner.len()];
+            for (mc, e) in misses.into_iter().take(2) {
+                let Some((vs, vc)) = ms.owner.iter().enumerate().filter(|(s, o)| !used[*s] && o.is_some()).map(|(s, o)| (s, ms.counts[o.unwrap()])).min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0))) else {
+                    break;
+                };
+                if mc <= 1.5 * vc + 0.5 {
+                    break;
+                }
+                used[vs] = true;
+                let old = ms.owner[vs].take().unwrap();
+                ms.slot_of[old] = None;
+                let (_, buf, off) = ms.slots[vs];
+                moves.push((buf, off, cpu.expert_bytes(ml, e).to_vec()));
+                ms.owner[vs] = Some(e);
+                ms.slot_of[e] = Some(vs);
+                ms.swaps += 1;
+            }
+        }
+        if !moves.is_empty() {
+            self.g.stage_all(&moves)?;
+            self.g.flush_stage()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn mtp_step_src(&mut self, src: MtpSrc, tok: u32, pos: usize, want: MtpWant) -> Result<(Vec<f32>, u32), String> {
         self.ensure_kv(pos + 1)?;
         let cpu = Arc::clone(&self.cpu);
         let c = &cpu.cfg;
@@ -144,9 +207,9 @@ impl GpuModel {
         let (a_att, a_ffn) = (self.s("a_att"), self.s("a_ffn"));
         let al = self.hc(&format!("blk.{ml}.hc_attn"), a_att, xm.a, 1);
         self.attention(ml, pos, 1);
-        if !want {
+        if want == MtpWant::None {
             self.g.submit_wait()?;
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         self.write_back_to(xm.a, a_att, al, 1);
         let al = self.hc(&format!("blk.{ml}.hc_ffn"), a_ffn, xm.a, 1);
@@ -166,11 +229,72 @@ impl GpuModel {
             (std::slice::from_raw_parts(p, dm.h).to_vec(), std::slice::from_raw_parts(p.add(NB * dm.h), dm.ne).to_vec())
         };
         let (idx, wts) = cpu.route(ml, &lv);
-        let routed = cpu.experts_weighted(ml, &mv, &idx, &wts);
-        self.put_host(ho.routed, &routed);
-        self.g.copy(hb, (ho.routed * 4) as u64, rt.b, 0, (dm.h * 4) as u64);
-        self.g.barrier();
-        self.ew(rt.a, sg.a, sh.a, y.a, dm.h, 8, dm.h, 1.0);
+        if self.mtp_slots.is_some() {
+            let mut hits: Vec<(usize, usize, f32)> = Vec::with_capacity(idx.len());
+            let mut miss_idx: Vec<usize> = Vec::with_capacity(idx.len());
+            let mut miss_w: Vec<f32> = Vec::with_capacity(idx.len());
+            let (exp_sizes, exp_kind, moe_x, mut tab) = {
+                let ms = self.mtp_slots.as_mut().unwrap();
+                let mut t = Vec::with_capacity(idx.len() * 8);
+                for (k, &ex) in idx.iter().enumerate() {
+                    ms.counts[ex] += 1.0;
+                    if let Some(slot) = ms.slot_of[ex] {
+                        ms.hits += 1;
+                        let base = ms.slots[slot].0;
+                        let [gs, us, _] = ms.exp_sizes;
+                        let (ga, ua, da) = (base, base + gs as u64, base + (gs + us) as u64);
+                        t.extend_from_slice(&[ga as u32, (ga >> 32) as u32, ua as u32, (ua >> 32) as u32, da as u32, (da >> 32) as u32, ex as u32, wts[k].to_bits()]);
+                        hits.push((ex, slot, wts[k]));
+                    } else {
+                        ms.misses += 1;
+                        miss_idx.push(ex);
+                        miss_w.push(wts[k]);
+                    }
+                }
+                (ms.exp_sizes, ms.exp_kind, ms.moe_x, t)
+            };
+            let _ = exp_sizes;
+            let yh = self.s("yh");
+            if !hits.is_empty() {
+                let (hh, meta) = (self.s("hh"), self.s("meta"));
+                let [kg, kd] = exp_kind;
+                let ext = (self.ebias, self.act_mode(), (ml * dm.ne) as u32);
+                self.g.update_u32(meta.b, 0, &tab);
+                self.g.barrier();
+                let p = Push::new().addr(meta.a).addr(m.a).addr(hh.a).addr(meta.a).u32(dm.h as u32).u32(dm.ff as u32).u32(0).addr(self.grid).u32(kg).addr(ext.0).u32(ext.1).u32(ext.2);
+                if moe_x {
+                    self.g.dispatch2(expert_pipe("moe1_gux", kg), &p, dm.ff.div_ceil(8) as u32, hits.len() as u32);
+                } else {
+                    self.g.dispatch2(expert_pipe("moe1_gu", kg), &p, dm.ff as u32, hits.len() as u32);
+                }
+                self.g.barrier();
+                let p = Push::new().addr(meta.a).addr(hh.a).addr(yh.a).addr(meta.a).u32(dm.ff as u32).u32(dm.h as u32).u32(hits.len() as u32).u32(0).addr(self.grid).u32(kd).addr(ext.0).u32(ext.1).u32(ext.2);
+                self.g.dispatch(expert_pipe(if moe_x { "moe1_dnx" } else { "moe1_down" }, kd), &p, dm.h.div_ceil(16) as u32);
+                self.g.barrier();
+                if !miss_idx.is_empty() {
+                    self.g.submit()?;
+                }
+            }
+            tab.clear();
+            if miss_idx.is_empty() {
+                self.ew(yh.a, sg.a, sh.a, y.a, dm.h, 8, dm.h, 1.0);
+            } else {
+                let routed = cpu.experts_weighted(ml, &mv, &miss_idx, &miss_w);
+                self.put_host(ho.routed, &routed);
+                self.g.copy(hb, (ho.routed * 4) as u64, rt.b, 0, (dm.h * 4) as u64);
+                self.g.barrier();
+                self.ew(rt.a, sg.a, sh.a, y.a, dm.h, 8, dm.h, 1.0);
+                if !hits.is_empty() {
+                    self.ew(yh.a, yh.a, yh.a, y.a, dm.h, 4, 1, 1.0);
+                }
+            }
+        } else {
+            let routed = cpu.experts_weighted(ml, &mv, &idx, &wts);
+            self.put_host(ho.routed, &routed);
+            self.g.copy(hb, (ho.routed * 4) as u64, rt.b, 0, (dm.h * 4) as u64);
+            self.g.barrier();
+            self.ew(rt.a, sg.a, sh.a, y.a, dm.h, 8, dm.h, 1.0);
+        }
         self.write_back_to(xm.a, a_ffn, al, 1);
         // Save the widened pre-mixer residual as h_nextn for a chained draft step.
         self.g.copy(xm.b, 0, srcm.b, 0, (dm.r * 4) as u64);
@@ -189,16 +313,30 @@ impl GpuModel {
         gpu::mv(&mut self.g, head, m.a, out.a, 0, dv, false, 1.0);
         self.g.barrier();
         let off = (NB * (dm.h + dm.ne) * 4) as u64;
-        self.g.copy(out.b, 0, hout_b, off, (dv * 4) as u64);
-        self.g.submit_wait()?;
-        Ok(unsafe { std::slice::from_raw_parts((self.hout.2 as *const f32).add(NB * (dm.h + dm.ne)), dv).to_vec() })
+        if want == MtpWant::Argmax {
+            let am = self.s("amax");
+            let p = Push::new().addr(out.a).addr(am.a).u32(dv as u32);
+            self.g.dispatch("dmax", &p, 1);
+            self.g.barrier();
+            self.g.copy(am.b, 0, hout_b, off, 4);
+            self.g.submit_wait()?;
+            let tok_out = unsafe { std::ptr::read((self.hout.2 as *const u32).add(NB * (dm.h + dm.ne))) };
+            self.mtp_maintain()?;
+            Ok((Vec::new(), tok_out))
+        } else {
+            self.g.copy(out.b, 0, hout_b, off, (dv * 4) as u64);
+            self.g.submit_wait()?;
+            let v = unsafe { std::slice::from_raw_parts((self.hout.2 as *const f32).add(NB * (dm.h + dm.ne)), dv).to_vec() };
+            self.mtp_maintain()?;
+            Ok((v, 0))
+        }
     }
 
 
     /// Fill one draft-KV cell from the last target hidden row (hprev).
     pub fn mtp_fill_prev(&mut self, tok: u32, pos: usize) -> Result<(), String> {
         let a = self.s("hprev").a;
-        self.mtp_step_src(MtpSrc::Addr(a), tok, pos, false).map(|_| ())
+        self.mtp_step_src(MtpSrc::Addr(a), tok, pos, MtpWant::None).map(|_| ())
     }
 
     /// Batched MTP layer-KV fill for prompt tokens (no FFN/output head needed):
