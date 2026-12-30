@@ -32,7 +32,7 @@ layout(push_constant) uniform P {
     float scale;
     float share;
     float cap;
-    U32 zsm;
+    Mail zsm;
 } p;
 
 shared float pr[256];
@@ -41,12 +41,13 @@ shared float red[64];
 shared uint ri[64];
 shared uint sel[16];
 shared float selw[16];
+shared uint sh_nm;
 
 void main() {
     uint tk = gl_WorkGroupID.x;
     uint t = gl_LocalInvocationID.x;
     uint lo0 = tk * p.ne;
-    uint mb = tk * p.mail_stride;
+    uint zb = tk * p.mail_stride;
     uint tb0 = tk * p.tab_stride;
     bool sigm = (p.mode & 1u) != 0u;
     float raw = t < p.ne ? p.lg.v[lo0 + t] + ((p.mode & 8u) != 0u ? p.bias.v[p.layer * p.ne + t] : 0.0) : -3.0e38;
@@ -100,11 +101,6 @@ void main() {
         }
         barrier();
     }
-    for (uint i = t; i < p.h; i += 256u) {
-        uint mv = floatBitsToUint(p.m.v[tk * p.h + i]);
-        p.mail.v[mb + 128u + i] = mv;
-        p.zsm.v[tk * p.h + i] = mv;
-    }
     if (t == 0u) {
         float s = 0.0;
         for (uint k = 0u; k < p.nu; k++) s += selw[k];
@@ -125,7 +121,7 @@ void main() {
         for (uint k = 0u; k < p.nu; k++) {
             uint ex = sel[k];
             float w = ((p.mode & 4u) != 0u ? selw[k] : selw[k] / s) * p.scale * ((p.mode & 16u) != 0u ? p.bias.v[p.layer * p.ne + ex] : 1.0);
-            p.mail.v[mb + 18u + k] = ex;
+            p.zsm.v[zb + 18u + k] = ex;
             uint slot = p.slot_of.v[lb + ex];
             if (slot != 0xFFFFFFFFu) {
                 uint lo = p.slot_addr.v[2u * slot];
@@ -145,8 +141,8 @@ void main() {
                 p.tab.v[tb + 7u] = floatBitsToUint(w);
                 nh++;
             } else {
-                p.mail.v[mb + 2u + nm] = ex;
-                p.mail.v[mb + 10u + nm] = floatBitsToUint(w);
+                p.zsm.v[zb + 2u + nm] = ex;
+                p.zsm.v[zb + 10u + nm] = floatBitsToUint(w);
                 if (((late >> k) & 1u) != 0u) mask |= 1u << nm;
                 else now++;
                 nm++;
@@ -154,14 +150,21 @@ void main() {
         }
         p.tab.v[tb0] = nh;
         p.tab.v[tb0 + 1u] = now;
-        p.mail.v[mb + 1u] = nm;
-        p.mail.v[mb + 27u] = mask;
-        p.mail.v[mb + 26u] = nh;
+        p.zsm.v[zb + 1u] = nm;
+        p.zsm.v[zb + 27u] = mask;
+        p.zsm.v[zb + 26u] = nh;
+        sh_nm = nm;
+    }
+    barrier();
+    if (sh_nm != 0u) {
+        for (uint i = t; i < p.h; i += 256u) {
+            p.zsm.v[zb + 32u + i] = floatBitsToUint(p.m.v[tk * p.h + i]);
+        }
     }
     memoryBarrierBuffer();
     barrier();
     if (t == 0u) {
         memoryBarrierBuffer();
-        p.mail.v[mb] = p.seq;
+        p.zsm.v[zb] = p.seq;
     }
 }

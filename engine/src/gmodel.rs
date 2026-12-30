@@ -341,6 +341,7 @@ struct Zs {
     dirty: bool,
     seq: u32,
     stride: usize,
+    zsm_stride: usize,
     iters: u32,
     total: u32,
     cool: usize,
@@ -1143,7 +1144,7 @@ impl GpuModel {
             sc.insert(name, B { a, b });
         }
         let mut bank_sc: HashMap<&'static str, B> = HashMap::new();
-        let bank_on = std::env::var("LMX_NOPIPE").is_err();
+        let bank_on = !crate::config::no_pipe();
         if bank_on {
             for &(name, n) in &sizes {
                 let (a, b) = g.buffer((NB * n.max(1) * 4) as u64)?;
@@ -1278,7 +1279,7 @@ impl GpuModel {
             && dm.hd <= 512
             && kv_q8
             && c.swa.iter().all(|s| !*s)
-            && std::env::var("LMX_OLDATTN").is_err();
+            && !crate::config::old_attn();
         let kv_host_chunk_pages = ((64u64 << 20) / kv_page_bytes.max(1)).max(1) as usize;
         let kv_dedup_on = std::env::var("LMX_KV_DEDUP").map(|v| !matches!(v.as_str(), "0" | "false" | "off")).unwrap_or(true);
         // LMX_KV_CACHE: persistent 4-way set-associative KV block cache in VRAM on top of host KV.
@@ -1483,11 +1484,12 @@ impl GpuModel {
         let mtp_extra = if mtp_plan { state_bytes.iter().map(|s| s.1).sum::<u64>() * ck_slots + (8 * c.vocab * 4) as u64 } else { 0 } + if dfl_plan { 420u64 << 20 } else { 0 };
         let zs_on = gpu_exp && zs_requested();
         let zs_extra = if zs_on {
-            let stride = (128 + 2 * dm.h + 63) & !63;
+            let stride = (128 + dm.h + 63) & !63;
+            let zsm_stride = (32 + dm.h + 31) & !31;
             let guard: u64 = if cfg!(windows) { 0 } else { state_bytes.iter().map(|s| s.1).sum() };
             let mail = ((c.n_layer * ZT * stride + 64 + dm.pe) * 4) as u64;
             let late = (c.n_layer * (LATE_HEAD + ZT * dm.h) * 4) as u64;
-            guard + mail + late + (c.n_layer * ZT * dm.h * 4) as u64 + (c.n_layer * ZT * dm.s * 4) as u64 + 704 * 4
+            guard + mail + late + (c.n_layer * ZT * zsm_stride * 4) as u64 + (c.n_layer * ZT * dm.s * 4) as u64 + 704 * 4
         } else { 0 };
         let reserve = mtp_extra + zs_extra;
         let free = vram_budget.saturating_sub(g.vram_used + margin + reserve);
@@ -1682,7 +1684,7 @@ impl GpuModel {
             moe_zero: Vec::new(),
             hout_mv: Vec::new(),
             hout_lv: Vec::new(),
-            moe_stats: std::env::var("LMX_MOE_STATS").is_ok(),
+            moe_stats: crate::config::moe_stats(),
             dense,
             rbias,
             route_mode,
@@ -1701,7 +1703,7 @@ impl GpuModel {
             gm.pick_moe()?;
         }
         if gpu_exp && n > 0 && zs_requested() {
-            let stride = (128 + 2 * dm.h + 63) & !63;
+            let stride = (128 + dm.h + 63) & !63;
             let mail = gm.g.mailbox_buffer(((c.n_layer * ZT * stride + 64 + dm.pe) * 4) as u64)?;
             unsafe { std::ptr::write_bytes(mail.2, 0, (c.n_layer * ZT * stride + 64 + dm.pe) * 4) };
             let (sa, sb) = gm.g.buffer((c.n_layer * dm.ne * 4) as u64)?;
@@ -1738,10 +1740,13 @@ impl GpuModel {
             let late_n = c.n_layer * (LATE_HEAD + ZT * dm.h) * 4;
             let late = gm.g.mailbox_buffer(late_n as u64)?;
             unsafe { std::ptr::write_bytes(late.2, 0, late_n) };
-            let zsm = gm.g.host_buffer((c.n_layer * ZT * dm.h * 4) as u64)?;
+            let zsm_stride = (32 + dm.h + 31) & !31;
+            let zsm_bytes = c.n_layer * ZT * zsm_stride * 4;
+            let zsm = gm.g.readback_buffer(zsm_bytes as u64)?;
+            unsafe { std::ptr::write_bytes(zsm.2, 0, zsm_bytes) };
             let (ka, kb) = gm.g.buffer((c.n_layer * ZT * dm.s * 4) as u64)?;
             let (ba, bb) = gm.g.buffer(704 * 4)?;
-            gm.zs = Some(Zs { late, zsm, keep: B { a: ka, b: kb }, both: B { a: ba, b: bb }, mail, slot_dev: B { a: sa, b: sb }, tab: B { a: ta, b: tb }, host_slot: vec![u32::MAX; c.n_layer * dm.ne], dirty: false, seq: 0, stride, iters, total, cool: 0, redo: 0, guard });
+            gm.zs = Some(Zs { late, zsm, keep: B { a: ka, b: kb }, both: B { a: ba, b: bb }, mail, slot_dev: B { a: sa, b: sb }, tab: B { a: ta, b: tb }, host_slot: vec![u32::MAX; c.n_layer * dm.ne], dirty: false, seq: 0, stride, zsm_stride, iters, total, cool: 0, redo: 0, guard });
             gm.pick_turbo()?;
         }
         let dfl = draft;
@@ -2612,7 +2617,7 @@ impl GpuModel {
             self.g.dispatch("attn_comb", &p, dm.nh as u32);
         } else if self.split && n <= ZT && sinks.is_none() {
             self.split_attn(kc.a, vc.a, pos0, n, win, scale);
-        } else if dm.nh / dm.nkv <= 8 && dm.hd <= 512 && std::env::var("LMX_OLDATTN").is_err() {
+        } else if dm.nh / dm.nkv <= 8 && dm.hd <= 512 && !crate::config::old_attn() {
             self.g.dispatch("attn_gqa", &p, (n * dm.nkv) as u32);
         } else {
             self.g.dispatch("attn", &p, (n * dm.nh) as u32);
@@ -2800,7 +2805,7 @@ impl GpuModel {
         self.g.barrier();
         self.rms(eraw.a, &format!("blk.{ml}.nextn.enorm.weight"), en.a, dm.h, dm.h);
         self.rms(src_addr, &format!("blk.{ml}.nextn.hnorm.weight"), hn.a, dm.r, dm.h);
-        let h_first = std::env::var("LMX_MTP_HFIRST").is_ok();
+        let h_first = crate::config::mtp_hfirst();
         let hb4 = (dm.h * 4) as u64;
         for s in 0..dm.s {
             let base = (s * 2 * dm.h * 4) as u64;
@@ -2929,7 +2934,7 @@ impl GpuModel {
         self.g.dispatch("mtp_cat", &p, groups(n * dm.s * dm.h, 256));
         self.g.barrier();
         let eh = format!("blk.{ml}.nextn.eh_proj.weight");
-        if std::env::var("LMX_MTP_BATCH_EH").as_deref() != Ok("0") {
+        if crate::config::mtp_batch_eh() {
             self.mm(&eh, cat.a, xm.a, n * dm.s, 2 * dm.h, false);
         } else {
             for t in 0..n {
@@ -3223,7 +3228,7 @@ impl GpuModel {
                 self.g.barrier();
                 let p = Push::new().addr(part.a).addr(ggate).addr(go).u32(dm.hd as u32).u32(ns as u32).addr(sinks.unwrap_or(part.a)).u32(sinks.is_some() as u32).u32(0).u32(0);
                 self.g.dispatch("attn_comb", &p, dm.nh as u32);
-            } else if use_kvc && std::env::var("LMX_ATTN_BATCH").as_deref() == Ok("1") && self.kv_q8 && dm.hd <= 256 && group <= 8 && sparse_sub {
+            } else if use_kvc && crate::config::attn_batch() && self.kv_q8 && dm.hd <= 256 && group <= 8 && sparse_sub {
                 let ns = (NSEL * 4 + 4).div_ceil(ATTN_SPLIT);
                 let p = Push::new().addr(gq).addr(part.a).addr(kg_a).addr(vg_a).addr(remap_a)
                     .u32((pos0 + t0) as u32).u32(dm.nkv as u32).u32(dm.hd as u32).u32(group).u32(NSEL as u32)
@@ -3240,7 +3245,7 @@ impl GpuModel {
                     .u32(tlen).u32(dm.nkv as u32).u32(dm.hd as u32).u32(group).u32(NSEL as u32)
                     .f32(scale).u32(dm.nh as u32).u32(self.kv_q8 as u32).u32(win as u32).u32(sinks.is_some() as u32).u32(nkmax)
                     .addr(remap_a).u32(dedup);
-                let fast = std::env::var("LMX_ATTN_FAST").as_deref() == Ok("1");
+                let fast = crate::config::attn_fast();
                 self.g.dispatch(if dm.hd <= 256 { if fast { "attn_gqa_g256f" } else { "attn_gqa_g256" } } else { "attn_gqa_g" }, &p, (sub * dm.nkv) as u32);
             }
             t0 += sub;
@@ -3359,8 +3364,8 @@ impl GpuModel {
         let [gs, us, _] = self.exp_sizes[l];
         let z = self.zs.as_ref().unwrap();
         let ts = 8 + 8 * dm.nu;
-        let (mail_l, slot_dev, tab, seq, stride, iters, total, doom) = (z.mail.0 + (l * ZT * z.stride * 4) as u64, z.slot_dev, z.tab, z.seq, z.stride, z.iters, z.total, z.mail.0 + (ZS_DOOM * 4) as u64);
-        let zsm_l = z.zsm.0 + (l * ZT * dm.h * 4) as u64;
+        let (mail_l, slot_dev, tab, seq, stride, zsm_stride, iters, total, doom) = (z.mail.0 + (l * ZT * z.stride * 4) as u64, z.slot_dev, z.tab, z.seq, z.stride, z.zsm_stride, z.iters, z.total, z.mail.0 + (ZS_DOOM * 4) as u64);
+        let zsm_l = z.zsm.0 + (l * ZT * zsm_stride * 4) as u64;
         let p = Push::new()
             .addr(lg.a)
             .addr(m.a)
@@ -3376,7 +3381,7 @@ impl GpuModel {
             .u32(gs as u32)
             .u32((gs + us) as u32)
             .u32(ts as u32)
-            .u32(stride as u32)
+            .u32(zsm_stride as u32)
             .f32(self.lam)
             .u32(self.prots)
             .addr(self.rbias)
@@ -3392,7 +3397,7 @@ impl GpuModel {
         if !self.marks.is_empty() {
             self.marks[l] = self.g.hand_over()?;
         }
-        if std::env::var("LMX_ZSBAR").is_ok() {
+        if crate::config::zs_extra_barrier() {
             self.g.barrier();
         }
         let from = l.checked_sub(self.lag).filter(|&f| self.late_ok(f));
@@ -3400,7 +3405,7 @@ impl GpuModel {
         let p = Push::new().addr(mail_l).addr(tab.a).addr(doom).addr(late).u32(seq).u32(iters).u32(n as u32).u32(ts as u32).u32(total).u32(from.is_some() as u32);
         self.g.dispatch("wait2", &p, 1);
         self.g.barrier();
-        let routed = mail_l + ((128 + dm.h) * 4) as u64;
+        let routed = mail_l + (128 * 4) as u64;
         let p = Push::new().addr(routed).addr(sg.a).addr(sh.a).addr(yx.a).addr(tab.a).addr(y.a).u32(dm.h as u32).u32(n as u32).u32(ts as u32).u32(stride as u32).u32(if both.is_some() { dm.nu as u32 } else { 0 }).addr(both.unwrap_or(tab).at(640));
         self.g.dispatch("moe_fin", &p, groups(n * dm.h, 256));
         self.g.barrier();
@@ -3471,9 +3476,9 @@ impl GpuModel {
     fn serve_zs(&mut self, n: usize) -> Result<(), String> {
         let cpu = Arc::clone(&self.cpu);
         let (h, ne, nl, nu) = (self.dm.h, self.dm.ne, cpu.cfg.n_layer, self.dm.nu);
-        let (base, stride, seq, land, zsm_ptr) = {
+        let (base, stride, seq, land, zsm_ptr, zsm_stride) = {
             let z = self.zs.as_ref().unwrap();
-            (z.mail.2 as *mut u32, z.stride, z.seq, z.late.2 as *mut u32, z.zsm.2 as *mut f32)
+            (z.mail.2 as *mut u32, z.stride, z.seq, z.late.2 as *mut u32, z.zsm.2 as *mut u32, z.zsm_stride)
         };
         if self.defer_ple {
             self.defer_ple = false;
@@ -3500,7 +3505,7 @@ impl GpuModel {
             Self::host_release();
         };
         let mut later: std::collections::VecDeque<Later> = std::collections::VecDeque::new();
-        let dbg = std::env::var("LMX_ZS_DEBUG").is_ok();
+        let dbg = crate::config::zs_debug();
         let (dbg_t0, mut dbg_wait, mut dbg_parse, mut dbg_ms, mut dbg_y, mut dbg_work, mut dbg_flags) = (Instant::now(), 0f64, 0f64, 0f64, 0f64, 0f64, 0u32);
         let mut l = 0;
         let mut idle = Instant::now();
@@ -3513,7 +3518,7 @@ impl GpuModel {
             if unsafe { std::ptr::read_volatile(base.add(ZS_DOOM)) } == seq {
                 return Ok(());
             }
-            let ready = l < nl && self.marks.get(l).map(|m| self.g.told(*m)).unwrap_or(true) && (0..n).all(|t| unsafe { std::ptr::read_volatile(base.add((l * ZT + t) * stride)) } == seq);
+            let ready = l < nl && self.marks.get(l).map(|m| self.g.told(*m)).unwrap_or(true) && (0..n).all(|t| unsafe { std::ptr::read_volatile(zsm_ptr.add((l * ZT + t) * zsm_stride)) } == seq);
             if !ready {
                 let Some(mut job) = later.pop_front() else {
                     spins = spins.wrapping_add(1);
@@ -3546,9 +3551,11 @@ impl GpuModel {
             self.t_gpu += wait_d;
             let ts0 = Instant::now();
             let lp = unsafe { base.add(l * ZT * stride) };
-            let rd = |t: usize, i: usize| unsafe { std::ptr::read_volatile(lp.add(t * stride + i)) };
+            let zp = unsafe { zsm_ptr.add(l * ZT * zsm_stride) };
+            let rd = |t: usize, i: usize| unsafe { std::ptr::read_volatile(zp.add(t * zsm_stride + i)) };
             let mut kinds: [Vec<(usize, Vec<(usize, f32)>)>; 2] = [Vec::new(), Vec::new()];
             let mut mask = 0u32;
+            let mut tok_miss = 0u32;
             let mut picked: Vec<usize> = Vec::with_capacity(n * nu);
             for t in 0..n {
                 for k in 0..nu {
@@ -3562,6 +3569,9 @@ impl GpuModel {
                     }
                 }
                 let nm = rd(t, 1) as usize;
+                if nm > 0 {
+                    tok_miss |= 1u32 << t;
+                }
                 let slow = rd(t, 27);
                 self.hits += rd(t, 26) as u64;
                 self.misses += nm as u64;
@@ -3594,13 +3604,10 @@ impl GpuModel {
             if !now.is_empty() || !slow.is_empty() {
                 let tm0 = Instant::now();
                 ms = vec![0f32; n * h];
-                let use_zsm = std::env::var("LMX_ZS_ZSM").map(|v| v != "0").unwrap_or(true);
                 for t in 0..n {
-                    unsafe {
-                        if use_zsm {
-                            std::ptr::copy_nonoverlapping(zsm_ptr.add((l * ZT + t) * h), ms.as_mut_ptr().add(t * h), h);
-                        } else {
-                            std::ptr::copy_nonoverlapping(lp.add(t * stride + 128) as *const f32, ms.as_mut_ptr().add(t * h), h);
+                    if (tok_miss >> t) & 1 != 0 {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(zp.add(t * zsm_stride + 32) as *const f32, ms.as_mut_ptr().add(t * h), h);
                         }
                     }
                 }
@@ -3624,7 +3631,7 @@ impl GpuModel {
                 if dbg { dbg_work += tw0.elapsed().as_secs_f64(); }
                 let ty0 = Instant::now();
                 for t in 0..n {
-                    unsafe { std::ptr::copy_nonoverlapping(y[t * h..].as_ptr() as *const u32, lp.add(t * stride + 128 + h), h) };
+                    unsafe { std::ptr::copy_nonoverlapping(y[t * h..].as_ptr() as *const u32, lp.add(t * stride + 128), h) };
                 }
                 if dbg { dbg_y += ty0.elapsed().as_secs_f64(); dbg_flags += 1; }
                 Self::host_release();
@@ -3899,7 +3906,7 @@ impl GpuModel {
             100.0 - 100.0 * self.n_uniq as f64 / self.n_pick.max(1) as f64
         );
         let mut s = s;
-        if std::env::var("LMX_MOE_STATS").is_ok() {
+        if self.moe_stats {
             use std::sync::atomic::Ordering::Relaxed;
             let c = DBG_CALLS.swap(0, Relaxed);
             let it = DBG_ITEMS.swap(0, Relaxed);
@@ -4215,7 +4222,7 @@ impl GpuModel {
             self.g.update_bytes(meta.b, (ho.pw * 4) as u64, pw_bytes);
             self.g.update_u32(meta.b, (ho.tp * 4) as u64, &self.moe_tp);
             self.g.barrier();
-            let int8 = self.g.dot8 && std::env::var("LMX_DOT8").is_ok() && n > 8 && kg == 3 && kd == 3 && dm.h % 256 == 0 && dm.ff % 256 == 0 && self.act_mode() != 1;
+            let int8 = self.g.dot8 && crate::config::dot8() && n > 8 && kg == 3 && kd == 3 && dm.h % 256 == 0 && dm.ff % 256 == 0 && self.act_mode() != 1;
             if int8 {
                 let (mq, md, ms, hq, hd, hs) = (self.s("mq"), self.s("md"), self.s("ms"), self.s("hq"), self.s("hd"), self.s("hs"));
                 let total = n * dm.h / 32;
@@ -4382,10 +4389,10 @@ impl GpuModel {
             return Err(format!("context limit of {} tokens reached", lim));
         }
         self.ensure_kv(pos0 + n)?;
-        if n > NB || (n >= PIPE_MIN && self.bank.is_some() && std::env::var("LMX_NOPIPE").is_err()) {
+        if n > NB || (n >= PIPE_MIN && self.bank.is_some() && !crate::config::no_pipe()) {
             return self.forward_pipe(sess, toks, want_logits);
         }
-        let defer = n == 1 && self.zs_live() && self.cpu.cfg.ple_layer.is_some() && self.may_defer() && std::env::var("LMX_NODEFER").is_err();
+        let defer = n == 1 && self.zs_live() && self.cpu.cfg.ple_layer.is_some() && self.may_defer() && !crate::config::no_defer();
         self.last_pipe = false;
         self.prologue_ex(toks, pos0, sess.h1, sess.h2, defer);
         self.defer_ple = defer;
@@ -4688,7 +4695,7 @@ impl GpuModel {
         let n = toks.len();
         let pos0 = sess.pos;
         let before = (sess.pos, sess.h1, sess.h2);
-        let zs = n <= ZT && self.zs_live() && (n == 1 || std::env::var("LMX_NOZSN").is_err());
+        let zs = n <= ZT && self.zs_live() && (n == 1 || !crate::config::no_zsn());
         let mut guarded = false;
         let relayed = zs && self.relayed();
         self.marks = if relayed { vec![0; c.n_layer] } else { Vec::new() };
