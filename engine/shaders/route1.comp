@@ -15,7 +15,7 @@ layout(push_constant) uniform P {
     U32 slot_of;
     U32 slot_addr;
     U32 tab;
-    Mail mail;
+    F32 sg_w;
     uint ne;
     uint nu;
     uint layer;
@@ -156,14 +156,29 @@ void main() {
         sh_nm = nm;
     }
     barrier();
-    if (sh_nm != 0u) {
+    float sg_acc = 0.0;
+    bool do_sg = (p.mode & 32u) != 0u;
+    if (sh_nm != 0u || do_sg) {
         for (uint i = t; i < p.h; i += 256u) {
-            p.zsm.v[zb + 32u + i] = floatBitsToUint(p.m.v[tk * p.h + i]);
+            float mv = p.m.v[tk * p.h + i];
+            if (sh_nm != 0u) p.zsm.v[zb + 32u + i] = floatBitsToUint(mv);
+            if (do_sg) sg_acc += p.sg_w.v[i] * mv;
         }
     }
-    memoryBarrierBuffer();
+    if (sh_nm != 0u) memoryBarrierBuffer();
+    if (do_sg) {
+        float sgs = subgroupAdd(sg_acc);
+        if (subgroupElect()) red[gl_SubgroupID] = sgs;
+    }
     barrier();
     if (t == 0u) {
+        if (do_sg) {
+            float sgv = 0.0;
+            for (uint i = 0u; i < gl_NumSubgroups; i++) sgv += red[i];
+            p.tab.v[tb0 + 2u] = floatBitsToUint(sgv);
+        } else {
+            p.tab.v[tb0 + 2u] = floatBitsToUint(30.0);
+        }
         memoryBarrierBuffer();
         p.zsm.v[zb] = p.seq;
     }

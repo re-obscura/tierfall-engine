@@ -1,0 +1,58 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) volatile coherent buffer Mail { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer MailU { uint v[]; };
+
+layout(push_constant) uniform P {
+    Mail routed;
+    F32 sh;
+    F32 yh;
+    U32 tab;
+    U32 tp;
+    F32 x;
+    F32 c;
+    F32 keep;
+    MailU late;
+    uint h;
+    uint n_tok;
+    uint tab_stride;
+    uint mail_stride;
+    uint nu;
+    uint s;
+    uint c_off;
+    float c_div;
+    uint c_stride;
+    uint put;
+    uint got;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.h * p.n_tok) return;
+    uint t = i / p.h;
+    uint j = i % p.h;
+    float r = p.tab.v[t * p.tab_stride + 1u] > 0u ? p.routed.v[t * p.mail_stride + j] : 0.0;
+    float sgv = uintBitsToFloat(p.tab.v[t * p.tab_stride + 2u]);
+    float acc = r + (1.0 / (1.0 + exp(-sgv))) * p.sh.v[i];
+    if (p.nu != 0u) {
+        for (uint k = 0u; k < p.nu; k++) {
+            uint at = p.tp.v[t * p.nu + k];
+            if (at != 0xFFFFFFFFu) acc += p.yh.v[at * p.h + j];
+        }
+    } else if (p.tab.v[t * p.tab_stride] > 0u) acc += p.yh.v[i];
+    bool land = p.got != 0xFFFFFFFFu && ((p.late.v[1] >> t) & 1u) != 0u;
+    float e = land ? uintBitsToFloat(p.late.v[64u + i]) : 0.0;
+    uint xb = t * p.h * p.s + j;
+    for (uint st = 0u; st < p.s; st++) {
+        float c = 2.0 / (1.0 + exp(-p.c.v[t * p.c_stride + p.c_off + st] / p.c_div));
+        float add = c * acc;
+        if (land) add += p.keep.v[p.got + t * p.s + st] * e;
+        p.x.v[xb + st * p.h] += add;
+        if (j == 0u && p.put != 0xFFFFFFFFu) p.keep.v[p.put + t * p.s + st] = c;
+    }
+}

@@ -565,7 +565,17 @@ impl GpuModel {
         self.g.barrier();
     }
 
-    pub(super) fn layer_pre(&mut self, l: usize, pos0: usize, n: usize) -> usize {
+    pub(super) fn sg_fusable(&self, l: usize) -> bool {
+        if !self.w.contains_key(&format!("blk.{l}.ffn_gate_shexp.weight")) {
+            return true;
+        }
+        match self.w.get(&format!("blk.{l}.ffn_gate_inp_shexp.weight")) {
+            Some(w) => w.kind == "mv_f32" && w.rows == 1,
+            None => true,
+        }
+    }
+
+    pub(super) fn layer_pre(&mut self, l: usize, pos0: usize, n: usize, fuse_sg: bool) -> usize {
         let cpu = Arc::clone(&self.cpu);
         let c = &cpu.cfg;
         let dm = self.dm;
@@ -622,15 +632,19 @@ impl GpuModel {
         if !self.w.contains_key(&format!("blk.{l}.ffn_gate_shexp.weight")) {
             self.mm(&format!("blk.{l}.ffn_gate_inp.weight"), m.a, lg.a, n, 0, true);
             self.ew(sh.a, sh.a, sh.a, sh.a, n * dm.h, 10, 1, 0.0);
-            self.ew(sg.a, sg.a, sg.a, sg.a, n, 10, 1, 0.0);
+            if !fuse_sg {
+                self.ew(sg.a, sg.a, sg.a, sg.a, n, 10, 1, 0.0);
+            }
             let _ = (gsh, ush, hm);
             return al;
         }
         self.mm(&format!("blk.{l}.ffn_gate_inp.weight"), m.a, lg.a, n, 0, false);
-        if self.w.contains_key(&format!("blk.{l}.ffn_gate_inp_shexp.weight")) {
-            self.mm(&format!("blk.{l}.ffn_gate_inp_shexp.weight"), m.a, sg.a, n, 0, false);
-        } else {
-            self.ew(sg.a, sg.a, sg.a, sg.a, n, 14, 1, 30.0);
+        if !fuse_sg {
+            if self.w.contains_key(&format!("blk.{l}.ffn_gate_inp_shexp.weight")) {
+                self.mm(&format!("blk.{l}.ffn_gate_inp_shexp.weight"), m.a, sg.a, n, 0, false);
+            } else {
+                self.ew(sg.a, sg.a, sg.a, sg.a, n, 14, 1, 30.0);
+            }
         }
         self.mm(&format!("blk.{l}.ffn_gate_shexp.weight"), m.a, gsh.a, n, 0, false);
         self.mm(&format!("blk.{l}.ffn_up_shexp.weight"), m.a, ush.a, n, 0, true);
@@ -713,14 +727,14 @@ impl GpuModel {
         }
         self.prologue(ta, pos0, h1a, h2a);
         self.tap_row = 0;
-        let mut al_a = self.layer_pre(0, pos0, na);
+        let mut al_a = self.layer_pre(0, pos0, na, false);
         self.layer_readout(na);
         let mut sa = self.g.submit_flip()?;
         self.swap_bank();
         self.g.barrier();
         self.prologue(tb, pos0 + na, h1b, h2b);
         self.tap_row = na;
-        let mut al_b = self.layer_pre(0, pos0 + na, tb.len());
+        let mut al_b = self.layer_pre(0, pos0 + na, tb.len(), false);
         self.layer_readout(tb.len());
         let mut sb = self.g.submit_flip()?;
         self.swap_bank();
@@ -735,7 +749,7 @@ impl GpuModel {
                 self.ffn_back(l, al_a, na);
                 if l + 1 < nl {
                     self.tap_row = 0;
-                    al_a = self.layer_pre(l + 1, pos0, na);
+                    al_a = self.layer_pre(l + 1, pos0, na, false);
                     self.layer_readout(na);
                 }
                 sa = self.g.submit_flip()?;
@@ -750,7 +764,7 @@ impl GpuModel {
                 self.ffn_back(l, al_b, nb);
                 if l + 1 < nl {
                     self.tap_row = na;
-                    al_b = self.layer_pre(l + 1, pos0 + na, nb);
+                    al_b = self.layer_pre(l + 1, pos0 + na, nb, false);
                     self.layer_readout(nb);
                 }
                 sb = self.g.submit_flip()?;
@@ -817,19 +831,23 @@ impl GpuModel {
         if guarded {
             self.copy_states(0, 0)?;
         }
+        let plain_or_gemma = self.plain() || c.gemma;
         for l in 0..c.n_layer {
-            let al = self.layer_pre(l, pos0, n);
+            let fuse_fin = zs && !plain_or_gemma && self.sg_fusable(l);
+            let al = self.layer_pre(l, pos0, n, fuse_fin);
             if zs && self.dense[l] {
                 self.dense_out(n);
                 self.ffn_back(l, al, n);
                 continue;
             }
             if zs {
-                self.record_zs_moe(l, n)?;
-                if self.late_run {
-                    self.write_late(l, al, n);
-                } else {
-                    self.ffn_back(l, al, n);
+                self.record_zs_moe(l, n, al, fuse_fin)?;
+                if !fuse_fin {
+                    if self.late_run {
+                        self.write_late(l, al, n);
+                    } else {
+                        self.ffn_back(l, al, n);
+                    }
                 }
                 continue;
             }

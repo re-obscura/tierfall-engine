@@ -84,7 +84,7 @@ impl GpuModel {
         Ok(())
     }
 
-    pub(super) fn record_zs_moe(&mut self, l: usize, n: usize) -> Result<(), String> {
+    pub(super) fn record_zs_moe(&mut self, l: usize, n: usize, al: usize, fuse_fin: bool) -> Result<(), String> {
         let dm = self.dm;
         let (m, lg, sg, sh, yx, y, sa) = (self.s("m"), self.s("logits"), self.s("sg"), self.s("sh"), self.s("yexp"), self.s("y"), self.s("slot_addr"));
         let [gs, us, _] = self.exp_sizes[l];
@@ -92,13 +92,18 @@ impl GpuModel {
         let ts = 8 + 8 * dm.nu;
         let (mail_l, slot_dev, tab, seq, stride, zsm_stride, iters, total, doom) = (z.mail.0 + (l * ZT * z.stride * 4) as u64, z.slot_dev, z.tab, z.seq, z.stride, z.zsm_stride, z.iters, z.total, z.mail.0 + (ZS_DOOM * 4) as u64);
         let zsm_l = z.zsm.0 + (l * ZT * zsm_stride * 4) as u64;
+        let sg_w = if fuse_fin && self.w.contains_key(&format!("blk.{l}.ffn_gate_shexp.weight")) {
+            self.w.get(&format!("blk.{l}.ffn_gate_inp_shexp.weight")).copied().filter(|w| w.kind == "mv_f32" && w.rows == 1)
+        } else {
+            None
+        };
         let p = Push::new()
             .addr(lg.a)
             .addr(m.a)
             .addr(slot_dev.a)
             .addr(sa.a)
             .addr(tab.a)
-            .addr(mail_l)
+            .addr(sg_w.map(|w| w.qs).unwrap_or(lg.a))
             .u32(dm.ne as u32)
             .u32(dm.nu as u32)
             .u32(l as u32)
@@ -111,7 +116,7 @@ impl GpuModel {
             .f32(self.lam)
             .u32(self.prots)
             .addr(self.rbias)
-            .u32(self.route_mode)
+            .u32(self.route_mode | if sg_w.is_some() { 32 } else { 0 })
             .f32(self.cpu.cfg.expert_scale)
             .f32(if self.late_ok(l) { self.late_share } else { 0.0 })
             .f32(self.late_cap)
@@ -127,13 +132,43 @@ impl GpuModel {
             self.g.barrier();
         }
         let from = l.checked_sub(self.lag).filter(|&f| self.late_ok(f));
-        let late = self.zs.as_ref().unwrap().late.0 + (from.unwrap_or(0) * (LATE_HEAD + ZT * dm.h) * 4) as u64;
+        let z = self.zs.as_ref().unwrap();
+        let late = z.late.0 + (from.unwrap_or(0) * (LATE_HEAD + ZT * dm.h) * 4) as u64;
         let p = Push::new().addr(mail_l).addr(tab.a).addr(doom).addr(late).u32(seq).u32(iters).u32(n as u32).u32(ts as u32).u32(total).u32(from.is_some() as u32);
         self.g.dispatch("wait2", &p, 1);
         self.g.barrier();
         let routed = mail_l + (128 * 4) as u64;
-        let p = Push::new().addr(routed).addr(sg.a).addr(sh.a).addr(yx.a).addr(tab.a).addr(y.a).u32(dm.h as u32).u32(n as u32).u32(ts as u32).u32(stride as u32).u32(if both.is_some() { dm.nu as u32 } else { 0 }).addr(both.unwrap_or(tab).at(640));
-        self.g.dispatch("moe_fin", &p, groups(n * dm.h, 256));
+        if fuse_fin {
+            let (x, c, keep) = (self.s("x").a, self.s("a_ffn").a, z.keep.a);
+            let cell = |l: usize| (l * ZT * dm.s) as u32;
+            let put = if self.late_run && self.late_ok(l) { cell(l) } else { u32::MAX };
+            let got = if self.late_run { from.map(cell).unwrap_or(u32::MAX) } else { u32::MAX };
+            let p = Push::new()
+                .addr(routed)
+                .addr(sh.a)
+                .addr(yx.a)
+                .addr(tab.a)
+                .addr(both.unwrap_or(tab).at(640))
+                .addr(x)
+                .addr(c)
+                .addr(keep)
+                .addr(late)
+                .u32(dm.h as u32)
+                .u32(n as u32)
+                .u32(ts as u32)
+                .u32(stride as u32)
+                .u32(if both.is_some() { dm.nu as u32 } else { 0 })
+                .u32(dm.s as u32)
+                .u32(dm.rank as u32)
+                .f32(dm.s as f32)
+                .u32(al as u32)
+                .u32(put)
+                .u32(got);
+            self.g.dispatch("moe_fin_late", &p, groups(n * dm.h, 256));
+        } else {
+            let p = Push::new().addr(routed).addr(sg.a).addr(sh.a).addr(yx.a).addr(tab.a).addr(y.a).u32(dm.h as u32).u32(n as u32).u32(ts as u32).u32(stride as u32).u32(if both.is_some() { dm.nu as u32 } else { 0 }).addr(both.unwrap_or(tab).at(640));
+            self.g.dispatch("moe_fin", &p, groups(n * dm.h, 256));
+        }
         self.g.barrier();
         Ok(())
     }

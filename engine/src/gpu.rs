@@ -369,6 +369,7 @@ impl Gpu {
             ("attn_join", ATTN_JOIN),
             ("hc_late", HC_LATE),
             ("moe_fin", MOE_FIN),
+            ("moe_fin_late", MOE_FIN_LATE),
             ("q8rows", Q8ROWS),
             ("q8rows2", Q8ROWS2),
             ("mm8s", MM8S),
