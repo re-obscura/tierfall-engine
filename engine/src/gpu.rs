@@ -348,6 +348,10 @@ impl Gpu {
             ("mvb_bf", MVB_BF),
             ("mvb_f32", MVB_F32),
             ("mvb_q4k", MVB_Q4K),
+            ("mvb_q8_s", MVB_Q8_S),
+            ("mvb_bf_s", MVB_BF_S),
+            ("mvb_f32_s", MVB_F32_S),
+            ("mvb_q4k_s", MVB_Q4K_S),
             ("mred", MRED),
             ("tap_cap", TAP_CAP),
             ("drope", DROPE),
@@ -1488,7 +1492,13 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
         }
     }
     if n <= 8 && w.cols % 256 == 0 && !*OLDB.get_or_init(|| std::env::var("LMX_OLDMVB").is_ok()) {
-        let (pipe, rpw) = match kid { 0 => ("mvb_q8", 32), 1 => ("mvb_bf", 64), 2 => ("mvb_f32", 32), _ => ("mvb_q4k", 32) };
+        let vecx = x % 16 == 0 && x_stride % 4 == 0;
+        let (pipe, rpw) = match kid {
+            0 => (if vecx { "mvb_q8" } else { "mvb_q8_s" }, 32),
+            1 => (if vecx { "mvb_bf" } else { "mvb_bf_s" }, 64),
+            2 => (if vecx { "mvb_f32" } else { "mvb_f32_s" }, 32),
+            _ => (if vecx { "mvb_q4k" } else { "mvb_q4k_s" }, 32),
+        };
         let wg_rows = w.rows.div_ceil(rpw);
         let chunks = w.cols / 512;
         let mut splits = 1usize;
