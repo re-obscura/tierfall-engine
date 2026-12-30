@@ -117,6 +117,7 @@ pub struct GpuModel {
     dm: Dims,
     ho: Host,
     pub max_t: usize,
+    idx_nblk: usize,
     pub t_gpu: f64,
     pub t_experts: f64,
     pub t_host: f64,
@@ -518,7 +519,10 @@ impl GpuModel {
         };
         let max_t = if idx.is_some() || c.mla.is_some() || (dm.nh / dm.nkv.max(1) <= 8 && dm.hd <= 512) { max_t } else { max_t.min(MAX_KEYS) };
         let (ih, ihd) = idx.unwrap_or((1, 128));
-        let nblk = max_t / 4 + 1;
+        // LMX_IDX_CTX caps the indexer/context scratch allocated at load (default: max_t).
+        // At 100K (131072 cap) this saves ~277 MB VRAM vs 512K -> ~+216 expert slots on IQ3_S.
+        let idx_max_t = std::env::var("LMX_IDX_CTX").ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v.max(4096)).unwrap_or(max_t).min(max_t);
+        let nblk = idx_max_t / 4 + 1;
         let part_n = dm.nh * (if idx.is_some() { ZT * MAX_KEYS.div_ceil(ATTN_SPLIT) } else { max_t.div_ceil(ATTN_SPLIT) }) * (dm.hd + 2);
         for (name, n) in [
             ("hh", dm.nu * dm.ff),
@@ -599,7 +603,7 @@ impl GpuModel {
         } else {
             (None, None)
         };
-        let max_pages = max_t.div_ceil(kv_pt) + 1;
+        let max_pages = idx_max_t.div_ceil(kv_pt) + 1;
         let mut state_bytes = Vec::new();
         let mut conv = Vec::new();
         let mut ssm = Vec::new();
@@ -774,6 +778,7 @@ impl GpuModel {
             dm,
             ho,
             max_t,
+            idx_nblk: nblk,
             t_gpu: 0.0,
             t_experts: 0.0,
             t_host: 0.0,
@@ -1052,7 +1057,7 @@ impl GpuModel {
             // Testing aid: preallocate the host KV pages up to N tokens (LMX_KV_PREALLOC).
             if let Ok(v) = std::env::var("LMX_KV_PREALLOC") {
                 if let Ok(n) = v.parse::<usize>() {
-                    self.ensure_kv(n.min(self.max_t))?;
+                    self.ensure_kv(n.min(self.max_t).min(self.idx_nblk * 4))?;
                     self.g.submit_wait()?;
                 }
             }
@@ -1526,7 +1531,7 @@ impl GpuModel {
                 self.g.dispatch("idx_prep", &p, (n * ih) as u32);
                 self.g.barrier();
                 let isc = self.s("isc");
-                let stride = self.max_t / 4 + 1;
+                let stride = self.idx_nblk;
                 let mut t0 = 0;
                 while t0 < n {
                     let m_n = (n - t0).min(NBI);
@@ -2925,8 +2930,9 @@ impl GpuModel {
             return Err(format!("batch of {n} tokens is out of range"));
         }
         let pos0 = sess.pos;
-        if pos0 + n > self.max_t {
-            return Err(format!("context limit of {} tokens reached", self.max_t));
+        let lim = self.max_t.min(self.idx_nblk * 4);
+        if pos0 + n > lim {
+            return Err(format!("context limit of {} tokens reached", lim));
         }
         self.ensure_kv(pos0 + n)?;
         if n > NB || (n >= PIPE_MIN && self.bank.is_some() && std::env::var("LMX_NOPIPE").is_err()) {

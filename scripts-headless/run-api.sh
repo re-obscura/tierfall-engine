@@ -5,6 +5,9 @@
 # Env:
 #   PORT=8789        listen port (8787 is taken by limitesd on this box)
 #   CTX=524288       context window (host-KV memory grows with real context use)
+#   VARIANT=sc117-gsq-iq3_s  active model quant (default; set sc117-ud-iq4_xs to switch back)
+#   LMX_IDX_CTX=131072  indexer/scratch allocation cap in tokens (default 131072: saves ~277 MB VRAM
+#                    and adds ~216 expert slots for IQ3_S while stopping at 100K; set 524288 for 512K)
 #   LMX_KV_HOST=1    KV pages in host RAM (512K on 8 GB VRAM); 0/unset = stock behaviour
 #   LMX_NOTURBO=1    disable the Turbo drafter (do NOT set: Turbo works on 2060 at 512K with margin 200)
 #   LMX_DRAFTER=...  drafter dir under models/<model>/ (default: auto turbo-universal -> turbo-dari -> turbo)
@@ -21,6 +24,7 @@ export LMX_MODELS="${LMX_MODELS:-$HOME/.local/share/LocalMaxxer/models}"
 export LMX_KV_HOST="${LMX_KV_HOST:-1}"
 export LMX_MARGIN_MB="${LMX_MARGIN_MB:-200}"
 export LMX_STREAM="${LMX_STREAM:-0}"
+export LMX_IDX_CTX="${LMX_IDX_CTX:-131072}"
 PORT="${PORT:-8789}"
 CTX="${CTX:-524288}"
 MODEL="${MODEL:-qwen4-35b-a3b}"
@@ -29,4 +33,4 @@ if [ -z "${LMX_DRAFTER:-}" ] && [ -z "${LMX_NOTURBO:-}" ]; then
     if [ -f "$LMX_MODELS/$MODEL/$d/model.safetensors" ]; then export LMX_DRAFTER="$d"; break; fi
   done
 fi
-exec "$HERE/engine/target/release/lmx-engine" api --port "$PORT" --model "$MODEL" --variant "${VARIANT:-sc117-ud-iq4_xs}" --context "$CTX" --idle-mins 0 "$@"
+exec "$HERE/engine/target/release/lmx-engine" api --port "$PORT" --model "$MODEL" --variant "${VARIANT:-sc117-gsq-iq3_s}" --context "$CTX" --idle-mins 0 "$@"
