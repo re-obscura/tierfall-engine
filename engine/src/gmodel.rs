@@ -167,6 +167,15 @@ pub struct GpuModel {
     kv_uniq: Option<B>,
     kv_remap: Option<B>,
     kv_epoch: u32,
+    kv_cache: bool,
+    kvc_meta: Option<B>,
+    kvc_blkver: Option<B>,
+    kvc_tasks: Option<B>,
+    kvc_cnt: Option<B>,
+    kvc_lid: Vec<u32>,
+    kvc_p: usize,
+    kvc_step: u32,
+    kvc_pin: u32,
     layer_class: Vec<usize>,
     counts: Vec<f32>,
     warm_stop: Arc<std::sync::atomic::AtomicBool>,
@@ -277,6 +286,11 @@ fn groups(n: usize, per: usize) -> u32 {
 /// Words per (token, kv head) row of the paged KV cache, mirroring kvpage.glsl.
 fn kv_words_h(hd: usize, q8: bool) -> usize {
     if q8 { hd / 4 + hd / 64 } else { hd / 2 }
+}
+
+/// Cache capacity LMX_KVC_BLOCKS: power of two >= 1024, default 8192.
+fn kvc_blocks_spec(v: Option<&str>) -> usize {
+    v.and_then(|s| s.parse::<usize>().ok()).filter(|p| *p >= 1024 && p.is_power_of_two()).unwrap_or(8192)
 }
 
 pub fn gpu_kind(ty: u32) -> Option<u32> {
@@ -685,17 +699,24 @@ impl GpuModel {
             && c.swa.iter().all(|s| !*s)
             && std::env::var("LMX_OLDATTN").is_err();
         let kv_host_chunk_pages = ((64u64 << 20) / kv_page_bytes.max(1)).max(1) as usize;
+        let kv_dedup_on = std::env::var("LMX_KV_DEDUP").map(|v| !matches!(v.as_str(), "0" | "false" | "off")).unwrap_or(true);
+        // LMX_KV_CACHE: persistent 4-way set-associative KV block cache in VRAM on top of host KV.
+        // Off with LMX_KV_CACHE=0/false/off (old per-call dedup / gather behavior, same VRAM).
+        let kvc_on = std::env::var("LMX_KV_CACHE").map(|v| !matches!(v.as_str(), "0" | "false" | "off")).unwrap_or(true);
+        let kvc_p = kvc_blocks_spec(std::env::var("LMX_KVC_BLOCKS").ok().as_deref());
+        let kv_cache = kvc_on && kv_host && kv_dedup_on && idx.is_some() && kv_pt % 4 == 0;
+        let pool_slots = if kv_cache { kvc_p + KV_DEDUP_SLOTS } else { KV_DEDUP_SLOTS };
         let (kv_kg, kv_vg) = if kv_host {
             let hw = kv_words_h(dm.hd, kv_q8);
-            // Same size as the old token-major scratch: KV_DEDUP_SLOTS * 4 == ZT * (NSEL * 4 + 4).
-            let words = (KV_DEDUP_SLOTS * 4 * dm.nkv.max(1) * hw) as u64;
+            // Slot block = 4 token rows; when kv_cache is on slots [0,P) are cached blocks and
+            // [P,P+S) are scratch/overflow, otherwise the same S-slot scratch as before.
+            let words = (pool_slots * 4 * dm.nkv.max(1) * hw) as u64;
             let (a1, b1) = g.buffer(words * 4)?;
             let (a2, b2) = g.buffer(words * 4)?;
             (Some(B { a: a1, b: b1 }), Some(B { a: a2, b: b2 }))
         } else {
             (None, None)
         };
-        let kv_dedup_on = std::env::var("LMX_KV_DEDUP").map(|v| !matches!(v.as_str(), "0" | "false" | "off")).unwrap_or(true);
         let (kv_dedup, kv_entries, kv_uniq, kv_remap) = if kv_host && kv_dedup_on {
             let eb = nblk;
             let (ea, ebuf) = g.buffer((eb * 4) as u64)?;
@@ -774,6 +795,38 @@ impl GpuModel {
             let (pa, pb) = g.buffer(ps)?;
             state_bytes.push((pb, ps));
             ikpart.push(Some(B { a: pa, b: pb }));
+        }
+        let mut kvc_lid: Vec<u32> = Vec::new();
+        let mut kvc_meta = None;
+        let mut kvc_blkver = None;
+        let mut kvc_tasks = None;
+        let mut kvc_cnt = None;
+        if kv_cache {
+            let mut ord = 0u32;
+            for k in kc.iter() {
+                if k.is_some() {
+                    kvc_lid.push(ord);
+                    ord += 1;
+                } else {
+                    kvc_lid.push(u32::MAX);
+                }
+            }
+            let nattn = ord as usize;
+            let meta_bytes = (4 * kvc_p * 4) as u64;
+            let blkver_bytes = (nattn * nblk * 4).max(4) as u64;
+            let tasks_bytes = (4 * KV_DEDUP_SLOTS * 4) as u64;
+            let (ma, mbuf) = g.buffer(meta_bytes)?;
+            let (ba, bbuf) = g.buffer(blkver_bytes)?;
+            let (ta, tbuf) = g.buffer(tasks_bytes)?;
+            let (ca, cbuf) = g.buffer(12)?;
+            g.fill_zero(mbuf, meta_bytes);
+            g.fill_zero(bbuf, blkver_bytes);
+            g.fill_zero(cbuf, 12);
+            g.submit_wait()?;
+            kvc_meta = Some(B { a: ma, b: mbuf });
+            kvc_blkver = Some(B { a: ba, b: bbuf });
+            kvc_tasks = Some(B { a: ta, b: tbuf });
+            kvc_cnt = Some(B { a: ca, b: cbuf });
         }
         let hl = (3 * c.conv_k.saturating_sub(1).max(1) * dm.r * 4) as u64;
         let (pa, pb) = g.buffer(hl)?;
@@ -918,6 +971,15 @@ impl GpuModel {
             kv_uniq,
             kv_remap,
             kv_epoch: 0,
+            kv_cache,
+            kvc_meta,
+            kvc_blkver,
+            kvc_tasks,
+            kvc_cnt,
+            kvc_lid,
+            kvc_p,
+            kvc_step: 0,
+            kvc_pin: 0,
             counts: vec![0.0; c.n_layer * c.n_expert],
             warm_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cold: 0,
@@ -1668,7 +1730,17 @@ impl GpuModel {
             if b1 > b0 {
                 let knw = self.w[&format!("blk.{l}.indexer.k_norm.weight")].qs;
                 let br = self.s("brope_dev");
-                let p = Push::new().addr(pooled.a).addr(knw).addr(br.a).addr(kb.a).u32(b0 as u32).u32(ihd as u32).u32(dm.rd as u32).f32(eps);
+                let (blkver_a, ver_on, klid) = if self.kv_cache {
+                    let lid = self.kvc_lid.get(l).copied().unwrap_or(u32::MAX);
+                    if lid != u32::MAX {
+                        (self.kvc_blkver.map(|b| b.a).unwrap_or(kb.a), 1u32, lid)
+                    } else {
+                        (kb.a, 0u32, 0u32)
+                    }
+                } else {
+                    (kb.a, 0u32, 0u32)
+                };
+                let p = Push::new().addr(pooled.a).addr(knw).addr(br.a).addr(kb.a).addr(blkver_a).u32(b0 as u32).u32(ihd as u32).u32(dm.rd as u32).f32(eps).u32(ver_on).u32(klid).u32(self.idx_nblk as u32);
                 self.g.dispatch("idx_blk", &p, (b1 - b0) as u32);
             }
             if sparse {
@@ -1761,7 +1833,7 @@ impl GpuModel {
             .addr(sinks.unwrap_or(q.a))
             .u32(sinks.is_some() as u32);
         if self.kv_host {
-            self.host_attn(kc.a, vc.a, pos0, n, win, scale, sinks);
+            self.host_attn(l, kc.a, vc.a, pos0, n, win, scale, sinks);
         } else if n == 1 {
             let part = self.s("part");
             let t_len = pos0 + 1;
@@ -2075,23 +2147,59 @@ impl GpuModel {
 
     /// Attention for host-resident KV: gather the sparse selection of up to ZT tokens into a
     /// VRAM scratch buffer (coalesced PCIe reads), then run the scratch-reading kernels.
-    fn host_attn(&mut self, kc: u64, vc: u64, pos0: usize, n: usize, win: usize, scale: f32, sinks: Option<u64>) {
+    fn host_attn(&mut self, l: usize, kc: u64, vc: u64, pos0: usize, n: usize, win: usize, scale: f32, sinks: Option<u64>) {
         let dm = self.dm;
         let (q, gate, sel, o, part) = (self.s("q"), self.s("gate"), self.s("sel"), self.s("y2"), self.s("part"));
         let (kg, vg) = (self.kv_kg.expect("host kv scratch"), self.kv_vg.expect("host kv scratch"));
         let hw = kv_words_h(dm.hd, self.kv_q8) as u32;
         let nkmax = (NSEL * 4 + 4) as u32;
         let group = (dm.nh / dm.nkv.max(1)) as u32;
+        // With the persistent block cache on, slots [0,P) hold cached blocks and [P,P+S)
+        // are scratch/overflow. The non-dedup gather (token-major) path writes only to the
+        // scratch region; dedup attention indexes absolute slots relative to the pool base.
+        let block_words = 4u64 * dm.nkv.max(1) as u64 * hw as u64;
+        let scratch_off = if self.kv_cache { (self.kvc_p as u64) * block_words * 4 } else { 0 };
+        let kg_scr = kg.a + scratch_off;
+        let vg_scr = vg.a + scratch_off;
+        let lid = if self.kv_cache { self.kvc_lid.get(l).copied().unwrap_or(u32::MAX) } else { u32::MAX };
         let mut t0 = 0usize;
         while t0 < n {
             let sub = (n - t0).min(ZT);
             let tlen = (pos0 + t0 + 1) as u32;
             let sel_a = sel.a + (t0 * NSEL * 4) as u64;
-            // Block dedup only pays off when several tokens share the same 512-block selection.
-            // A single token (plain decode, sub == 1) has 513 distinct blocks: use plain gather.
-            let dedup = self.kv_dedup && sub > 1 && (pos0 + t0) / 4 > NSEL;
-            let remap_a = if dedup { self.kv_remap.expect("host kv dedup remap").a } else { kg.a };
-            if dedup {
+            let sparse_sub = (pos0 + t0) / 4 > NSEL;
+            // Persistent block cache covers sparse sub-chunks of every indexed layer,
+            // including single-token decode (sub == 1).
+            let use_kvc = self.kv_cache && sparse_sub && lid != u32::MAX;
+            // Old per-call block dedup remains the fallback when LMX_KV_CACHE=0.
+            let dedup_old = self.kv_dedup && !self.kv_cache && sub > 1 && sparse_sub;
+            let (remap_a, kg_a, vg_a, dedup) = if use_kvc {
+                let remap = self.kv_remap.expect("host kv dedup remap");
+                let meta = self.kvc_meta.expect("kvc meta");
+                let blkver = self.kvc_blkver.expect("kvc blkver");
+                let tasks = self.kvc_tasks.expect("kvc tasks");
+                let cnt = self.kvc_cnt.expect("kvc cnt");
+                let slots = sub * (NSEL + 1);
+                self.g.fill_zero(cnt.b, 3 * 4);
+                self.g.barrier();
+                self.kvc_pin = self.kvc_pin.wrapping_add(1).max(1);
+                let pin = self.kvc_pin;
+                let step = self.kvc_step;
+                for phase in 0..3u32 {
+                    let ip = Push::new()
+                        .addr(sel_a).addr(meta.a).addr(blkver.a).addr(tasks.a).addr(cnt.a).addr(remap.a)
+                        .u32(slots as u32).u32(NSEL as u32).u32(tlen).u32(self.idx_nblk as u32).u32(lid)
+                        .u32(self.kvc_p as u32).u32(KV_DEDUP_SLOTS as u32).u32(pin).u32(step).u32(phase);
+                    self.g.dispatch("kvc_lookup", &ip, groups(slots, 256));
+                    self.g.barrier();
+                }
+                let cp = Push::new()
+                    .addr(kc).addr(vc).addr(kg.a).addr(vg.a).addr(tasks.a).addr(cnt.a)
+                    .u32(self.kv_pt as u32).u32(dm.nkv as u32).u32(hw);
+                self.g.dispatch("kvc_copy", &cp, (KV_DEDUP_SLOTS as u32).min(512));
+                self.g.barrier();
+                (remap.a, kg.a, vg.a, 1u32)
+            } else if dedup_old {
                 let entries = self.kv_entries.expect("host kv dedup entries");
                 let uniq = self.kv_uniq.expect("host kv dedup uniq");
                 let remap = self.kv_remap.expect("host kv dedup remap");
@@ -2121,13 +2229,15 @@ impl GpuModel {
                     .u32(slots as u32).u32(self.kv_pt as u32).u32(dm.nkv as u32).u32(hw);
                 self.g.dispatch("kv_dedup_copy", &cp, (slots as u32).min(512));
                 self.g.barrier();
+                (remap.a, kg.a, vg.a, 1u32)
             } else {
                 let gp = Push::new()
-                    .addr(kc).addr(vc).addr(sel_a).addr(kg.a).addr(vg.a)
+                    .addr(kc).addr(vc).addr(sel_a).addr(kg_scr).addr(vg_scr)
                     .u32(tlen).u32(NSEL as u32).u32(self.kv_pt as u32).u32(dm.nkv as u32).u32(hw).u32(win as u32).u32(nkmax);
                 self.g.dispatch2("kv_gather", &gp, sub as u32, nkmax.div_ceil(16));
                 self.g.barrier();
-            }
+                (kg_scr, kg_scr, vg_scr, 0u32)
+            };
             let gq = q.a + (t0 * dm.nh * dm.hd * 4) as u64;
             let ggate = gate.a + (t0 * dm.nh * dm.hd * 4) as u64;
             let go = o.a + (t0 * dm.nh * dm.hd * 4) as u64;
@@ -2138,20 +2248,20 @@ impl GpuModel {
                 let nk = if sparse { NSEL * 4 + (pos & 3) + 1 } else { pos + 1 - wk0 };
                 let ns = nk.div_ceil(ATTN_SPLIT);
                 let p = Push::new()
-                    .addr(gq).addr(part.a).addr(kg.a).addr(vg.a)
+                    .addr(gq).addr(part.a).addr(kg_a).addr(vg_a)
                     .u32(nk as u32).u32(dm.nkv as u32).u32(dm.hd as u32).u32(group)
                     .u32(ATTN_SPLIT as u32).f32(scale).u32(self.kv_q8 as u32)
-                    .addr(remap_a).u32(dedup as u32).u32(NSEL as u32);
+                    .addr(remap_a).u32(dedup).u32(NSEL as u32);
                 self.g.dispatch2("attn_dec_g", &p, dm.nh as u32, ns as u32);
                 self.g.barrier();
                 let p = Push::new().addr(part.a).addr(ggate).addr(go).u32(dm.hd as u32).u32(ns as u32).addr(sinks.unwrap_or(part.a)).u32(sinks.is_some() as u32);
                 self.g.dispatch("attn_comb", &p, dm.nh as u32);
             } else {
                 let p = Push::new()
-                    .addr(gq).addr(ggate).addr(kg.a).addr(vg.a).addr(go).addr(sinks.unwrap_or(go))
+                    .addr(gq).addr(ggate).addr(kg_a).addr(vg_a).addr(go).addr(sinks.unwrap_or(go))
                     .u32(tlen).u32(dm.nkv as u32).u32(dm.hd as u32).u32(group).u32(NSEL as u32)
                     .f32(scale).u32(dm.nh as u32).u32(self.kv_q8 as u32).u32(win as u32).u32(sinks.is_some() as u32).u32(nkmax)
-                    .addr(remap_a).u32(dedup as u32);
+                    .addr(remap_a).u32(dedup);
                 self.g.dispatch(if dm.hd <= 256 { "attn_gqa_g256" } else { "attn_gqa_g" }, &p, (sub * dm.nkv) as u32);
             }
             t0 += sub;
@@ -3092,6 +3202,9 @@ impl GpuModel {
 
     pub fn forward_batch(&mut self, sess: &mut GSession, toks: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>, String> {
         let t0 = Instant::now();
+        if self.kv_cache {
+            self.kvc_step = self.kvc_step.wrapping_add(1);
+        }
         let r = self.forward_inner(sess, toks, want_logits);
         self.t_fwd += t0.elapsed().as_secs_f64();
         r
@@ -4023,6 +4136,7 @@ mod kv_dedup_tests {
     }
 }
 
+
 #[cfg(test)]
 mod expert_cache_tests {
     use super::*;
@@ -4252,5 +4366,272 @@ mod topk_tests {
             f32::from_bits((exp << 23) | (lcg(&mut s) & 0x007f_ffff))
         }).collect();
         check("wide exponents 50000", &scores);
+    }
+}
+
+
+#[cfg(test)]
+mod kvc_tests {
+    use super::*;
+
+    fn set_base(gid: u32, p: usize) -> usize {
+        let mut h = gid.wrapping_mul(2654435761);
+        h ^= h >> 16;
+        (h as usize & (p / 4 - 1)) * 4
+    }
+
+    struct Cache {
+        p: usize,
+        tag: Vec<u32>,
+        ver: Vec<u32>,
+        lru: Vec<u32>,
+        pin: Vec<u32>,
+        tasks: Vec<[u32; 2]>,
+        overflow: u32,
+        hits: u32,
+    }
+
+    impl Cache {
+        fn new(p: usize) -> Cache {
+            Cache { p, tag: vec![0; p], ver: vec![0; p], lru: vec![0; p], pin: vec![0; p], tasks: Vec::new(), overflow: 0, hits: 0 }
+        }
+        /// CPU mirror of kvc_lookup for a single lookup call (all three phases, serialized).
+        fn lookup(&mut self, lidx: u32, nblk: u32, blocks: &[u32], gen: &[u32], step: u32, pin: u32) -> Vec<u32> {
+            let nsel = blocks.len();
+            let mut remap = vec![u32::MAX; nsel];
+            let mut pending: Vec<usize> = Vec::new();
+            // phase 0: hit scan
+            for (j, &b) in blocks.iter().enumerate() {
+                let gid = lidx * nblk + b;
+                let g = gen[gid as usize];
+                let base = set_base(gid, self.p);
+                let mut hit = false;
+                for w in 0..4 {
+                    if self.tag[base + w] == gid + 1 && self.ver[base + w] == g {
+                        remap[j] = (base + w) as u32;
+                        self.lru[base + w] = step;
+                        self.pin[base + w] = pin;
+                        self.hits += 1;
+                        hit = true;
+                        break;
+                    }
+                }
+                if !hit {
+                    pending.push(j);
+                }
+            }
+            // phase 1: claim
+            let mut still: Vec<usize> = Vec::new();
+            for j in pending {
+                let b = blocks[j];
+                let gid = lidx * nblk + b;
+                let g = gen[gid as usize];
+                let base = set_base(gid, self.p);
+                // reuse a claim already made in this call
+                let mut done = false;
+                for w in 0..4 {
+                    if self.pin[base + w] == pin && self.tag[base + w] == gid + 1 {
+                        remap[j] = (base + w) as u32;
+                        done = true;
+                        break;
+                    }
+                }
+                if done {
+                    continue;
+                }
+                let mut best = 4usize;
+                let mut best_rank = 3u32;
+                let mut best_lru = u32::MAX;
+                for w in 0..4 {
+                    let t = self.tag[base + w];
+                    if t == 0xFFFFFFFF || self.pin[base + w] == pin {
+                        continue;
+                    }
+                    let rank = if t == 0 {
+                        0
+                    } else if (t - 1) / nblk == lidx {
+                        1
+                    } else {
+                        2
+                    };
+                    let lr = self.lru[base + w];
+                    if rank < best_rank || (rank == best_rank && rank != 0 && lr < best_lru) {
+                        best = w;
+                        best_rank = rank;
+                        best_lru = lr;
+                    }
+                }
+                if best == 4 {
+                    still.push(j);
+                    continue;
+                }
+                let slot = base + best;
+                self.tag[slot] = gid + 1;
+                self.ver[slot] = g;
+                self.lru[slot] = step;
+                self.pin[slot] = pin;
+                remap[j] = slot as u32;
+                self.tasks.push([slot as u32, b]);
+            }
+            // phase 2: resolve
+            for j in still {
+                let b = blocks[j];
+                let gid = lidx * nblk + b;
+                let g = gen[gid as usize];
+                let base = set_base(gid, self.p);
+                let mut done = false;
+                for w in 0..4 {
+                    if self.tag[base + w] == gid + 1 && self.ver[base + w] == g {
+                        remap[j] = (base + w) as u32;
+                        self.lru[base + w] = step;
+                        self.pin[base + w] = pin;
+                        done = true;
+                        break;
+                    }
+                }
+                if done {
+                    continue;
+                }
+                let slot = self.p as u32 + 8 + self.overflow;
+                self.overflow += 1;
+                remap[j] = slot;
+                self.tasks.push([slot, b]);
+            }
+            remap
+        }
+    }
+
+    #[test]
+    fn kvc_geometry_and_capacity() {
+        assert_eq!(kvc_blocks_spec(None), 8192);
+        assert_eq!(kvc_blocks_spec(Some("4096")), 4096);
+        assert_eq!(kvc_blocks_spec(Some("1024")), 1024);
+        assert_eq!(kvc_blocks_spec(Some("1000")), 8192);
+        assert_eq!(kvc_blocks_spec(Some("3000")), 8192);
+        assert_eq!(kvc_blocks_spec(Some("bogus")), 8192);
+        let p = 8192usize;
+        // Partition: cache P + scratch/overflow S; partial slots [P,P+ZT), overflow [P+ZT,P+S).
+        assert_eq!(KV_DEDUP_SLOTS, ZT * (NSEL + 1));
+        assert_eq!(KV_DEDUP_SLOTS - ZT, ZT * NSEL);
+        assert_eq!(KV_DEDUP_SLOTS - ZT, 4096);
+        // Worst-case pending requests in one lookup call <= sub*NSEL <= ZT*NSEL.
+        assert!(ZT * NSEL <= KV_DEDUP_SLOTS - ZT);
+        // Max tasks in a call <= sub*(NSEL+1) = S; task buffer holds 2*S pairs.
+        assert_eq!(4 * KV_DEDUP_SLOTS / 2, 2 * KV_DEDUP_SLOTS);
+        assert!(KV_DEDUP_SLOTS <= 2 * KV_DEDUP_SLOTS);
+        // Block offsets and scratch base in bytes.
+        let (nkv, hw) = (4usize, 17usize);
+        let block_bytes = 4 * nkv * hw * 4;
+        let words = (p + KV_DEDUP_SLOTS) * 4 * nkv * hw;
+        assert_eq!(words * 4, (p + KV_DEDUP_SLOTS) * block_bytes);
+        assert_eq!(p * 4 * nkv * hw * 4, p * block_bytes);
+        // Partial block slot spread within < ZT slots.
+        for pos0 in 0..8usize {
+            for tk in 0..ZT {
+                let b0 = pos0 >> 2;
+                let b = (pos0 + tk) >> 2;
+                assert!(b - b0 < ZT);
+            }
+        }
+    }
+
+    #[test]
+    fn kvc_hit_evict_pin_overflow_sim() {
+        let p = 1024usize;
+        let nblk = 4096u32;
+        let mut c = Cache::new(p);
+        let blocks: Vec<u32> = (100..120).collect();
+        let gen = vec![1u32; nblk as usize * 2];
+        // First call: all misses claimed into cache slots, one task per block.
+        let r1 = c.lookup(0, nblk, &blocks, &gen, 1, 1);
+        assert!(r1.iter().all(|&s| (s as usize) < p));
+        assert_eq!(c.tasks.len(), blocks.len());
+        // Second call (same gen, newer step): all hits, lru/pin updated, no new tasks.
+        let r2 = c.lookup(0, nblk, &blocks, &gen, 2, 2);
+        assert_eq!(r1, r2);
+        assert_eq!(c.tasks.len(), blocks.len());
+        assert_eq!(c.hits as usize, blocks.len());
+        assert!(r1.iter().all(|&s| c.lru[s as usize] == 2 && c.pin[s as usize] == 2));
+        // Version bump on one block invalidates only that block.
+        let mut gen2 = gen.clone();
+        gen2[blocks[3] as usize] += 1;
+        let r3 = c.lookup(0, nblk, &blocks, &gen2, 3, 3);
+        assert!(r3.iter().zip(&r1).enumerate().all(|(i, (&a, &b))| if i == 3 { a != b || c.ver[a as usize] == 2 } else { a == b }));
+        assert_eq!(c.tasks.len(), blocks.len() + 1);
+        // Duplicate gids in one call map to a single slot and a single task.
+        let dup = vec![500u32, 500, 501, 500, 501];
+        let before = c.tasks.len();
+        let r4 = c.lookup(1, nblk, &dup, &gen, 4, 4);
+        assert_eq!(r4[0], r4[1]);
+        assert_eq!(r4[0], r4[3]);
+        assert_eq!(r4[2], r4[4]);
+        assert_eq!(c.tasks.len() - before, 2);
+        // Same-call pin protection: pin every way of the target set, miss must overflow.
+        let target = 777u32;
+        let gid = 0 * nblk + target;
+        let base = set_base(gid, p);
+        for w in 0..4 {
+            c.pin[base + w] = 5;
+        }
+        let r5 = c.lookup(0, nblk, &[target], &gen, 5, 5);
+        assert_eq!(r5[0] as usize, p + 8);
+        assert_eq!(c.overflow, 1);
+        assert_eq!(c.tasks.last().unwrap(), &[r5[0], target]);
+        // Worst-case overflow still fits in the scratch region: slots P+ZT..P+S-1.
+        for i in 0..((ZT * NSEL) as u32 - 1) {
+            let s = p as u32 + ZT as u32 + i;
+            assert!((s as usize) < p + KV_DEDUP_SLOTS);
+        }
+        assert_eq!(p + ZT + ZT * NSEL - 1, p + KV_DEDUP_SLOTS - 1);
+    }
+
+    #[test]
+    fn kvc_layer_preference_and_invalid_first() {
+        let p = 1024usize;
+        let nblk = 4096u32;
+        // Find 4 blocks per layer hashing to the same set (gid = lidx*nblk + b).
+        let want = set_base(0, p) / 4;
+        let mut l0 = Vec::new();
+        let mut l1 = Vec::new();
+        for b in 0..200000u32 {
+            if l0.len() < 4 && set_base(b, p) / 4 == want {
+                l0.push(b);
+            }
+            if l1.len() < 4 && set_base(nblk + b, p) / 4 == want {
+                l1.push(b);
+            }
+            if l0.len() == 4 && l1.len() == 4 {
+                break;
+            }
+        }
+        assert_eq!(l0.len(), 4);
+        assert_eq!(l1.len(), 4);
+        let mut c = Cache::new(p);
+        let gen = vec![0u32; nblk as usize * 2];
+        let base = set_base(l0[0], p);
+        // Fill set with layer 1 blocks (4 ways).
+        c.lookup(1, nblk, &l1, &gen, 1, 1);
+        assert!(c.tag[base..base + 4].iter().all(|&t| t > 0 && (t - 1) / nblk == 1));
+        // Evicting from layer 0 with only layer-1 ways present takes min lru (oldest).
+        c.lookup(0, nblk, &l0, &gen, 2, 2);
+        assert!(c.tag[base..base + 4].iter().all(|&t| t > 0 && (t - 1) / nblk == 0));
+        // Now add a layer-1 miss: no layer-1 ways remain, evicts min lru layer-0 way.
+        c.lookup(1, nblk, &[l1[0]], &gen, 3, 3);
+        let l1cnt = c.tag[base..base + 4].iter().filter(|&&t| (t - 1) / nblk == 1).count();
+        assert_eq!(l1cnt, 1);
+        // With an invalid way present, it is chosen before any valid way.
+        let base2 = set_base(l0[0], p);
+        assert_eq!(base, base2);
+        for w in 0..4 {
+            if c.tag[base + w] != 0 && (c.tag[base + w] - 1) / nblk == 0 {
+                c.tag[base + w] = 0;
+                break;
+            }
+        }
+        let invalids_before = c.tag[base..base + 4].iter().filter(|&&t| t == 0).count();
+        assert!(invalids_before >= 1);
+        c.lookup(0, nblk, &[l0[0]], &gen, 4, 4);
+        let invalids_after = c.tag[base..base + 4].iter().filter(|&&t| t == 0).count();
+        assert_eq!(invalids_after, invalids_before - 1);
     }
 }
