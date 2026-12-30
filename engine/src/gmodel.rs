@@ -209,6 +209,7 @@ pub struct GpuModel {
     kv_row: usize,
     kv_q8: bool,
     kblk_q8: bool,
+    kblk_soa: bool,
     idx_dp4a: bool,
     kv_page_bytes: u64,
     kv_pages: usize,
@@ -418,6 +419,17 @@ fn kblk_q8_parse(v: Option<&str>) -> bool {
 
 fn kblk_q8_on() -> bool {
     *KBLK_Q8.get_or_init(|| kblk_q8_parse(std::env::var("LMX_KBLK_Q8").ok().as_deref()))
+}
+
+static KBLK_SOA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// LMX_KBLK_SOA: transpose indexer K blocks to SoA [word][nblk], default off.
+fn kblk_soa_parse(v: Option<&str>) -> bool {
+    matches!(v.unwrap_or_default().trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
+}
+
+fn kblk_soa_on() -> bool {
+    *KBLK_SOA.get_or_init(|| kblk_soa_parse(std::env::var("LMX_KBLK_SOA").ok().as_deref()))
 }
 
 static EXPEC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -910,6 +922,8 @@ impl GpuModel {
         // LMX_KBLK_Q8: pack indexer K blocks as q8 (32-dim groups) instead of fp16.
         // Falls back to fp16 when ihd is not a multiple of 32 or outside [32, 512].
         let kblk_q8 = kblk_q8_on() && idx.is_some() && ihd >= 32 && ihd <= 512 && ihd % 32 == 0;
+        // LMX_KBLK_SOA: SoA [word][idx_nblk] K-block layout; applies to all layers (incl. MTP).
+        let kblk_soa = kblk_soa_on() && idx.is_some();
         // LMX_IDX_DP4A: int8 dot (DP4A) indexer scoring, default off. Requires q8 K blocks,
         // device shader_integer_dot_product and ihd <= 256 (idx_prep shared buf limit).
         let idx_dp4a = kblk_q8
@@ -1303,6 +1317,7 @@ impl GpuModel {
             kv_row,
             kv_q8,
             kblk_q8,
+            kblk_soa,
             idx_dp4a,
             kv_page_bytes,
             kv_pages: 0,
@@ -2174,7 +2189,13 @@ impl GpuModel {
                     (kb.a, 0u32, 0u32)
                 };
                 let p = Push::new().addr(pooled.a).addr(knw).addr(br.a).addr(kb.a).addr(blkver_a).u32(b0 as u32).u32(ihd as u32).u32(dm.rd as u32).f32(eps).u32(ver_on).u32(klid).u32(self.idx_nblk as u32);
-                let blk_pipe = if self.kblk_q8 { "idx_blk_q8" } else { "idx_blk" };
+                let blk_pipe = if self.kblk_soa {
+                    if self.kblk_q8 { "idx_blk_q8_soa" } else { "idx_blk_soa" }
+                } else if self.kblk_q8 {
+                    "idx_blk_q8"
+                } else {
+                    "idx_blk"
+                };
                 self.g.dispatch(blk_pipe, &p, (b1 - b0) as u32);
             }
             if sparse && !self.fill_only {
@@ -2185,6 +2206,21 @@ impl GpuModel {
                 self.g.barrier();
                 let isc = self.s("isc");
                 let stride = self.idx_nblk;
+                let sp = if self.kblk_soa {
+                    if self.idx_dp4a {
+                        ("idx_score_q8dp_soa", "idx_score2_q8dp_soa", "idx_score4_q8dp_soa", "idx_score8_q8dp_soa")
+                    } else if self.kblk_q8 {
+                        ("idx_score_q8_soa", "idx_score2_q8_soa", "idx_score4_q8_soa", "idx_score8_q8_soa")
+                    } else {
+                        ("idx_score_soa", "idx_score2_soa", "idx_score4_soa", "idx_score8_soa")
+                    }
+                } else if self.idx_dp4a {
+                    ("idx_score_q8dp", "idx_score2_q8dp", "idx_score4_q8dp", "idx_score8_q8dp")
+                } else if self.kblk_q8 {
+                    ("idx_score_q8", "idx_score2_q8", "idx_score4_q8", "idx_score8_q8")
+                } else {
+                    ("idx_score", "idx_score2", "idx_score4", "idx_score8")
+                };
                 let mut t0 = 0;
                 while t0 < n {
                     let m_n = (n - t0).min(NBI);
@@ -2192,14 +2228,9 @@ impl GpuModel {
                     let p = Push::new().addr(iq.at(t0 * ih * ihd)).addr(kb.a).addr(isc.a).u32((pos0 + t0) as u32).u32(NSEL as u32).u32(stride as u32).u32(ih as u32).u32(ihd as u32).u32((ih * ihd) as u32).u32(m_n as u32).addr(iq8.at(t0 * iq8_stride));
                     let gx = groups(max_cb, 256);
                     if m_n == 1 {
-                        let pipe = if self.idx_dp4a { "idx_score_q8dp" } else if self.kblk_q8 { "idx_score_q8" } else { "idx_score" };
-                        self.g.dispatch2(pipe, &p, gx, 1);
+                        self.g.dispatch2(sp.0, &p, gx, 1);
                     } else {
-                        let (pipe, tok) = if m_n <= 2 {
-                            if self.idx_dp4a { ("idx_score2_q8dp", 2) } else if self.kblk_q8 { ("idx_score2_q8", 2) } else { ("idx_score2", 2) }
-                        } else if m_n <= 4 {
-                            if self.idx_dp4a { ("idx_score4_q8dp", 4) } else if self.kblk_q8 { ("idx_score4_q8", 4) } else { ("idx_score4", 4) }
-                        } else if self.idx_dp4a { ("idx_score8_q8dp", 8) } else if self.kblk_q8 { ("idx_score8_q8", 8) } else { ("idx_score8", 8) };
+                        let (pipe, tok) = if m_n <= 2 { (sp.1, 2) } else if m_n <= 4 { (sp.2, 4) } else { (sp.3, 8) };
                         self.g.dispatch2(pipe, &p, gx, ((m_n + tok - 1) / tok) as u32);
                     }
                     self.g.barrier();
@@ -5994,6 +6025,16 @@ mod kblk_q8_tests {
         }
         for on in [Some("1"), Some("true"), Some("ON"), Some(" TRUE ")] {
             assert!(kblk_q8_parse(on), "on={on:?}");
+        }
+    }
+
+    #[test]
+    fn lmx_kblk_soa_env_parsing() {
+        for off in [None, Some("0"), Some("false"), Some("OFF"), Some(""), Some("bogus")] {
+            assert!(!kblk_soa_parse(off), "off={off:?}");
+        }
+        for on in [Some("1"), Some("true"), Some("ON"), Some(" TRUE ")] {
+            assert!(kblk_soa_parse(on), "on={on:?}");
         }
     }
 

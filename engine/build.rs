@@ -78,12 +78,22 @@ fn main() {
         let src = shaders.join(format!("{name}.comp"));
         compile_defs(&glslang, &src, &shaders, &dst, &["KBLK_Q8=1"]);
         list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", format!("{name}_q8").to_uppercase(), dst.display()));
+        // LMX_KBLK_SOA: SoA [word][nblk] transposed K-block variants (fp16 and q8).
+        let dst = out.join(format!("{name}_soa.spv"));
+        compile_defs(&glslang, &src, &shaders, &dst, &["KBLK_SOA=1"]);
+        list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", format!("{name}_soa").to_uppercase(), dst.display()));
+        let dst = out.join(format!("{name}_q8_soa.spv"));
+        compile_defs(&glslang, &src, &shaders, &dst, &["KBLK_Q8=1", "KBLK_SOA=1"]);
+        list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", format!("{name}_q8_soa").to_uppercase(), dst.display()));
     }
     for name in ["idx_score", "idx_score2", "idx_score4", "idx_score8"] {
         let dst = out.join(format!("{name}_q8dp.spv"));
         let src = shaders.join(format!("{name}.comp"));
         compile_defs(&glslang, &src, &shaders, &dst, &["KBLK_Q8=1", "IDX_DP4A=1"]);
         list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", format!("{name}_q8dp").to_uppercase(), dst.display()));
+        let dst = out.join(format!("{name}_q8dp_soa.spv"));
+        compile_defs(&glslang, &src, &shaders, &dst, &["KBLK_Q8=1", "IDX_DP4A=1", "KBLK_SOA=1"]);
+        list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", format!("{name}_q8dp_soa").to_uppercase(), dst.display()));
     }
     {
         let dst = out.join("idx_prep_dp.spv");

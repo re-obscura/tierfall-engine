@@ -26,6 +26,13 @@ layout(push_constant) uniform P {
 #define TOK 8
 #endif
 
+// AoS: [block][nw]; SoA: [word][stride] with stride = nblk (coalesced block loads).
+#ifdef KBLK_SOA
+#define KV(bb, jw, nw) p.kblk.v[(jw) * p.stride + min((bb), p.stride - 1u)]
+#else
+#define KV(bb, jw, nw) p.kblk.v[(bb) * (nw) + (jw)]
+#endif
+
 #if defined(KBLK_Q8) && defined(IDX_DP4A)
 shared uint q8s[TOK * 144];
 #elif defined(KBLK_Q8)
@@ -86,8 +93,8 @@ shared float q[TOK * 512];
 #endif
 #if defined(KBLK_Q8) && defined(IDX_DP4A)
 #define DQ_QW(t, jw) uint dq##t = q8s[uint(t) * 144u + qbase + (jw)];
-#define DQ_WORDS2 uint w0 = p.kblk.v[kb0 + jw]; uint w1 = p.kblk.v[kb1 + jw];
-#define DQ_WORDS4 DQ_WORDS2 uint w2 = p.kblk.v[kb2 + jw]; uint w3 = p.kblk.v[kb3 + jw];
+#define DQ_WORDS2 uint w0 = KV(bb0, jw, nw); uint w1 = KV(bb1, jw, nw);
+#define DQ_WORDS4 DQ_WORDS2 uint w2 = KV(bb2, jw, nw); uint w3 = KV(bb3, jw, nw);
 #if TOK >= 8
 #define DQ_GZERO int g0_0=0,g0_1=0,g0_2=0,g0_3=0,g0_4=0,g0_5=0,g0_6=0,g0_7=0,g1_0=0,g1_1=0,g1_2=0,g1_3=0,g1_4=0,g1_5=0,g1_6=0,g1_7=0;
 #define DQ_QWORDS DQ_QW(0, jw) DQ_QW(1, jw) DQ_QW(2, jw) DQ_QW(3, jw) DQ_QW(4, jw) DQ_QW(5, jw) DQ_QW(6, jw) DQ_QW(7, jw)
@@ -180,11 +187,11 @@ void main() {
         Q8_ZEROS(a3_)
 #endif
         for (uint si = 0u; si < nsc; si++) {
-            float sc0 = uintBitsToFloat(p.kblk.v[kb0 + qw + si]);
-            float sc1 = uintBitsToFloat(p.kblk.v[kb1 + qw + si]);
+            float sc0 = uintBitsToFloat(KV(bb0, qw + si, nw));
+            float sc1 = uintBitsToFloat(KV(bb1, qw + si, nw));
 #if NB == 4
-            float sc2 = uintBitsToFloat(p.kblk.v[kb2 + qw + si]);
-            float sc3 = uintBitsToFloat(p.kblk.v[kb3 + qw + si]);
+            float sc2 = uintBitsToFloat(KV(bb2, qw + si, nw));
+            float sc3 = uintBitsToFloat(KV(bb3, qw + si, nw));
 #endif
             DQ_GZERO
             for (uint j8 = 0u; j8 < 8u; j8++) {
@@ -240,20 +247,20 @@ void main() {
         Q8_ZEROS(a3_)
 #endif
         for (uint si = 0u; si < nsc; si++) {
-            float sc0 = uintBitsToFloat(p.kblk.v[kb0 + qw + si]);
-            float sc1 = uintBitsToFloat(p.kblk.v[kb1 + qw + si]);
+            float sc0 = uintBitsToFloat(KV(bb0, qw + si, nw));
+            float sc1 = uintBitsToFloat(KV(bb1, qw + si, nw));
 #if NB == 4
-            float sc2 = uintBitsToFloat(p.kblk.v[kb2 + qw + si]);
-            float sc3 = uintBitsToFloat(p.kblk.v[kb3 + qw + si]);
+            float sc2 = uintBitsToFloat(KV(bb2, qw + si, nw));
+            float sc3 = uintBitsToFloat(KV(bb3, qw + si, nw));
 #endif
             for (uint j8 = 0u; j8 < 8u; j8++) {
                 uint jw = si * 8u + j8;
                 Q8_LOADS(qo, jw);
-                uint w0 = p.kblk.v[kb0 + jw];
-                uint w1 = p.kblk.v[kb1 + jw];
+                uint w0 = KV(bb0, jw, nw);
+                uint w1 = KV(bb1, jw, nw);
 #if NB == 4
-                uint w2 = p.kblk.v[kb2 + jw];
-                uint w3 = p.kblk.v[kb3 + jw];
+                uint w2 = KV(bb2, jw, nw);
+                uint w3 = KV(bb3, jw, nw);
 #endif
                 vec4 k0 = Q8_K4(w0, sc0);
                 vec4 k1 = Q8_K4(w1, sc1);
@@ -302,7 +309,7 @@ void main() {
         float d4 = 0.0, d5 = 0.0, d6 = 0.0, d7 = 0.0;
 #endif
         for (uint i = 0u; i < hw; i++) {
-            vec2 k = unpackHalf2x16(p.kblk.v[b * hw + i]);
+            vec2 k = unpackHalf2x16(KV(b, i, hw));
             ACC_D(0, d0);
             ACC_D(1, d1);
 #if TOK >= 4

@@ -22,6 +22,8 @@ mod q4kg_tests;
 #[cfg(test)]
 mod idx_dp4a_tests;
 #[cfg(test)]
+mod kblk_soa_tests;
+#[cfg(test)]
 mod topk_gpu_tests;
 mod iqgrid;
 mod kq;

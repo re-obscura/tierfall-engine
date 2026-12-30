@@ -23,6 +23,13 @@ layout(push_constant) uniform P {
     U32 q8;
 } p;
 
+// AoS: [block][nw]; SoA: [word][stride] with stride = nblk (coalesced block loads).
+#ifdef KBLK_SOA
+#define KV(bb, jw, nw) p.kblk.v[(jw) * p.stride + min((bb), p.stride - 1u)]
+#else
+#define KV(bb, jw, nw) p.kblk.v[(bb) * (nw) + (jw)]
+#endif
+
 #if defined(KBLK_Q8) && defined(IDX_DP4A)
 shared uint q8s[144];
 #elif defined(KBLK_Q8)
@@ -73,15 +80,15 @@ void main() {
         float d0 = 0.0;
         float d1 = 0.0;
         for (uint si = 0u; si < nsc; si++) {
-            float sc0 = uintBitsToFloat(p.kblk.v[kb0 + qw + si]);
-            float sc1 = uintBitsToFloat(p.kblk.v[kb1 + qw + si]);
+            float sc0 = uintBitsToFloat(KV(bb0, qw + si, nw));
+            float sc1 = uintBitsToFloat(KV(bb1, qw + si, nw));
             int g0 = 0;
             int g1 = 0;
             for (uint j8 = 0u; j8 < 8u; j8++) {
                 uint jw = si * 8u + j8;
                 uint qv = q8s[qbase + jw];
-                uint w0 = p.kblk.v[kb0 + jw];
-                uint w1 = p.kblk.v[kb1 + jw];
+                uint w0 = KV(bb0, jw, nw);
+                uint w1 = KV(bb1, jw, nw);
                 g0 += dotPacked4x8EXT(int(w0), int(qv));
                 g1 += dotPacked4x8EXT(int(w1), int(qv));
             }
@@ -110,13 +117,13 @@ void main() {
         float d0 = 0.0;
         float d1 = 0.0;
         for (uint si = 0u; si < nsc; si++) {
-            float sc0 = uintBitsToFloat(p.kblk.v[kb0 + qw + si]);
-            float sc1 = uintBitsToFloat(p.kblk.v[kb1 + qw + si]);
+            float sc0 = uintBitsToFloat(KV(bb0, qw + si, nw));
+            float sc1 = uintBitsToFloat(KV(bb1, qw + si, nw));
             for (uint j8 = 0u; j8 < 8u; j8++) {
                 uint jw = si * 8u + j8;
                 vec4 qv = q4[(qo >> 2u) + jw];
-                uint w0 = p.kblk.v[kb0 + jw];
-                uint w1 = p.kblk.v[kb1 + jw];
+                uint w0 = KV(bb0, jw, nw);
+                uint w1 = KV(bb1, jw, nw);
                 vec4 k0 = Q8_K4(w0, sc0);
                 vec4 k1 = Q8_K4(w1, sc1);
                 Q8_ACC(qv, d0, k0);
@@ -138,7 +145,7 @@ void main() {
         float dot = 0.0;
         uint qo = h * p.hd;
         for (uint i = 0u; i < hw; i++) {
-            vec2 k = unpackHalf2x16(p.kblk.v[b * hw + i]);
+            vec2 k = unpackHalf2x16(KV(b, i, hw));
             dot += q[qo + 2u * i] * k.x + q[qo + 2u * i + 1u] * k.y;
         }
         s += max(dot, 0.0);
