@@ -24,14 +24,17 @@ layout(push_constant) uniform P {
 
 shared float q[TOK * 512];
 
-#ifdef KBLK_Q8
-float kblk_q8_val(uint kb, uint qw, uint d) {
-    uint w = p.kblk.v[kb + (d >> 2u)];
-    return float(int(w << (24u - 8u * (d & 3u))) >> 24) * uintBitsToFloat(p.kblk.v[kb + qw + (d >> 5u)]);
-}
-#endif
-
 #define ACC_D(j, d) { uint qb = uint(j) * nq + qo + 2u * i; d += q[qb] * k.x + q[qb + 1u] * k.y; }
+#ifdef KBLK_Q8
+#define ACC_DK(j, d, ii, kk) { uint qb = uint(j) * nq + qo + 2u * (ii); d += q[qb] * kk.x + q[qb + 1u] * kk.y; }
+#define ACC_PAIR2(ii, kk) ACC_DK(0, d0, ii, kk); ACC_DK(1, d1, ii, kk);
+#if TOK >= 4
+#define ACC_PAIR4(ii, kk) ACC_PAIR2(ii, kk) ACC_DK(2, d2, ii, kk); ACC_DK(3, d3, ii, kk);
+#endif
+#if TOK >= 8
+#define ACC_PAIR8(ii, kk) ACC_PAIR4(ii, kk) ACC_DK(4, d4, ii, kk); ACC_DK(5, d5, ii, kk); ACC_DK(6, d6, ii, kk); ACC_DK(7, d7, ii, kk);
+#endif
+#endif
 #define ADD_MAX(d, s) s += max(d, 0.0);
 #define STORE_S(j, s) if (uint(j) < cnt) { uint tk = gtok + uint(j); uint pos = p.pos0 + tk; uint cb = pos >> 2; if (cb > p.nsel && b < cb) p.sc.v[tk * p.stride + b] = s * inv; }
 
@@ -73,12 +76,29 @@ void main() {
 #if TOK >= 8
         float d4 = 0.0, d5 = 0.0, d6 = 0.0, d7 = 0.0;
 #endif
-        for (uint i = 0u; i < hw; i++) {
 #ifdef KBLK_Q8
-            vec2 k = vec2(kblk_q8_val(kb, qw, 2u * i), kblk_q8_val(kb, qw, 2u * i + 1u));
+        for (uint s = 0u; s < p.hd / 32u; s++) {
+            float scale = uintBitsToFloat(p.kblk.v[kb + qw + s]);
+            for (uint j8 = 0u; j8 < 8u; j8++) {
+                uint jw = s * 8u + j8;
+                uint w = p.kblk.v[kb + jw];
+                vec4 k4 = vec4(float(int(w << 24u) >> 24), float(int(w << 16u) >> 16),
+                               float(int(w << 8u) >> 8), float(int(w) >> 24)) * scale;
+#if TOK >= 8
+                ACC_PAIR8(2u * jw, k4.xy);
+                ACC_PAIR8(2u * jw + 1u, k4.zw);
+#elif TOK >= 4
+                ACC_PAIR4(2u * jw, k4.xy);
+                ACC_PAIR4(2u * jw + 1u, k4.zw);
 #else
-            vec2 k = unpackHalf2x16(p.kblk.v[b * hw + i]);
+                ACC_PAIR2(2u * jw, k4.xy);
+                ACC_PAIR2(2u * jw + 1u, k4.zw);
 #endif
+            }
+        }
+#else
+        for (uint i = 0u; i < hw; i++) {
+            vec2 k = unpackHalf2x16(p.kblk.v[b * hw + i]);
             ACC_D(0, d0);
             ACC_D(1, d1);
 #if TOK >= 4
@@ -92,6 +112,7 @@ void main() {
             ACC_D(7, d7);
 #endif
         }
+#endif
         ADD_MAX(d0, s0);
         ADD_MAX(d1, s1);
 #if TOK >= 4
