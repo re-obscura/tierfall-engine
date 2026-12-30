@@ -1,0 +1,96 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+// Two radix rounds (shift=8,bits=12 then shift=0,bits=8) over compacted
+// candidates only; on cand overflow falls back to full-cb radix rounds.
+layout(local_size_x = 256) in;
+
+const uint CAP = 4096u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer U32V { uvec4 v[]; };
+
+layout(push_constant) uniform P {
+    F32 sc;
+    U32 state;
+    U32V cand4;
+    uint pos0;
+    uint nsel;
+    uint stride;
+} p;
+
+shared uint hist[4096];
+shared uint csum[256];
+shared uint ovf;
+
+void main() {
+    uint tk = gl_WorkGroupID.x;
+    uint cb = (p.pos0 + tk) >> 2;
+    if (cb <= p.nsel) return;
+    uint lid = gl_LocalInvocationID.x;
+    uint base = tk * p.stride;
+    uint sbase = tk * 8u;
+    uint cbase = tk * (CAP / 2u);
+    if (lid == 0u) ovf = p.state.v[sbase + 5u];
+    barrier();
+
+    for (uint phase = 0u; phase < 2u; phase++) {
+        uint shift = phase == 0u ? 8u : 0u;
+        uint bits = phase == 0u ? 12u : 8u;
+        uint nbins = 1u << bits;
+        uint bmask = nbins - 1u;
+        uint prefix = p.state.v[sbase + 0u];
+        uint mask = p.state.v[sbase + 1u];
+        for (uint i = lid; i < nbins; i += 256u) hist[i] = 0u;
+        barrier();
+        if (ovf != 0u) {
+            for (uint b = lid; b < cb; b += 256u) {
+                uint u = floatBitsToUint(max(p.sc.v[base + b], 0.0));
+                if ((u & mask) == prefix) atomicAdd(hist[(u >> shift) & bmask], 1u);
+            }
+        } else {
+            uint cnt = min(p.state.v[sbase + 4u], CAP);
+            for (uint q = lid; (q << 1u) < cnt; q += 256u) {
+                uvec4 e = p.cand4.v[cbase + q];
+                if ((e.y & mask) == prefix) atomicAdd(hist[(e.y >> shift) & bmask], 1u);
+                if (((q << 1u) + 1u) < cnt && (e.w & mask) == prefix) atomicAdd(hist[(e.w >> shift) & bmask], 1u);
+            }
+        }
+        barrier();
+        uint chunk = nbins >> 8;
+        uint acc = 0u;
+        for (uint j = 0u; j < chunk; j++) acc += hist[lid * chunk + j];
+        csum[lid] = acc;
+        barrier();
+        if (lid == 0u) {
+            uint want = p.state.v[sbase + 2u];
+            uint cum = 0u;
+            uint chosen = 0u;
+            uint new_want = 0u;
+            for (int c = 255; c >= 0; c--) {
+                uint cs = csum[c];
+                if (cum + cs >= want) {
+                    uint cbase_bin = uint(c) * chunk;
+                    for (int j = int(chunk) - 1; j >= 0; j--) {
+                        uint bin = cbase_bin + uint(j);
+                        uint t = hist[bin];
+                        if (cum + t >= want) {
+                            chosen = bin;
+                            new_want = want - cum;
+                            break;
+                        }
+                        cum += t;
+                    }
+                    break;
+                }
+                cum += cs;
+            }
+            p.state.v[sbase + 0u] = prefix | (chosen << shift);
+            p.state.v[sbase + 1u] = mask | (bmask << shift);
+            p.state.v[sbase + 2u] = new_want;
+            p.state.v[sbase + 3u] = 1u;
+        }
+        barrier();
+    }
+}

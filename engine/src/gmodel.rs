@@ -46,6 +46,7 @@ const PIPE_MIN: usize = 32;
 const ATTN_SPLIT: usize = 64;
 const ZT: usize = 8;
 const NSEL: usize = 512;
+const TOPK_CAP: usize = 4096;
 const MAX_KEYS: usize = NSEL * 4 + 4;
 /// Slots in the block-major host-KV dedup cache: one request per selected block
 /// plus one for the current partial block, for up to ZT tokens per chunk.
@@ -155,7 +156,9 @@ pub struct GpuModel {
     idx: Option<(usize, usize)>,
     itopk_hist: Option<B>,
     itopk_state: Option<B>,
+    itopk_cand: Option<B>,
     topk_split: bool,
+    topk_compact: bool,
     ple_hist: B,
     state_bytes: Vec<(vk::Buffer, u64)>,
     snap_bufs: Vec<vk::Buffer>,
@@ -919,12 +922,22 @@ impl GpuModel {
         let idx_max_t = std::env::var("LMX_IDX_CTX").ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v.max(4096)).unwrap_or(max_t).min(max_t);
         let nblk = idx_max_t / 4 + 1;
         let topk_split = std::env::var("LMX_TOPK_SPLIT").map(|v| !matches!(v.as_str(), "0" | "false" | "off")).unwrap_or(true);
-        let (itopk_hist, itopk_state) = if idx.is_some() && topk_split {
+        // LMX_TOPK_COMPACT: exact candidate compaction after round 0, default off.
+        let topk_compact = topk_split
+            && idx.is_some()
+            && matches!(std::env::var("LMX_TOPK_COMPACT").unwrap_or_default().trim().to_ascii_lowercase().as_str(), "1" | "true" | "on");
+        let (itopk_hist, itopk_state, itopk_cand) = if idx.is_some() && topk_split {
             let (ha, hb) = g.buffer((64 * 4096 * 4) as u64)?;
             let (sa, sb) = g.buffer((NBI * 8 * 4) as u64)?;
-            (Some(B { a: ha, b: hb }), Some(B { a: sa, b: sb }))
+            let cand = if topk_compact {
+                let (ca, cb) = g.buffer((NBI * TOPK_CAP * 2 * 4) as u64)?;
+                Some(B { a: ca, b: cb })
+            } else {
+                None
+            };
+            (Some(B { a: ha, b: hb }), Some(B { a: sa, b: sb }), cand)
         } else {
-            (None, None)
+            (None, None, None)
         };
         let part_n = dm.nh * (if idx.is_some() { ZT * MAX_KEYS.div_ceil(ATTN_SPLIT) } else { max_t.div_ceil(ATTN_SPLIT) }) * (dm.hd + 2);
         for (name, n) in [
@@ -1247,7 +1260,9 @@ impl GpuModel {
             idx,
             itopk_hist,
             itopk_state,
+            itopk_cand,
             topk_split,
+            topk_compact,
             ple_hist: B { a: pa, b: pb },
             state_bytes,
             snap_bufs,
@@ -2065,17 +2080,43 @@ impl GpuModel {
             let pcount = Self::topk_pcount(max_cb, m_n, override_p);
             debug_assert!(m_n * pcount <= 64);
             let (pos, ns, st, pc) = (pos0 as u32, NSEL as u32, stride as u32, pcount as u32);
-            for &(round, shift, bits) in &[(0u32, 20u32, 12u32), (1, 8, 12), (2, 0, 8)] {
-                let p = Push::new().addr(sc).addr(hist_a).addr(state_a).u32(pos).u32(ns).u32(st).u32(pc).u32(shift).u32(bits).u32(round);
+            let compact = self.topk_compact
+                && m_n * pcount <= 64
+                && max_cb <= stride
+                && self.itopk_cand.is_some();
+            if compact {
+                let cand_a = self.itopk_cand.unwrap().a;
+                // Round 0: exact legacy split radix to obtain prefix12/want.
+                let p = Push::new().addr(sc).addr(hist_a).addr(state_a).u32(pos).u32(ns).u32(st).u32(pc).u32(20).u32(12).u32(0);
                 self.g.dispatch2("itopk_hist", &p, pc, m_n as u32);
                 self.g.barrier();
-                let p = Push::new().addr(hist_a).addr(state_a).u32(pos).u32(ns).u32(pc).u32(shift).u32(bits).u32(round);
+                let p = Push::new().addr(hist_a).addr(state_a).u32(pos).u32(ns).u32(pc).u32(20).u32(12).u32(0);
                 self.g.dispatch("itopk_merge", &p, m_n as u32);
                 self.g.barrier();
+                // Compact (u >> 20) >= prefix12 in ascending b order; state[4]=cnt, state[5]=ovf.
+                let p = Push::new().addr(sc).addr(sc).addr(state_a).addr(cand_a).u32(pos).u32(ns).u32(st);
+                self.g.dispatch("itopk_compact", &p, m_n as u32);
+                self.g.barrier();
+                // Rounds 1-2 over cand only, with full-cb fallback on overflow.
+                let p = Push::new().addr(sc).addr(state_a).addr(cand_a).u32(pos).u32(ns).u32(st);
+                self.g.dispatch("itopk_refine", &p, m_n as u32);
+                self.g.barrier();
+                let p = Push::new().addr(sc).addr(cand_a).addr(sel).addr(state_a).u32(pos).u32(ns).u32(st);
+                self.g.dispatch("itopk_select_compact", &p, m_n as u32);
+                self.g.barrier();
+            } else {
+                for &(round, shift, bits) in &[(0u32, 20u32, 12u32), (1, 8, 12), (2, 0, 8)] {
+                    let p = Push::new().addr(sc).addr(hist_a).addr(state_a).u32(pos).u32(ns).u32(st).u32(pc).u32(shift).u32(bits).u32(round);
+                    self.g.dispatch2("itopk_hist", &p, pc, m_n as u32);
+                    self.g.barrier();
+                    let p = Push::new().addr(hist_a).addr(state_a).u32(pos).u32(ns).u32(pc).u32(shift).u32(bits).u32(round);
+                    self.g.dispatch("itopk_merge", &p, m_n as u32);
+                    self.g.barrier();
+                }
+                let p = Push::new().addr(sc).addr(sel).addr(state_a).u32(pos).u32(ns).u32(st);
+                self.g.dispatch("itopk_select", &p, m_n as u32);
+                self.g.barrier();
             }
-            let p = Push::new().addr(sc).addr(sel).addr(state_a).u32(pos).u32(ns).u32(st);
-            self.g.dispatch("itopk_select", &p, m_n as u32);
-            self.g.barrier();
         } else {
             let p = Push::new().addr(sc).addr(sel).u32(pos0 as u32).u32(NSEL as u32).u32(stride as u32);
             self.g.dispatch("idx_topk", &p, m_n as u32);
@@ -5149,6 +5190,138 @@ mod topk_tests {
             let want = radix_select(&keys, NSEL, &NEW_PASSES);
             for p in [1usize, 2, 3, 4, 8, 16, 32] {
                 assert_eq!(radix_select_split(&keys, NSEL, &NEW_PASSES, p), want, "cb={cb} p={p}");
+            }
+        }
+    }
+
+    fn radix_pass(keys: &[u32], want: u32, prefix: u32, mask: u32, shift: u32, bits: u32) -> (u32, u32) {
+        let nbins = 1usize << bits;
+        let bmask = nbins as u32 - 1;
+        let mut hist = vec![0u32; nbins];
+        for &u in keys {
+            if (u & mask) == prefix {
+                hist[((u >> shift) & bmask) as usize] += 1;
+            }
+        }
+        let (mut cum, want) = (0u32, want);
+        for b in (0..nbins).rev() {
+            let c = hist[b];
+            if cum + c >= want {
+                return (prefix | ((b as u32) << shift), want - cum);
+            }
+            cum += c;
+        }
+        panic!("no bin chosen");
+    }
+
+    // CPU model of itopk_compact + itopk_refine + itopk_select_compact.
+    fn compact_select(keys: &[u32], nsel: usize, cap: usize) -> (u32, u32, Vec<u32>, bool) {
+        let (shift0, bits0) = NEW_PASSES[0];
+        let (mut prefix, mut want, mut mask) = (0u32, nsel as u32, 0u32);
+        (prefix, want) = radix_pass(keys, want, prefix, mask, shift0, bits0);
+        mask |= ((1u32 << bits0) - 1) << shift0;
+        let p12 = prefix >> 20;
+        let cand: Vec<(u32, u32)> = keys.iter().enumerate()
+            .filter(|&(_, &u)| (u >> 20) >= p12)
+            .map(|(b, &u)| (u, b as u32))
+            .collect();
+        let ovf = cand.len() > cap;
+        let work: Vec<u32> = if ovf { keys.to_vec() } else { cand.iter().map(|&(u, _)| u).collect() };
+        for &(shift, bits) in &NEW_PASSES[1..] {
+            (prefix, want) = radix_pass(&work, want, prefix, mask, shift, bits);
+            mask |= ((1u32 << bits) - 1) << shift;
+        }
+        let (thr, keep_eq) = (prefix, want);
+        let gt_total = nsel - keep_eq as usize;
+        let mut sel = vec![0u32; nsel];
+        let (mut ngt, mut neq) = (0usize, 0usize);
+        let scan: Vec<(u32, u32)> = if ovf {
+            keys.iter().enumerate().map(|(b, &u)| (u, b as u32)).collect()
+        } else {
+            cand
+        };
+        for (u, b) in scan {
+            if u > thr {
+                sel[ngt] = b;
+                ngt += 1;
+            } else if u == thr {
+                if neq < keep_eq as usize {
+                    sel[gt_total + neq] = b;
+                }
+                neq += 1;
+            }
+        }
+        assert_eq!(ngt, gt_total);
+        assert!(neq >= keep_eq as usize);
+        (thr, keep_eq, sel, ovf)
+    }
+
+    #[test]
+    fn compact_radix_and_overflow_match_legacy() {
+        let mut saw_compact = false;
+        let mut saw_overflow = false;
+        for &cap in &[TOPK_CAP, 600, NSEL] {
+            for &cb in &[NSEL + 1, 700, 1000, 4096, 12500, 20000] {
+                let mut s = 0x9e37_79b9_7f4a_7c15u64 ^ ((cb as u64) << 32) ^ (cap as u64);
+                let keys: Vec<u32> = (0..cb).map(|_| {
+                    let r = lcg(&mut s);
+                    match r % 7 {
+                        0 => 0.0f32,
+                        1 => -((r % 1000) as f32) * 0.01,
+                        2 => (r % 5) as f32 * 0.25,
+                        3 => f32::from_bits(0x3f00_0000 | (r & 0x0000_ffff)),
+                        _ => f32::from_bits(((100 + (r % 40)) << 23) | (lcg(&mut s) & 0x007f_ffff)),
+                    }.max(0.0).to_bits()
+                }).collect();
+                let (ot, ok) = radix_select(&keys, NSEL, &NEW_PASSES);
+                let expected = select_seq(&keys, NSEL, ot, ok);
+                let (ct, ck, csel, ovf) = compact_select(&keys, NSEL, cap);
+                let cand_count = keys.iter().filter(|&&u| (u >> 20) >= (ot >> 20)).count();
+                assert_eq!(ovf, cand_count > cap, "cb={cb} cap={cap}");
+                assert_eq!((ct, ck), (ot, ok), "thr/keep_eq cb={cb} cap={cap}");
+                assert_eq!(csel, expected, "selected cb={cb} cap={cap} ovf={ovf}");
+                saw_compact |= !ovf;
+                saw_overflow |= ovf;
+            }
+        }
+        // All-equal / all-zero: worst-case compaction overflow.
+        let keys = vec![0.5f32.to_bits(); 8000];
+        let (ot, ok) = radix_select(&keys, NSEL, &NEW_PASSES);
+        let expected = select_seq(&keys, NSEL, ot, ok);
+        let (ct, ck, csel, ovf) = compact_select(&keys, NSEL, TOPK_CAP);
+        assert!(ovf);
+        assert_eq!((ct, ck, csel), (ot, ok, expected));
+        assert!(saw_compact && saw_overflow);
+    }
+
+    #[test]
+    fn compact_aligned_scan_covers_every_block_once() {
+        for stride in 1usize..=16 {
+            for tk in 0..4usize {
+                let base = tk * stride;
+                for cb in 1..=40usize {
+                    let first_w = (base + 3) & !3;
+                    let pad = first_w - base;
+                    let last_w = (base + cb) & !3;
+                    let n4 = if last_w > first_w { (last_w - first_w) >> 2 } else { 0 };
+                    let tail_b = if n4 > 0 { last_w - base } else { pad };
+                    let mut seen = vec![0u32; cb];
+                    for b in 0..pad.min(cb) {
+                        seen[b] += 1;
+                    }
+                    for q in 0..n4 {
+                        for j in 0..4 {
+                            let b = pad + q * 4 + j;
+                            if b < cb {
+                                seen[b] += 1;
+                            }
+                        }
+                    }
+                    for b in tail_b..cb {
+                        seen[b] += 1;
+                    }
+                    assert!(seen.iter().all(|&c| c == 1), "stride={stride} tk={tk} cb={cb}");
+                }
             }
         }
     }
