@@ -329,6 +329,77 @@ pub fn expert_grid() -> Vec<u32> {
     gt
 }
 
+/// VRAM bytes of one expert slot for `layer` (matches `layer_size` in `load`).
+fn expert_slot_bytes(exp_sizes: &[[usize; 3]], layer: usize) -> u64 {
+    exp_sizes
+        .get(layer)
+        .map(|s| (s.iter().sum::<usize>() as u64 + 255) & !255)
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Expected hits per MiB of VRAM: a popular expert in a large slot must not
+/// crowd out a cheaper expert with a higher hit density (GSQ-RCO mixed sizes).
+fn expert_density(counts: &[f32], exp_sizes: &[[usize; 3]], ne: usize, key: usize) -> f32 {
+    let mib = expert_slot_bytes(exp_sizes, key / ne) as f32 / ((1u64 << 20) as f32);
+    counts[key] / mib
+}
+
+/// Candidates for `warm_step` ordered by hits/MiB; picks respect slot class,
+/// `ahead` keeps the prefetch order for the remaining dense candidates.
+fn warm_picks(
+    counts: &[f32],
+    exp_sizes: &[[usize; 3]],
+    ne: usize,
+    dense: &[bool],
+    layer_class: &[usize],
+    slot_of: &HashMap<usize, usize>,
+    max: usize,
+    mut free: Vec<Vec<usize>>,
+) -> (Vec<(usize, usize)>, Vec<usize>) {
+    let mut cand: Vec<usize> = (0..counts.len()).filter(|k| !slot_of.contains_key(k) && !dense[k / ne]).collect();
+    cand.sort_by(|a, b| {
+        expert_density(counts, exp_sizes, ne, *b)
+            .total_cmp(&expert_density(counts, exp_sizes, ne, *a))
+            .then((a % ne).cmp(&(b % ne)))
+            .then(a.cmp(b))
+    });
+    let mut picks = Vec::new();
+    let mut ahead = Vec::new();
+    for key in cand {
+        if picks.len() < max && !free.iter().all(|f| f.is_empty()) {
+            if let Some(slot) = free[layer_class[key / ne]].pop() {
+                picks.push((key, slot));
+                continue;
+            }
+        }
+        if ahead.len() >= max {
+            break;
+        }
+        ahead.push(key);
+    }
+    (picks, ahead)
+}
+
+/// Resident expert slot with the lowest hits/MiB among slots accepted by `eligible`.
+fn density_victim<F: Fn(usize, usize) -> bool>(
+    owner: &[Option<usize>],
+    counts: &[f32],
+    exp_sizes: &[[usize; 3]],
+    ne: usize,
+    eligible: F,
+) -> Option<(usize, f32)> {
+    owner
+        .iter()
+        .enumerate()
+        .filter(|(s, o)| match o {
+            Some(k) if *k != KV_OWN => eligible(*s, *k),
+            _ => false,
+        })
+        .map(|(s, o)| (s, expert_density(counts, exp_sizes, ne, o.unwrap())))
+        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
+}
+
 impl GpuModel {
     pub fn load(cpu: Arc<Model>, gpu_index: usize, max_t: usize, vram_budget: u64, draft: bool) -> Result<GpuModel, String> {
         if cpu.cfg.gemma && std::env::var("LMX_GEMMA_GPU").is_err() {
@@ -2468,9 +2539,7 @@ impl GpuModel {
             self.owner[s] = Some(KV_OWN);
             return Ok(s);
         }
-        let victim = (0..self.owner.len())
-            .filter(|&s| fits(self, s) && self.owner[s] != Some(KV_OWN))
-            .min_by(|a, b| self.counts[self.owner[*a].unwrap()].total_cmp(&self.counts[self.owner[*b].unwrap()]));
+        let victim = density_victim(&self.owner, &self.counts, &self.exp_sizes, self.dm.ne, |s, _| fits(self, s)).map(|(s, _)| s);
         match victim {
             Some(s) => {
                 let old = self.owner[s].unwrap();
@@ -2557,23 +2626,8 @@ impl GpuModel {
             return Ok(0);
         }
         let ne = self.dm.ne;
-        let mut cand: Vec<usize> = (0..self.counts.len()).filter(|k| !self.slot_of.contains_key(k) && !self.dense[k / ne]).collect();
-        cand.sort_by(|a, b| self.counts[*b].total_cmp(&self.counts[*a]).then((a % ne).cmp(&(b % ne))).then(a.cmp(b)));
+        let (picks, ahead) = warm_picks(&self.counts, &self.exp_sizes, ne, &self.dense, &self.layer_class, &self.slot_of, max, free);
         let cpu = Arc::clone(&self.cpu);
-        let mut picks: Vec<(usize, usize)> = Vec::new();
-        let mut ahead: Vec<usize> = Vec::new();
-        for key in cand {
-            if picks.len() < max && !free.iter().all(|f| f.is_empty()) {
-                if let Some(slot) = free[self.layer_class[key / ne]].pop() {
-                    picks.push((key, slot));
-                    continue;
-                }
-            }
-            if ahead.len() >= max {
-                break;
-            }
-            ahead.push(key);
-        }
         let bytes: Vec<&[u8]> = picks.iter().map(|p| p.0).chain(ahead.iter().copied()).flat_map(|k| cpu.expert_bytes(k / ne, k % ne)).collect();
         crate::os::prefetch(&bytes);
         if cfg!(target_os = "macos") {
@@ -2687,29 +2741,28 @@ impl GpuModel {
     }
 
     fn trade(&mut self, sure: usize, most: usize, times: f32, plus: f32, extra: f32) -> Result<usize, String> {
-        let mut cand: Vec<(f32, usize)> = self.counts.iter().enumerate().filter(|(k, c)| **c > 0.5 && !self.slot_of.contains_key(k)).map(|(k, c)| (*c, k)).collect();
-        cand.sort_by(|a, b| b.0.total_cmp(&a.0));
-        cand.truncate(most);
         let ne = self.dm.ne;
+        let mut cand: Vec<(f32, usize)> = self.counts.iter().enumerate()
+            .filter(|(k, c)| **c > 0.5 && !self.slot_of.contains_key(k))
+            .map(|(k, _)| (expert_density(&self.counts, &self.exp_sizes, ne, k), k))
+            .collect();
+        cand.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        cand.truncate(most);
         let cpu = Arc::clone(&self.cpu);
         let mut moves: Vec<(vk::Buffer, u64, Vec<&[u8]>)> = Vec::new();
         for (i, (cnt, key)) in cand.into_iter().enumerate() {
             let kc = self.layer_class[key / ne];
+            let mib = expert_slot_bytes(&self.exp_sizes, key / ne) as f32 / ((1u64 << 20) as f32);
             let room = self.slot_of.len() < self.exp_cap;
             let slot = match (0..self.owner.len()).find(|&s| room && self.owner[s].is_none() && self.slot_class[s] == kc) {
                 Some(s) => s,
                 None => {
-                    let Some((vs, vc)) = self
-                        .owner
-                        .iter()
-                        .enumerate()
-                        .filter(|(s, o)| self.slot_class[*s] == kc && o.is_some() && *o != &Some(KV_OWN))
-                        .map(|(s, o)| (s, self.counts[o.unwrap()]))
-                        .min_by(|a, b| a.1.total_cmp(&b.1))
-                    else {
+                    let Some((vs, vc)) = density_victim(&self.owner, &self.counts, &self.exp_sizes, ne, |s, _| self.slot_class[s] == kc) else {
                         continue;
                     };
-                    if vc * times + (if i < sure { plus } else { extra }) >= cnt {
+                    // Victim and candidate share class kc, so multiplying by mib
+                    // keeps the hysteresis margin in counts units.
+                    if vc * times + (if i < sure { plus } else { extra }) / mib >= cnt {
                         continue;
                     }
                     let old = self.owner[vs].take().unwrap();
@@ -3919,5 +3972,109 @@ mod kv_dedup_tests {
                 assert_eq!(uniq[slot as usize] * 4 + r, orig);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod expert_cache_tests {
+    use super::*;
+
+    const NE: usize = 4;
+    const NL: usize = 8;
+
+    /// Four light (~876 KiB) and four heavy (~1350 KiB) layers, 1.54x spread.
+    fn sizes() -> Vec<[usize; 3]> {
+        (0..NL)
+            .map(|l| {
+                let total = if l < 4 { 876 * 1024 } else { 1350 * 1024 };
+                [total / 2, total / 4, total / 4]
+            })
+            .collect()
+    }
+
+    fn layout(sizes: &[[usize; 3]]) -> (Vec<u64>, Vec<usize>) {
+        let ls: Vec<u64> = sizes.iter().map(|s| (s.iter().sum::<usize>() as u64 + 255) & !255).collect();
+        let mut cs = ls.clone();
+        cs.sort_unstable();
+        cs.dedup();
+        let lc = ls.iter().map(|s| cs.iter().position(|x| x == s).unwrap()).collect();
+        (cs, lc)
+    }
+
+    #[test]
+    fn density_ranks_hits_per_mib_not_raw_counts() {
+        let sz = sizes();
+        let heavy = 4 * NE;
+        let light = 1;
+        let mut counts = vec![0.0; NL * NE];
+        counts[heavy] = 30.0;
+        counts[light] = 20.0;
+        let heavy_mib = expert_slot_bytes(&sz, heavy / NE) as f32 / ((1u64 << 20) as f32);
+        assert!((heavy_mib - 1350.0 / 1024.0).abs() < 1e-6);
+        assert!((expert_density(&counts, &sz, NE, heavy) - 30.0 / heavy_mib).abs() < 1e-4);
+        assert!(counts[heavy] > counts[light]);
+        assert!(expert_density(&counts, &sz, NE, light) > expert_density(&counts, &sz, NE, heavy));
+    }
+
+    #[test]
+    fn warm_picks_prefer_higher_density_across_slot_classes() {
+        let sz = sizes();
+        let (cs, lc) = layout(&sz);
+        assert_eq!(cs.len(), 2);
+        let heavy = 4 * NE;
+        let light = 1;
+        let mut counts = vec![0.0; NL * NE];
+        counts[heavy] = 30.0;
+        counts[light] = 20.0;
+        let dense = vec![false; NL];
+        let slot_of = HashMap::new();
+        // One free slot of each class; a single pick must go to the denser expert.
+        let free = vec![vec![0], vec![4]];
+        let (picks, ahead) = warm_picks(&counts, &sz, NE, &dense, &lc, &slot_of, 1, free.clone());
+        assert_eq!(picks, vec![(light, 0)]);
+        assert_eq!(ahead, vec![heavy]);
+        assert_eq!(picks, warm_picks(&counts, &sz, NE, &dense, &lc, &slot_of, 1, free).0);
+        // Slot class invariant: each pick sits in its layer's class.
+        for &(k, s) in &picks {
+            assert_eq!(lc[k / NE], cs.iter().position(|&x| x == expert_slot_bytes(&sz, k / NE)).unwrap());
+            assert_eq!(cs[lc[k / NE]] as usize, expert_slot_bytes(&sz, k / NE) as usize);
+            assert_eq!(s / 4, lc[k / NE]);
+        }
+    }
+
+    #[test]
+    fn eviction_picks_lowest_hits_per_mib() {
+        let sz = sizes();
+        let slot_class = vec![0, 1, 1];
+        let light = 1;
+        let heavy = 4 * NE;
+        let mut counts = vec![0.0; NL * NE];
+        counts[light] = 25.0;
+        counts[heavy] = 30.0;
+        let owner = vec![Some(light), Some(heavy), Some(KV_OWN)];
+        let victim = density_victim(&owner, &counts, &sz, NE, |s, _| slot_class[s] == 0 || slot_class[s] == 1);
+        let want_d = expert_density(&counts, &sz, NE, heavy);
+        assert_eq!(victim, Some((1, want_d)));
+        // Raw-count minimum would have evicted the light slot (25 < 30).
+        assert!(counts[light] < counts[heavy]);
+        assert!(want_d < expert_density(&counts, &sz, NE, light));
+        // KV_OWN is never evicted, and equal densities break by lowest slot index.
+        let mut tied = vec![0.0; NL * NE];
+        tied[light] = 25.0;
+        tied[heavy] = 25.0 * (expert_slot_bytes(&sz, heavy / NE) as f32) / (expert_slot_bytes(&sz, light / NE) as f32);
+        assert_eq!(density_victim(&owner, &tied, &sz, NE, |_, _| true), Some((0, expert_density(&tied, &sz, NE, light))));
+    }
+
+    #[test]
+    fn trade_margin_matches_counts_hysteresis_within_class() {
+        let sz = sizes();
+        let mut counts = vec![0.0; NL * NE];
+        counts[4 * NE] = 30.0;
+        counts[4 * NE + 1] = 20.0;
+        let mib = expert_slot_bytes(&sz, 4) as f32 / ((1u64 << 20) as f32);
+        let vc = expert_density(&counts, &sz, NE, 4 * NE);
+        let cnt = expert_density(&counts, &sz, NE, 4 * NE + 1);
+        let (times, plus) = (1.5, 0.5);
+        assert_eq!(vc * times + plus / mib >= cnt, counts[4 * NE] * times + plus >= counts[4 * NE + 1]);
     }
 }
