@@ -19,6 +19,8 @@
 #   LMX_NOMM8=1      disable two-pass int8 dense prefill (default on; bit-identical old path)
 #   LMX_STREAM=0     heavy GPU cache misses handled by CPU experts (default 0); N>0 streams them to GPU via host BAR (old 48, slow on PCIe)
 set -euo pipefail
+# Prefer killing the inference engine rather than the desktop/editor on OOM.
+echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 export LMX_MODELS="${LMX_MODELS:-$HOME/.local/share/LocalMaxxer/models}"
 export LMX_KV_HOST="${LMX_KV_HOST:-1}"
