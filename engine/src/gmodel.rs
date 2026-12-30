@@ -1460,7 +1460,16 @@ impl GpuModel {
         let mtp_plan = mtp || dfl_plan;
         let ck_slots = if mtp_plan { ck_cap as u64 } else { 1 };
         let mtp_extra = if mtp_plan { state_bytes.iter().map(|s| s.1).sum::<u64>() * ck_slots + (8 * c.vocab * 4) as u64 } else { 0 } + if dfl_plan { 420u64 << 20 } else { 0 };
-        let free = vram_budget.saturating_sub(g.vram_used + margin + mtp_extra);
+        let zs_on = gpu_exp && !std::env::var("LMX_NOZS").map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")).unwrap_or(false);
+        let zs_extra = if zs_on {
+            let stride = (128 + 2 * dm.h + 63) & !63;
+            let guard: u64 = if cfg!(windows) { 0 } else { state_bytes.iter().map(|s| s.1).sum() };
+            let mail = ((c.n_layer * ZT * stride + 64 + dm.pe) * 4) as u64;
+            let late = (c.n_layer * (LATE_HEAD + ZT * dm.h) * 4) as u64;
+            guard + mail + late + (c.n_layer * ZT * dm.h * 4) as u64 + (c.n_layer * ZT * dm.s * 4) as u64 + 704 * 4
+        } else { 0 };
+        let reserve = mtp_extra + zs_extra;
+        let free = vram_budget.saturating_sub(g.vram_used + margin + reserve);
         let cap = std::env::var("LMX_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
         let n_attn = kc.iter().filter(|k| k.is_some()).count();
         let kv_need = n_attn * max_pages;
@@ -1473,7 +1482,7 @@ impl GpuModel {
                 slot_class.push(0);
             }
         } else {
-            let slot_limit = vram_budget.saturating_sub(margin + mtp_extra);
+            let slot_limit = vram_budget.saturating_sub(margin + reserve);
             for (ci, &cs) in class_size.iter().enumerate() {
                 let lc = layer_class.iter().filter(|&&x| x == ci).count();
                 let share = free * lc as u64 / c.n_layer as u64;
