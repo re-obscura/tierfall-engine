@@ -266,6 +266,23 @@ pub struct GpuModel {
     n_late: u64,
     n_pick: u64,
     n_uniq: u64,
+    // Reusable scratch for the hot decode path (avoids per-layer allocations).
+    moe_by_e: Vec<Vec<(usize, f32)>>,
+    moe_heavy: Vec<(usize, usize)>,
+    moe_streamed: HashMap<usize, u64>,
+    moe_tab: Vec<u32>,
+    moe_pairs: Vec<u32>,
+    moe_pw: Vec<f32>,
+    moe_tp: Vec<u32>,
+    moe_fill: Vec<usize>,
+    moe_miss: Vec<(usize, Vec<(usize, f32)>)>,
+    moe_hit_list: Vec<(usize, f32)>,
+    moe_miss_idx: Vec<usize>,
+    moe_miss_w: Vec<f32>,
+    moe_zero: Vec<f32>,
+    hout_mv: Vec<f32>,
+    hout_lv: Vec<f32>,
+    moe_stats: bool,
 }
 
 struct RawPtr(*mut u8);
@@ -1267,6 +1284,22 @@ impl GpuModel {
             n_late: 0,
             n_pick: 0,
             n_uniq: 0,
+            moe_by_e: vec![Vec::new(); c.n_expert],
+            moe_heavy: Vec::new(),
+            moe_streamed: HashMap::new(),
+            moe_tab: Vec::new(),
+            moe_pairs: Vec::new(),
+            moe_pw: Vec::new(),
+            moe_tp: Vec::new(),
+            moe_fill: Vec::new(),
+            moe_miss: Vec::new(),
+            moe_hit_list: Vec::new(),
+            moe_miss_idx: Vec::new(),
+            moe_miss_w: Vec::new(),
+            moe_zero: Vec::new(),
+            hout_mv: Vec::new(),
+            hout_lv: Vec::new(),
+            moe_stats: std::env::var("LMX_MOE_STATS").is_ok(),
             dense,
             rbias,
             route_mode,
@@ -3242,31 +3275,42 @@ impl GpuModel {
         let dm = self.dm;
         let ho = self.ho;
         let cpu = Arc::clone(&self.cpu);
-        let mut by_e: Vec<Vec<(usize, f32)>> = vec![Vec::new(); dm.ne];
         let mut ways = if cfg!(target_os = "macos") { self.route_all(l, n, lv) } else { Vec::new() };
-        for t in 0..n {
-            let (idx, wts) = match ways.get_mut(t) {
-                Some(w) => std::mem::take(w),
-                None => cpu.route_biased(l, &lv[t * dm.ne..(t + 1) * dm.ne], self.lam, self.prot, |e| self.slot_of.contains_key(&(l * dm.ne + e))),
-            };
-            for (k, &e) in idx.iter().enumerate() {
-                by_e[e].push((t, wts[k]));
-                self.counts[l * dm.ne + e] += 1.0;
+        {
+            let by_e = &mut self.moe_by_e;
+            for v in by_e.iter_mut() {
+                v.clear();
+            }
+            for t in 0..n {
+                let (idx, wts) = match ways.get_mut(t) {
+                    Some(w) => std::mem::take(w),
+                    None => cpu.route_biased(l, &lv[t * dm.ne..(t + 1) * dm.ne], self.lam, self.prot, |e| self.slot_of.contains_key(&(l * dm.ne + e))),
+                };
+                for (k, &e) in idx.iter().enumerate() {
+                    by_e[e].push((t, wts[k]));
+                    self.counts[l * dm.ne + e] += 1.0;
+                }
             }
         }
-        let mut tab: Vec<u32> = Vec::new();
-        let mut pairs: Vec<u32> = Vec::new();
-        let mut pw: Vec<f32> = Vec::new();
-        let mut tp = vec![u32::MAX; n * dm.nu];
-        let mut fill = vec![0usize; n];
-        let mut miss: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
+        self.moe_tab.clear();
+        self.moe_pairs.clear();
+        self.moe_pw.clear();
+        self.moe_tp.clear();
+        self.moe_tp.resize(n * dm.nu, u32::MAX);
+        self.moe_fill.clear();
+        self.moe_fill.resize(n, 0);
+        self.moe_miss.clear();
         let [gs, us, _] = self.exp_sizes[l];
         let [kg, kd] = self.exp_kind[l];
-        let mut streamed: HashMap<usize, u64> = HashMap::new();
-        if let Some((saddr, _, sptr)) = self.stream {
+        let has_stream = self.stream.is_some();
+        if has_stream {
+            self.moe_streamed.clear();
+            self.moe_heavy.clear();
+            let (saddr, _, sptr) = self.stream.unwrap();
             let slot_bytes = self.exp_sizes[l].iter().sum::<usize>().next_multiple_of(256);
             let room = if slot_bytes > 0 { self.stream_cap / slot_bytes } else { 0 };
-            let mut heavy: Vec<(usize, usize)> = by_e.iter().enumerate().filter(|(e, list)| list.len() >= 3 && !self.slot_of.contains_key(&(l * dm.ne + *e))).map(|(e, list)| (list.len(), e)).collect();
+            let heavy = &mut self.moe_heavy;
+            heavy.extend(self.moe_by_e.iter().enumerate().filter(|(e, list)| list.len() >= 3 && !self.slot_of.contains_key(&(l * dm.ne + *e))).map(|(e, list)| (list.len(), e)));
             heavy.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             heavy.truncate(room);
             if !heavy.is_empty() {
@@ -3286,33 +3330,30 @@ impl GpuModel {
                     }
                 });
                 for (k, &(_, e)) in heavy.iter().enumerate() {
-                    streamed.insert(e, saddr + (k * slot_bytes) as u64);
+                    self.moe_streamed.insert(e, saddr + (k * slot_bytes) as u64);
                 }
                 self.t_host += t0.elapsed().as_secs_f64();
             }
         }
-        for (e, list) in by_e.into_iter().enumerate() {
-            if list.is_empty() {
-                continue;
-            }
-            if let Some(&base) = streamed.get(&e) {
-                self.streamed += list.len() as u64;
-                let (ga, ua, da) = (base, base + gs as u64, base + (gs + us) as u64);
-                for chunk in list.chunks(64) {
-                    tab.extend_from_slice(&[ga as u32, (ga >> 32) as u32, ua as u32, (ua >> 32) as u32, da as u32, (da >> 32) as u32, pairs.len() as u32, chunk.len() as u32 | ((e as u32) << 16)]);
-                    for &(t, w) in chunk {
-                        tp[t * dm.nu + fill[t]] = pairs.len() as u32;
-                        fill[t] += 1;
-                        pairs.push(t as u32);
-                        pw.push(w);
-                    }
+        {
+            let by_e = &mut self.moe_by_e;
+            let tab = &mut self.moe_tab;
+            let pairs = &mut self.moe_pairs;
+            let pw = &mut self.moe_pw;
+            let tp = &mut self.moe_tp;
+            let fill = &mut self.moe_fill;
+            let miss = &mut self.moe_miss;
+            let streamed = &self.moe_streamed;
+            let slot_of = &self.slot_of;
+            let slots = &self.slots;
+            for e in 0..dm.ne {
+                let list = &mut by_e[e];
+                if list.is_empty() {
+                    continue;
                 }
-                continue;
-            }
-            match self.slot_of.get(&(l * dm.ne + e)) {
-                Some(&slot) => {
-                    self.hits += list.len() as u64;
-                    let base = self.slots[slot].0;
+                let in_stream = if has_stream { streamed.get(&e).copied() } else { None };
+                if let Some(base) = in_stream {
+                    self.streamed += list.len() as u64;
                     let (ga, ua, da) = (base, base + gs as u64, base + (gs + us) as u64);
                     for chunk in list.chunks(64) {
                         tab.extend_from_slice(&[ga as u32, (ga >> 32) as u32, ua as u32, (ua >> 32) as u32, da as u32, (da >> 32) as u32, pairs.len() as u32, chunk.len() as u32 | ((e as u32) << 16)]);
@@ -3323,23 +3364,42 @@ impl GpuModel {
                             pw.push(w);
                         }
                     }
+                    list.clear();
+                    continue;
                 }
-                None => {
-                    self.misses += list.len() as u64;
-                    miss.push((e, list));
+                match slot_of.get(&(l * dm.ne + e)) {
+                    Some(&slot) => {
+                        self.hits += list.len() as u64;
+                        let base = slots[slot].0;
+                        let (ga, ua, da) = (base, base + gs as u64, base + (gs + us) as u64);
+                        for chunk in list.chunks(64) {
+                            tab.extend_from_slice(&[ga as u32, (ga >> 32) as u32, ua as u32, (ua >> 32) as u32, da as u32, (da >> 32) as u32, pairs.len() as u32, chunk.len() as u32 | ((e as u32) << 16)]);
+                            for &(t, w) in chunk {
+                                tp[t * dm.nu + fill[t]] = pairs.len() as u32;
+                                fill[t] += 1;
+                                pairs.push(t as u32);
+                                pw.push(w);
+                            }
+                        }
+                        list.clear();
+                    }
+                    None => {
+                        self.misses += list.len() as u64;
+                        miss.push((e, std::mem::take(list)));
+                    }
                 }
             }
         }
-        if self.cold > 0 && !miss.is_empty() {
-            let bytes: Vec<&[u8]> = miss.iter().flat_map(|(e, _)| cpu.expert_bytes(l, *e)).collect();
+        if self.cold > 0 && !self.moe_miss.is_empty() {
+            let bytes: Vec<&[u8]> = self.moe_miss.iter().flat_map(|(e, _)| cpu.expert_bytes(l, *e)).collect();
             crate::os::prefetch(&bytes);
         }
-        let items = tab.len() / 8;
-        if std::env::var("LMX_MOE_STATS").is_ok() {
+        let items = self.moe_tab.len() / 8;
+        if self.moe_stats {
             use std::sync::atomic::Ordering::Relaxed;
             let mut pcs = 0u64;
             let mut one = 0u64;
-            for ch in tab.chunks_exact(8) {
+            for ch in self.moe_tab.chunks_exact(8) {
                 let c = (ch[7] & 0xFFFF) as u64;
                 pcs += c;
                 if c == 1 { one += 1; }
@@ -3353,13 +3413,12 @@ impl GpuModel {
             DBG_ONE.fetch_add(one, Relaxed);
         }
         let (m, meta, bh, yexp) = (self.s("m"), self.s("meta"), self.s("bh"), self.s("yexp"));
-        let hb = self.hin.1;
         if items > 0 {
-            self.g.update_u32(meta.b, 0, &tab);
-            self.g.update_u32(meta.b, (ho.pairs * 4) as u64, &pairs);
-            let pw_bytes: &[u8] = unsafe { std::slice::from_raw_parts(pw.as_ptr() as *const u8, pw.len() * 4) };
+            self.g.update_u32(meta.b, 0, &self.moe_tab);
+            self.g.update_u32(meta.b, (ho.pairs * 4) as u64, &self.moe_pairs);
+            let pw_bytes: &[u8] = unsafe { std::slice::from_raw_parts(self.moe_pw.as_ptr() as *const u8, self.moe_pw.len() * 4) };
             self.g.update_bytes(meta.b, (ho.pw * 4) as u64, pw_bytes);
-            self.g.update_u32(meta.b, (ho.tp * 4) as u64, &tp);
+            self.g.update_u32(meta.b, (ho.tp * 4) as u64, &self.moe_tp);
             self.g.barrier();
             let int8 = self.g.dot8 && std::env::var("LMX_DOT8").is_ok() && n > 8 && kg == 3 && kd == 3 && dm.h % 256 == 0 && dm.ff % 256 == 0 && self.act_mode() != 1;
             if int8 {
@@ -3371,7 +3430,7 @@ impl GpuModel {
                 let p = Push::new().addr(meta.a).addr(mq.a).addr(md.a).addr(ms.a).addr(meta.at(ho.pairs)).addr(bh.a).addr(meta.at(ho.pw)).u32(dm.h as u32).u32(dm.ff as u32).u32(1).u32(self.act_mode());
                 self.g.dispatch2("moe_q8", &p, groups(dm.ff, 64), items as u32);
                 self.g.barrier();
-                let total = pairs.len() * dm.ff / 32;
+                let total = self.moe_pairs.len() * dm.ff / 32;
                 let p = Push::new().addr(bh.a).addr(hq.a).addr(hd.a).addr(hs.a).u32(dm.ff as u32).u32(total as u32).u32(dm.ff as u32);
                 self.g.dispatch("q8rows", &p, groups(total, 32));
                 self.g.barrier();
@@ -3401,10 +3460,13 @@ impl GpuModel {
             }
         }
         let t1 = Instant::now();
-        let routed = cpu.experts_batch(l, mv, n, &miss);
+        let routed = cpu.experts_batch(l, mv, n, &self.moe_miss);
         let dt = t1.elapsed().as_secs_f64();
         self.t_experts += dt;
-        self.mark_cold(dt, miss.len());
+        self.mark_cold(dt, self.moe_miss.len());
+        for (e, list) in self.moe_miss.drain(..) {
+            self.moe_by_e[e] = list;
+        }
         let (rt, sg, sh, y) = (self.s("routed"), self.s("sg"), self.s("sh"), self.s("y"));
         let routed_bytes: &[u8] = unsafe { std::slice::from_raw_parts(routed.as_ptr() as *const u8, routed.len() * 4) };
         self.g.update_bytes(rt.b, 0, routed_bytes);
@@ -3435,49 +3497,58 @@ impl GpuModel {
             return Ok(());
         }
         let dm = self.dm;
-        let ho = self.ho;
         let cpu = Arc::clone(&self.cpu);
         let (idx, wts) = cpu.route_biased(l, lv, self.lam, self.prot, |e| self.slot_of.contains_key(&(l * dm.ne + e)));
-        let mut hit_list = Vec::new();
-        let mut miss_idx = Vec::new();
-        let mut miss_w = Vec::new();
+        self.moe_hit_list.clear();
+        self.moe_miss_idx.clear();
+        self.moe_miss_w.clear();
         for (k, &e) in idx.iter().enumerate() {
             let key = l * dm.ne + e;
             self.counts[key] += 1.0;
             match self.slot_of.get(&key) {
-                Some(&slot) => hit_list.push((slot, wts[k])),
+                Some(&slot) => self.moe_hit_list.push((slot, wts[k])),
                 None => {
-                    miss_idx.push(e);
-                    miss_w.push(wts[k]);
+                    self.moe_miss_idx.push(e);
+                    self.moe_miss_w.push(wts[k]);
                 }
             }
         }
-        self.hits += hit_list.len() as u64;
-        self.misses += miss_idx.len() as u64;
-        if self.cold > 0 && !miss_idx.is_empty() {
-            let bytes: Vec<&[u8]> = miss_idx.iter().flat_map(|&e| cpu.expert_bytes(l, e)).collect();
+        self.hits += self.moe_hit_list.len() as u64;
+        self.misses += self.moe_miss_idx.len() as u64;
+        if self.cold > 0 && !self.moe_miss_idx.is_empty() {
+            let bytes: Vec<&[u8]> = self.moe_miss_idx.iter().flat_map(|&e| cpu.expert_bytes(l, e)).collect();
             crate::os::prefetch(&bytes);
         }
         let (m, yh) = (self.s("m"), self.s("yh"));
-        if !hit_list.is_empty() {
+        if !self.moe_hit_list.is_empty() {
+            let hit_list = std::mem::take(&mut self.moe_hit_list);
             self.experts_gpu(l, &hit_list, m.a, yh);
+            self.moe_hit_list = hit_list;
             self.g.submit()?;
         }
         let t1 = Instant::now();
-        let routed = if miss_idx.is_empty() { vec![0f32; dm.h] } else { cpu.experts_weighted(l, mv, &miss_idx, &miss_w) };
+        let owned = if self.moe_miss_idx.is_empty() { Vec::new() } else { cpu.experts_weighted(l, mv, &self.moe_miss_idx, &self.moe_miss_w) };
+        let n_miss = self.moe_miss_idx.len();
         let dt = t1.elapsed().as_secs_f64();
         self.t_experts += dt;
-        self.mark_cold(dt, miss_idx.len());
+        self.mark_cold(dt, n_miss);
         if dt > 0.002 {
             self.slow_calls += 1;
             self.t_slow += dt;
         }
         let (rt, sg, sh, y) = (self.s("routed"), self.s("sg"), self.s("sh"), self.s("y"));
+        let routed: &[f32] = if owned.is_empty() {
+            self.moe_zero.clear();
+            self.moe_zero.resize(dm.h, 0.0);
+            &self.moe_zero
+        } else {
+            &owned
+        };
         let routed_bytes: &[u8] = unsafe { std::slice::from_raw_parts(routed.as_ptr() as *const u8, routed.len() * 4) };
         self.g.update_bytes(rt.b, 0, routed_bytes);
         self.g.barrier();
         self.ew(rt.a, sg.a, sh.a, y.a, dm.h, 8, dm.h, 1.0);
-        if !hit_list.is_empty() {
+        if !self.moe_hit_list.is_empty() {
             self.ew(yh.a, yh.a, yh.a, y.a, dm.h, 4, 1, 1.0);
         }
         Ok(())
@@ -3658,17 +3729,39 @@ impl GpuModel {
     fn layer_readout(&mut self, n: usize) {
         let dm = self.dm;
         let (m, lg) = (self.s("m"), self.s("logits"));
-        let hout_b = self.hout.1;
-        self.g.copy(m.b, 0, hout_b, 0, (n * dm.h * 4) as u64);
-        self.g.copy(lg.b, 0, hout_b, (NB * dm.h * 4) as u64, (n * dm.ne * 4) as u64);
+        self.g.copy2(m.a, lg.a, self.hout.0, (NB * dm.h) as u32, (n * dm.h) as u32, (n * dm.ne) as u32);
     }
 
-    fn read_hout(&self, n: usize) -> (Vec<f32>, Vec<f32>) {
+    fn read_hout_into(&mut self, n: usize) {
         let dm = self.dm;
         unsafe {
             let p = self.hout.2 as *const f32;
-            (std::slice::from_raw_parts(p, n * dm.h).to_vec(), std::slice::from_raw_parts(p.add(NB * dm.h), n * dm.ne).to_vec())
+            let nm = n * dm.h;
+            let nl = n * dm.ne;
+            if self.hout_mv.capacity() < nm {
+                self.hout_mv.reserve(nm);
+            }
+            self.hout_mv.set_len(nm);
+            std::ptr::copy_nonoverlapping(p, self.hout_mv.as_mut_ptr(), nm);
+            if self.hout_lv.capacity() < nl {
+                self.hout_lv.reserve(nl);
+            }
+            self.hout_lv.set_len(nl);
+            std::ptr::copy_nonoverlapping(p.add(NB * dm.h), self.hout_lv.as_mut_ptr(), nl);
         }
+    }
+
+    fn moe_from_hout(&mut self, l: usize, n: usize) -> Result<(), String> {
+        let mv = std::mem::take(&mut self.hout_mv);
+        let lv = std::mem::take(&mut self.hout_lv);
+        let r = if n == 1 {
+            self.moe_single(l, &mv, &lv)
+        } else {
+            self.moe_batch(l, n, &mv, &lv)
+        };
+        self.hout_mv = mv;
+        self.hout_lv = lv;
+        r
     }
 
     fn swap_bank(&mut self) {
@@ -3722,9 +3815,9 @@ impl GpuModel {
                 let t0 = Instant::now();
                 self.g.wait_slot(sa)?;
                 self.t_gpu += t0.elapsed().as_secs_f64();
-                let (mv, lv) = self.read_hout(na);
+                self.read_hout_into(na);
                 self.g.barrier();
-                self.moe_batch(l, na, &mv, &lv)?;
+                self.moe_from_hout(l, na)?;
                 self.ffn_back(l, al_a, na);
                 if l + 1 < nl {
                     self.tap_row = 0;
@@ -3737,9 +3830,9 @@ impl GpuModel {
                 self.g.wait_slot(sb)?;
                 self.t_gpu += t0.elapsed().as_secs_f64();
                 let nb = tb.len();
-                let (mv, lv) = self.read_hout(nb);
+                self.read_hout_into(nb);
                 self.g.barrier();
-                self.moe_batch(l, nb, &mv, &lv)?;
+                self.moe_from_hout(l, nb)?;
                 self.ffn_back(l, al_b, nb);
                 if l + 1 < nl {
                     self.tap_row = na;
@@ -3830,12 +3923,8 @@ impl GpuModel {
             let t0 = Instant::now();
             self.g.submit_wait()?;
             self.t_gpu += t0.elapsed().as_secs_f64();
-            let (mv, lv) = self.read_hout(n);
-            if n == 1 {
-                self.moe_single(l, &mv, &lv)?;
-            } else {
-                self.moe_batch(l, n, &mv, &lv)?;
-            }
+            self.read_hout_into(n);
+            self.moe_from_hout(l, n)?;
             self.ffn_back(l, al, n);
         }
         let _ = (dm, x);
@@ -5449,5 +5538,93 @@ mod kblk_q8_tests {
         assert_eq!(q_at(&words, 3), -127);
         assert_eq!(q_at(&words, 9), 127);
         assert!((unpack(&words, &[dd], 9) - 2.0).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod hostopt_tests {
+    use super::*;
+
+    // Mirrors Gpu::copy2 word-region addressing vs the two sequential self.g.copy calls.
+    #[test]
+    fn copy2_regions_match_two_sequential_copies() {
+        let (nb, h, ne) = (NB, 256usize, 64usize);
+        for n in [1usize, 2, 4, 8] {
+            let n0 = (n * h) as u32;
+            let n1 = (n * ne) as u32;
+            let dst1_off = (nb * h) as u32;
+            assert_eq!(n0 % 4, 0);
+            assert_eq!(n1 % 4, 0);
+            assert_eq!(dst1_off % 4, 0);
+            assert!(n0 <= dst1_off);
+            let m: Vec<u32> = (0..n0).map(|i| 0x5a00_0000u32 ^ i).collect();
+            let lg: Vec<u32> = (0..n1).map(|i| 0xa500_0000u32 ^ i).collect();
+            let mut want = vec![0u32; dst1_off as usize + n1 as usize];
+            want[..n0 as usize].copy_from_slice(&m);
+            want[dst1_off as usize..].copy_from_slice(&lg);
+
+            // One dispatch: invocation i writes either src0[i] or src1[i - n0] at dst[off1 + j].
+            let mut got = vec![0u32; want.len()];
+            for i in 0..(n0 + n1) as usize {
+                if i < n0 as usize {
+                    got[i] = m[i];
+                } else {
+                    let j = i - n0 as usize;
+                    got[dst1_off as usize + j] = lg[j];
+                }
+            }
+            assert_eq!(got, want);
+        }
+    }
+
+    // Mirrors the reusable moe_by_e / moe_miss scratch discipline across calls.
+    #[test]
+    fn scratch_by_e_reuse_matches_fresh_allocations() {
+        let (ne, nu, n) = (16usize, 4usize, 5usize);
+        let mut by_e: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
+        for round in 0..5usize {
+            let mut fresh: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
+            for v in by_e.iter_mut() {
+                v.clear();
+            }
+            for t in 0..n {
+                for k in 0..nu {
+                    let e = (t * 3 + k * 5 + round * 7) % ne;
+                    let w = ((t * 17 + k * 11 + round) as f32) * 0.01;
+                    by_e[e].push((t, w));
+                    fresh[e].push((t, w));
+                }
+            }
+            let build = |by_e: &[Vec<(usize, f32)>]| {
+                let (mut tab, mut pairs, mut pw, mut tp, mut fill, mut miss) =
+                    (Vec::new(), Vec::new(), Vec::new(), vec![u32::MAX; n * nu], vec![0usize; n], Vec::new());
+                for (e, list) in by_e.iter().enumerate() {
+                    if list.is_empty() {
+                        continue;
+                    }
+                    if e % 3 == 0 {
+                        miss.push((e, list.clone()));
+                        continue;
+                    }
+                    let base = 0x1000u64 + (e as u64) * 64;
+                    for chunk in list.chunks(64) {
+                        tab.extend_from_slice(&[base as u32, (base >> 32) as u32, pairs.len() as u32, chunk.len() as u32 | ((e as u32) << 16)]);
+                        for &(t, w) in chunk {
+                            tp[t * nu + fill[t]] = pairs.len() as u32;
+                            fill[t] += 1;
+                            pairs.push(t as u32);
+                            pw.push(w);
+                        }
+                    }
+                }
+                (tab, pairs, pw, tp, miss)
+            };
+            let want = build(&fresh);
+            let got = build(&by_e);
+            assert_eq!(got, want);
+            for (e, _) in &want.4 {
+                by_e[*e].clear();
+            }
+        }
     }
 }

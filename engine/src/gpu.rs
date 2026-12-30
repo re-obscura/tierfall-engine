@@ -372,6 +372,7 @@ impl Gpu {
             ("attn_gqa_g256f", ATTN_GQA_G256F),
             ("attn_batch_part", ATTN_BATCH_PART),
             ("copy_plan", COPY_PLAN),
+            ("hout_copy", HOUT_COPY),
             ("moen_gu", MOEN_GU),
             ("moen_down", MOEN_DOWN),
             ("moen_down_k3", MOEN_DOWN_K3),
@@ -649,6 +650,19 @@ impl Gpu {
             self.dev.cmd_copy_buffer(self.cmd, src, dst, &[vk::BufferCopy { src_offset: src_off, dst_offset: dst_off, size }]);
         }
         self.stamp("copy");
+    }
+
+    /// Copy two disjoint uvec4-aligned regions into the same destination buffer in one dispatch.
+    /// `n0`, `n1` are 32-bit word counts, `dst1_off` is the second region's word offset in `dst`.
+    pub fn copy2(&mut self, src0: u64, src1: u64, dst: u64, dst1_off: u32, n0: u32, n1: u32) {
+        if n0 == 0 && n1 == 0 {
+            return;
+        }
+        assert_eq!(n0 % 4, 0);
+        assert_eq!(n1 % 4, 0);
+        assert_eq!(dst1_off % 4, 0);
+        let p = Push::new().addr(src0).addr(src1).addr(dst).u32(n0 / 4).u32(dst1_off / 4).u32(n1 / 4);
+        self.dispatch("hout_copy", &p, ((n0 + n1) / 4 + 255) / 256);
     }
 
     pub fn update_bytes(&mut self, dst: vk::Buffer, off: u64, bytes: &[u8]) {
