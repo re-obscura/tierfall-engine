@@ -197,6 +197,11 @@ pub(crate) struct Fit {
     /// Consecutive confidence-gate refusals; every 64th of them runs anyway so
     /// the low bin keeps being measured instead of frozen.
     skip: u32,
+    /// Calibrated acceptance chance of the last position measured by the gate;
+    /// used by the optional cheap pre-gate before paying for `draft_cands`.
+    prev_chance: f32,
+    /// Consecutive pre-gate skips since the last drafter measurement.
+    pre_skip: u32,
 }
 
 impl Fit {
@@ -205,7 +210,29 @@ impl Fit {
         for (i, r) in right.iter_mut().enumerate() {
             *r = 4.0 * ((i as f32 + 0.5) / 12.0).powf(0.6);
         }
-        Fit { seen: [4.0; 12], right, n: 6.0, t: 0.08, nn: 0.0, nt: 0.0, steps: 0.0, skip: 0 }
+        Fit { seen: [4.0; 12], right, n: 6.0, t: 0.08, nn: 0.0, nt: 0.0, steps: 0.0, skip: 0, prev_chance: 1.0, pre_skip: 0 }
+    }
+
+    /// Optional cheap gate run before `draft_cands` (LMX_DPRE). Once the gate
+    /// has measured a low-confidence position, nearby positions are likely to
+    /// be low-confidence too, so skip up to `max_skip` drafter head calls and
+    /// probe one anyway to keep the estimate live. Skipping a spec attempt
+    /// falls through to the exact plain step, so output tokens are unchanged.
+    fn pre_gate(&mut self, gate: f32, max_skip: u32) -> bool {
+        if gate <= 0.0 || max_skip == 0 {
+            self.pre_skip = 0;
+            return false;
+        }
+        if self.prev_chance >= gate {
+            self.pre_skip = 0;
+            return false;
+        }
+        if self.pre_skip < max_skip {
+            self.pre_skip += 1;
+            return true;
+        }
+        self.pre_skip = 0;
+        false
     }
 
     fn chance(&self, p: f32) -> f32 {
@@ -271,6 +298,18 @@ fn env_dconf() -> Option<f32> {
 fn env_dmax() -> Option<usize> {
     static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("LMX_DMAX").ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v.clamp(1, 7)))
+}
+
+/// Number of cheap pre-gate spec skips after a gate refusal (0 = off).
+fn env_dpre() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| envi("LMX_DPRE", 0, 64) as u32)
+}
+
+/// Count gate-skip attempts in the speculative rate used by cooldown (0 = off).
+fn env_dgrate() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LMX_DGRATE").ok().map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off")).unwrap_or(false))
 }
 
 /// Greedy verify can read argmax tokens from the GPU instead of copying full
@@ -471,6 +510,9 @@ impl GpuState {
     }
 
     fn spec(&mut self, anchor: u32, k: usize, params: &GenParams, rng: &mut u64, bans: &[u32], gate: f32) -> Result<Option<(Vec<u32>, u32)>, String> {
+        if self.fit.pre_gate(gate, env_dpre()) {
+            return Ok(None);
+        }
         match self.spec_once(anchor, k, params, rng, bans, gate) {
             Err(e) if e == crate::gmodel::LATE => {
                 self.again()?;
@@ -529,22 +571,30 @@ impl GpuState {
         // A first token the drafter is unsure about buys nothing: the verify can
         // accept it for one token at best. Take the exact plain step instead,
         // but keep sampling that bin every 64th refusal so the estimate behind
-        // the gate cannot go stale. Probe on a copy of `rng` and before the
+        // the gate cannot go stale. Draw with the live `rng` so a passing gate
+        // can reuse row 0's sample, and restore `rng` on refusal before the
         // ngram pool observes `anchor`, so a refused verify leaves both intact.
-        if gate > 0.0 {
+        let gate0: Option<(u32, Vec<(u32, f32)>, f32)> = if gate > 0.0 {
             let hp0: &[f32] = if dr.sel { hp.get(0..dr.cfg.rank).unwrap_or(&[]) } else { &[] };
-            let mut probe_rng = *rng;
-            let (mut tv, _) = dr.walk_sample(anchor, &cands[..1], hp0, if greedy { 0.0 } else { params.temp }, params.top_p, &mut probe_rng);
+            let saved_rng = *rng;
+            let (mut tv, mut qv) = dr.walk_sample(anchor, &cands[..1], hp0, if greedy { 0.0 } else { params.temp }, params.top_p, rng);
             let t0 = tv.pop().unwrap_or(cands[0][0].0);
+            let q0 = qv.pop().unwrap_or_default();
             let s0 = dr.sure(anchor, &cands[..1], hp0, &[t0]).into_iter().next().unwrap_or(0.0);
-            if self.fit.chance(s0) < gate {
+            let chance0 = self.fit.chance(s0);
+            self.fit.prev_chance = chance0;
+            if chance0 < gate {
                 self.fit.skip += 1;
                 if self.fit.skip < 64 {
+                    *rng = saved_rng;
                     return Ok(None);
                 }
                 self.fit.skip = 0;
             }
-        }
+            Some((t0, q0, s0))
+        } else {
+            None
+        };
         let pool_on = self.pool.enabled() && self.pool.w() > 0.0;
         let k_lim = k.min(cands.len());
         let g: Vec<u32> = if pool_on {
@@ -554,17 +604,42 @@ impl GpuState {
             Vec::new()
         };
         let w = self.pool.w();
-        let mut ng_tok: Vec<Option<u32>> = vec![None; cands.len()];
-        let mut ng_w: Vec<f32> = vec![0.0; cands.len()];
-        let mut applied: Vec<usize> = Vec::new();
+        let (mut ng_tok, mut ng_w, mut applied) = if pool_on {
+            (vec![None; cands.len()], vec![0.0; cands.len()], Vec::new())
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
         let d;
         let qs;
         let sure;
         if !pool_on {
-            let (dd, qq) = if greedy { (dr.walk(anchor, &cands, &hp, true), Vec::new()) } else { dr.walk_sample(anchor, &cands, &hp, params.temp, params.top_p, rng) };
-            sure = dr.sure(anchor, &cands, &hp, &dd);
-            d = dd;
-            qs = qq;
+            if let (false, Some((t0, q0, s0))) = (greedy, gate0) {
+                let rank = dr.cfg.rank;
+                let mut dd = Vec::with_capacity(cands.len());
+                let mut qq: Vec<Vec<(u32, f32)>> = Vec::with_capacity(cands.len());
+                dd.push(t0);
+                qq.push(q0);
+                let mut prev = t0;
+                for e in 1..cands.len() {
+                    let hp_slice: &[f32] = if dr.sel { hp.get(e * rank..e * rank + rank).unwrap_or(&[]) } else { &[] };
+                    let (mut tv, mut qv) = dr.walk_sample(prev, &cands[e..e + 1], hp_slice, params.temp, params.top_p, rng);
+                    let t_d = tv.pop().unwrap_or(cands[e][0].0);
+                    qq.push(qv.pop().unwrap_or_default());
+                    dd.push(t_d);
+                    prev = t_d;
+                }
+                let mut ss = Vec::with_capacity(cands.len());
+                ss.push(s0);
+                ss.extend(dr.sure_rows(t0, &cands[1..], &hp, &dd[1..], 1));
+                sure = ss;
+                d = dd;
+                qs = qq;
+            } else {
+                let (dd, qq) = if greedy { (dr.walk(anchor, &cands, &hp, true), Vec::new()) } else { dr.walk_sample(anchor, &cands, &hp, params.temp, params.top_p, rng) };
+                sure = dr.sure(anchor, &cands, &hp, &dd);
+                d = dd;
+                qs = qq;
+            }
         } else if greedy {
             let mut dd = dr.walk(anchor, &cands, &hp, true);
             sure = dr.sure(anchor, &cands, &hp, &dd);
@@ -2433,9 +2508,18 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
                     }
                     next = Some(nt);
                 }
-                // The confidence gate: no verify worth paying for, the plain
-                // step below produces the exact token instead.
-                Ok(None) => skip_n += 1,
+                // The confidence gate (or cheap pre-gate): no verify worth
+                // paying for, the plain step below produces the exact token
+                // instead. Without LMX_DGRATE the paid drafter head is missing
+                // from `rate_s`, making spec look faster than it is.
+                Ok(None) => {
+                    skip_n += 1;
+                    if env_dgrate() {
+                        let r = 1.0 / dt.max(1e-6);
+                        rate_s = if tries == 0 { 0.5 * r + 0.6 * rate_p } else { 0.8 * rate_s + 0.2 * r };
+                        tries += 1;
+                    }
+                }
                 Err(e) => {
                     ipc::log("error", format!("GPU forward failed: {e}"));
                     next = None;
@@ -4992,5 +5076,44 @@ mod spec_tests {
         tie[9] = 2.0;
         assert_eq!(model::argmax(&tie), 3);
         assert_eq!(draw_but(&tie, &[], 0.0, 0, 1.0, &mut 42), 3);
+    }
+
+    /// `Fit::many` picks the full 4-row verify when the selector's chances are
+    /// calibrated high, and falls back to k=1 when acceptance is low. It must
+    /// never exceed the number of candidates.
+    #[test]
+    fn fit_many_scales_k_with_calibrated_confidence() {
+        let mut fit = Fit::new();
+        // Calibrate bins near 0.95 and 0.05 with 400 samples each.
+        for _ in 0..400 {
+            fit.learn(&[0.95, 0.95, 0.95, 0.95], 4, 4);
+            fit.learn(&[0.05, 0.05, 0.05, 0.05], 4, 0);
+        }
+        for _ in 0..40 {
+            fit.time(5, 0.0006);
+        }
+        let hi = vec![0.95f32; 4];
+        let lo = vec![0.05f32; 4];
+        assert_eq!(fit.many(&hi, 4, 0.00215), 4, "high confidence should use all 4 candidates");
+        assert_eq!(fit.many(&lo, 4, 0.00215), 1, "low confidence should verify only 1 token");
+        assert_eq!(fit.many(&hi, 2, 0.00215), 2, "k is capped by the candidate count");
+        assert_eq!(fit.conf_k(&hi, 4, 0.8), 4, "high-confidence chain passes a strict conf cap");
+        assert_eq!(fit.conf_k(&lo, 4, 0.8), 1, "conf_k always keeps at least 1 token");
+    }
+
+    /// The cheap pre-gate only skips after the real gate has measured a low
+    /// chance, probes periodically, and resets once confidence recovers.
+    #[test]
+    fn fit_pre_gate_skips_then_probes() {
+        let mut fit = Fit::new();
+        assert!(!fit.pre_gate(0.0, 2), "disabled with gate=0");
+        assert!(!fit.pre_gate(0.7, 0), "disabled with LMX_DPRE=0");
+        fit.prev_chance = 0.2;
+        assert!(fit.pre_gate(0.7, 2));
+        assert!(fit.pre_gate(0.7, 2));
+        assert!(!fit.pre_gate(0.7, 2), "third call must probe the real drafter");
+        fit.prev_chance = 0.9;
+        assert!(!fit.pre_gate(0.7, 2), "recovered confidence resets skipping");
+        assert!(!fit.pre_gate(0.7, 2));
     }
 }
