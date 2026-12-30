@@ -15,7 +15,9 @@ layout(local_size_x = 512) in;
 #define MAXPC 8u
 #define MAXPC_PP 8
 #else
+#ifndef MAXPC_PP
 #define MAXPC_PP 4
+#endif
 #endif
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
@@ -41,7 +43,13 @@ layout(push_constant) uniform P {
 const uint XSTRIDE = 68u;
 shared float xs[MAXPC * 8u * XSTRIDE];
 // [group 0..3][token 0..MAXPC-1][component 0..1][subgroup 0..3]
+// red is indexed with a fixed 8-token stride per group, so MAXPC_PP == 5
+// still needs the full 8 rows.
+#if MAXPC_PP == 5
+shared float red[8u * 8u * 2u * 4u];
+#else
 shared float red[8u * MAXPC * 2u * 4u];
+#endif
 
 #define DOT8(V, A, B) (V[0] * (A).x + V[1] * (A).y + V[2] * (A).z + V[3] * (A).w + V[4] * (B).x + V[5] * (B).y + V[6] * (B).z + V[7] * (B).w)
 

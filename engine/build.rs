@@ -88,6 +88,15 @@ fn main() {
                 compile_defs(&glslang, &src, &shaders, &dst, &m4refs);
                 list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", m4.to_uppercase(), dst.display()));
                 spec.push_str(&format!("(\"{m4}\", {}), ", m4.to_uppercase()));
+                let m5 = format!("{name}_m5");
+                let dst = out.join(format!("{m5}.spv"));
+                let mut m5defs = defs.clone();
+                m5defs.push("MAXPC=5u".to_string());
+                m5defs.push("MAXPC_PP=5".to_string());
+                let m5refs: Vec<&str> = m5defs.iter().map(|s| s.as_str()).collect();
+                compile_defs(&glslang, &src, &shaders, &dst, &m5refs);
+                list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", m5.to_uppercase(), dst.display()));
+                spec.push_str(&format!("(\"{m5}\", {}), ", m5.to_uppercase()));
                 if k == 8 {
                     let cb8 = format!("{name}_cb8");
                     let dst = out.join(format!("{cb8}.spv"));
@@ -101,6 +110,12 @@ fn main() {
                     compile_defs(&glslang, &src, &shaders, &dst, &cb8m4defs);
                     list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", cb8m4.to_uppercase(), dst.display()));
                     spec.push_str(&format!("(\"{cb8m4}\", {}), ", cb8m4.to_uppercase()));
+                    let cb8m5 = format!("{cb8}_m5");
+                    let dst = out.join(format!("{cb8m5}.spv"));
+                    let cb8m5defs = ["KIND_FIXED=8u", "CB8=1", "MAXPC=5u", "MAXPC_PP=5"];
+                    compile_defs(&glslang, &src, &shaders, &dst, &cb8m5defs);
+                    list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", cb8m5.to_uppercase(), dst.display()));
+                    spec.push_str(&format!("(\"{cb8m5}\", {}), ", cb8m5.to_uppercase()));
                     let cbh = format!("{base}_k8_cbh");
                     let dst = out.join(format!("{cbh}.spv"));
                     let cbhdefs = ["KIND_FIXED=8u", "CB8=1", "CBH=1"];
@@ -113,6 +128,12 @@ fn main() {
                     compile_defs(&glslang, &src, &shaders, &dst, &cbhm4defs);
                     list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", cbhm4.to_uppercase(), dst.display()));
                     spec.push_str(&format!("(\"{cbhm4}\", {}), ", cbhm4.to_uppercase()));
+                    let cbhm5 = format!("{cbh}_m5");
+                    let dst = out.join(format!("{cbhm5}.spv"));
+                    let cbhm5defs = ["KIND_FIXED=8u", "CB8=1", "CBH=1", "MAXPC=5u", "MAXPC_PP=5"];
+                    compile_defs(&glslang, &src, &shaders, &dst, &cbhm5defs);
+                    list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", cbhm5.to_uppercase(), dst.display()));
+                    spec.push_str(&format!("(\"{cbhm5}\", {}), ", cbhm5.to_uppercase()));
                 }
                 if k != 8 && (base == "moen_gu" || k != 17) {
                     let cb = format!("{name}_cb");
@@ -125,12 +146,21 @@ fn main() {
                     spec.push_str(&format!("(\"{cb}\", {}), ", cb.to_uppercase()));
                     let cbm4 = format!("{cb}_m4");
                     let dst = out.join(format!("{cbm4}.spv"));
-                    let mut cbm4defs = cbdefs;
+                    let mut cbm4defs = cbdefs.clone();
                     cbm4defs.push("MAXPC=4u".to_string());
                     let cbm4refs: Vec<&str> = cbm4defs.iter().map(|s| s.as_str()).collect();
                     compile_defs(&glslang, &src, &shaders, &dst, &cbm4refs);
                     list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", cbm4.to_uppercase(), dst.display()));
                     spec.push_str(&format!("(\"{cbm4}\", {}), ", cbm4.to_uppercase()));
+                    let cbm5 = format!("{cb}_m5");
+                    let dst = out.join(format!("{cbm5}.spv"));
+                    let mut cbm5defs = cbdefs;
+                    cbm5defs.push("MAXPC=5u".to_string());
+                    cbm5defs.push("MAXPC_PP=5".to_string());
+                    let cbm5refs: Vec<&str> = cbm5defs.iter().map(|s| s.as_str()).collect();
+                    compile_defs(&glslang, &src, &shaders, &dst, &cbm5refs);
+                    list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", cbm5.to_uppercase(), dst.display()));
+                    spec.push_str(&format!("(\"{cbm5}\", {}), ", cbm5.to_uppercase()));
                 }
             }
         }
