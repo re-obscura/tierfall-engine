@@ -96,6 +96,58 @@ pub fn pack4(q: &[i8; 4]) -> u32 {
 mod tests {
     use super::*;
 
+    // Byte-level mirrors of the GLSL helpers in kqv.glsl / kqm8.glsl.
+    fn b8(b: &[u8], i: usize) -> u32 { b[i] as u32 }
+    fn fh(b: &[u8], i: usize) -> f32 { f16(b, i) }
+
+    fn glsl_scale13(b: &[u8], off: usize, bi: usize) -> (f32, f32) {
+        let (d, dmin) = (fh(b, off), fh(b, off + 2));
+        let (s, m) = if bi < 4 {
+            (b8(b, off + 4 + bi) & 63, b8(b, off + 8 + bi) & 63)
+        } else {
+            let lo = b8(b, off + bi + 8);
+            let hi = b8(b, off + bi + 4);
+            let prev = b8(b, off + bi);
+            ((lo & 15) | ((prev >> 6) << 4), (lo >> 4) | ((hi >> 6) << 4))
+        };
+        (d * s as f32, -(dmin * m as f32))
+    }
+
+    fn glsl_word13(b: &[u8], off: usize, bi: usize, k: usize) -> u32 {
+        let j = bi >> 1;
+        let bit = 1u32 << (2 * j + (bi & 1));
+        let base = off + 48 + 32 * j;
+        let mut v = 0u32;
+        for i in 0..4 {
+            let l = 4 * k + i;
+            let qb = b8(b, base + l);
+            let hb = b8(b, off + 16 + l);
+            let nib = if bi & 1 == 0 { qb & 15 } else { qb >> 4 };
+            v |= (nib + if hb & bit != 0 { 16 } else { 0 }) << (8 * i);
+        }
+        v
+    }
+
+    fn glsl_scale23(b: &[u8], off: usize, bi: usize) -> f32 {
+        let d = fh(b, off);
+        let sh = b8(b, off + 2) | (b8(b, off + 3) << 8);
+        let sl = b8(b, off + 4 + (bi >> 1));
+        let ls = ((sl >> (4 * (bi & 1))) & 15) | (((sh >> (2 * bi)) & 3) << 4);
+        d * (ls as i32 - 32) as f32
+    }
+
+    fn glsl_word23(b: &[u8], off: usize, bi: usize, k: usize) -> u32 {
+        let base = off + 8 + 16 * bi;
+        let mut v = 0u32;
+        for i in 0..4 {
+            let l = 4 * k + i;
+            let qb = b8(b, base + (l & 15));
+            let nib = if l < 16 { qb & 15 } else { qb >> 4 };
+            v |= (KVALUES_IQ4NL[nib as usize] as u8 as u32) << (8 * i);
+        }
+        v
+    }
+
     fn check(ty: u32, seed: u64) {
         let bsz = block_bytes(ty);
         let mut blk = vec![0u8; bsz];
@@ -117,6 +169,18 @@ mod tests {
                 }
                 assert!((got - want).abs() <= (want.abs() * 1e-6 + 1e-6), "ty={ty} seed={seed} bi={bi} l={l}: got {got} want {want}");
                 assert!(q[l] >= -127 && q[l] <= 127, "q out of int8 range: {}", q[l]);
+            }
+        }
+        // GLSL scale/word index formulas must match the plain dequant layout.
+        for bi in 0..8 {
+            let (q, scale, off) = unpack32(ty, &blk, bi);
+            let (gscale, goff) = if ty == 13 { glsl_scale13(&blk, 0, bi) } else { (glsl_scale23(&blk, 0, bi), 0.0) };
+            if !scale.is_finite() { assert_eq!(gscale.to_bits(), scale.to_bits(), "ty={ty} bi={bi} scale"); } else { assert!((gscale - scale).abs() <= scale.abs() * 1e-6 + 1e-6, "ty={ty} bi={bi} scale: glsl={gscale} rust={scale}"); }
+            if !off.is_finite() { assert_eq!(goff.to_bits(), off.to_bits(), "ty={ty} bi={bi} off"); } else { assert!((goff - off).abs() <= off.abs() * 1e-6 + 1e-6, "ty={ty} bi={bi} off"); }
+            for k in 0..8 {
+                let want = pack4(&[q[4 * k], q[4 * k + 1], q[4 * k + 2], q[4 * k + 3]]);
+                let got = if ty == 13 { glsl_word13(&blk, 0, bi, k) } else { glsl_word23(&blk, 0, bi, k) };
+                assert_eq!(got, want, "ty={ty} bi={bi} k={k}");
             }
         }
         // packed word dot with q8 x equals dot(q, x)

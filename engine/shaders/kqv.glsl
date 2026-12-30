@@ -82,9 +82,9 @@ float kscale13(U8 raw, uint off, uint bi, out float neg_ml) {
         s = b8(raw, off + 4u + bi) & 63u;
         m = b8(raw, off + 8u + bi) & 63u;
     } else {
-        uint lo = b8(raw, off + bi + 4u);
-        uint hi = b8(raw, off + bi);
-        uint prev = b8(raw, off + bi - 4u);
+        uint lo = b8(raw, off + bi + 8u);
+        uint hi = b8(raw, off + bi + 4u);
+        uint prev = b8(raw, off + bi);
         s = (lo & 15u) | ((prev >> 6u) << 4u);
         m = (lo >> 4u) | ((hi >> 6u) << 4u);
     }
@@ -103,12 +103,12 @@ float kscale23(U8 raw, uint off, uint bi) {
 uint wword13(U8 raw, uint off, uint bi, uint k) {
     uint j = bi >> 1u;
     uint bit = 1u << (2u * j + (bi & 1u));
-    uint base = off + 16u + 32u * j;
+    uint base = off + 48u + 32u * j;
     uint v = 0u;
     [[unroll]] for (uint i = 0u; i < 4u; i++) {
         uint l = 4u * k + i;
-        uint qb = b8(raw, base + 32u + l);
-        uint hb = b8(raw, base + l);
+        uint qb = b8(raw, base + l);
+        uint hb = b8(raw, off + 16u + l);
         uint nib = (bi & 1u) == 0u ? (qb & 15u) : (qb >> 4u);
         v |= (nib + ((hb & bit) != 0u ? 16u : 0u)) << (8u * i);
     }
@@ -120,8 +120,8 @@ uint wword23(U8 raw, uint off, uint bi, uint k) {
     uint v = 0u;
     [[unroll]] for (uint i = 0u; i < 4u; i++) {
         uint l = 4u * k + i;
-        uint qb = b8(raw, base + (l >> 1u));
-        uint nib = (l & 1u) == 0u ? (qb & 15u) : (qb >> 4u);
+        uint qb = b8(raw, base + (l & 15u));
+        uint nib = l < 16u ? (qb & 15u) : (qb >> 4u);
         v |= uint(KV[int(nib)]) << (8u * i);
     }
     return v;

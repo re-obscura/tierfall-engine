@@ -65,6 +65,7 @@ pub struct Gpu {
     mm8_d2: u64,
     mm8_cap: usize,
     mm8_s: u64,
+    mm8_s_cap: usize,
     mm8_s_valid: bool,
     mvi_cache: Option<(u64, usize, usize, usize, u64, u64, u64)>,
     mm8_cache: Option<(u64, usize, usize, usize)>,
@@ -270,7 +271,7 @@ impl Gpu {
         let share = std::iter::once(qfam).chain(tfam).collect();
         let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 128 }];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }.map_err(|e| e.to_string())?;
-        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), forms: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, vram_used: 0, chunk: ARENA_CHUNK, held: None, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, mm8_q: 0, mm8_d: 0, mm8_q2: 0, mm8_d2: 0, mm8_cap: 0, mm8_s: 0, mm8_s_valid: false, mvi_cache: None, mm8_cache: None, tag: None, wave, porter, relay, share, _vkc: vkc };
+        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), forms: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, vram_used: 0, chunk: ARENA_CHUNK, held: None, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, mm8_q: 0, mm8_d: 0, mm8_q2: 0, mm8_d2: 0, mm8_cap: 0, mm8_s: 0, mm8_s_cap: 0, mm8_s_valid: false, mvi_cache: None, mm8_cache: None, tag: None, wave, porter, relay, share, _vkc: vkc };
         g.staging = Some(g.alloc_raw(STAGING, Mem::Upload)?);
         g.mm_part = g.buffer(MM_PART)?.0;
         if std::env::var("LMX_PROF").is_ok() && fams[qfam as usize].timestamp_valid_bits > 0 {
@@ -423,6 +424,11 @@ impl Gpu {
                 ("kqv_iq4xs", KQV_IQ4XS),
                 ("kqv_iq4xs_l64", KQV_IQ4XS_L64),
                 ("kqv_iq4xs_l128", KQV_IQ4XS_L128),
+                ("q8rows2s", Q8ROWS2S),
+                ("kqm8_32_q5k", KQM8_32_Q5K),
+                ("kqm8_64_q5k", KQM8_64_Q5K),
+                ("kqm8_32_iq4xs", KQM8_32_IQ4XS),
+                ("kqm8_64_iq4xs", KQM8_64_IQ4XS),
             ] {
                 g.add_pipeline(n, spv)?;
             }
@@ -527,21 +533,27 @@ impl Gpu {
         Ok(out)
     }
 
-    fn ensure_mm8(&mut self, words: usize) -> Result<(), String> {
-        if words <= self.mm8_cap && self.mm8_q != 0 {
-            return Ok(());
+    fn ensure_mm8(&mut self, words: usize, need_s: bool) -> Result<(), String> {
+        if words > self.mm8_cap || self.mm8_q == 0 {
+            let cap = words.next_power_of_two().max(4096);
+            let dn = (cap / 8).max(512);
+            let (q1, _) = self.buffer((cap * 4) as u64)?;
+            let (d1, _) = self.buffer((dn * 4) as u64)?;
+            let (q2, _) = self.buffer((cap * 4) as u64)?;
+            let (d2, _) = self.buffer((dn * 4) as u64)?;
+            self.mm8_q = q1;
+            self.mm8_d = d1;
+            self.mm8_q2 = q2;
+            self.mm8_d2 = d2;
+            self.mm8_cap = cap;
+            self.mm8_s_valid = false;
         }
-        let cap = words.next_power_of_two().max(4096);
-        let dn = (cap / 8).max(512);
-        let (q1, _) = self.buffer((cap * 4) as u64)?;
-        let (d1, _) = self.buffer((dn * 4) as u64)?;
-        let (q2, _) = self.buffer((cap * 4) as u64)?;
-        let (d2, _) = self.buffer((dn * 4) as u64)?;
-        self.mm8_q = q1;
-        self.mm8_d = d1;
-        self.mm8_q2 = q2;
-        self.mm8_d2 = d2;
-        self.mm8_cap = cap;
+        if need_s && self.mm8_s_cap < self.mm8_cap {
+            let dn = (self.mm8_cap / 8).max(512);
+            self.mm8_s = self.buffer((dn * 4) as u64)?.0;
+            self.mm8_s_cap = self.mm8_cap;
+            self.mm8_s_valid = false;
+        }
         Ok(())
     }
 
@@ -1483,6 +1495,55 @@ pub fn mm_kq(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usi
     true
 }
 
+pub fn mm_kq_tiled(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize) -> bool {
+    if !kq_native() || !g.dot8 || !crate::kq::is_native(w.kind)
+        || n <= 8 || x_stride % 4 != 0 || w.cols % 256 != 0
+    {
+        return false;
+    }
+    let words = n * (w.cols / 4);
+    if g.ensure_mm8(words, true).is_err() {
+        return false;
+    }
+    let nb = w.cols / 32;
+    let (q1, d1, q2, d2, s) = (g.mm8_q, g.mm8_d, g.mm8_q2, g.mm8_d2, g.mm8_s);
+    let use_cache = std::env::var("LMX_NOQ8C").is_err();
+    let hit = use_cache && g.mm8_s_valid && g.mm8_cache == Some((x, x_stride, w.cols, n));
+    if !hit {
+        let p = Push::new().addr(x).addr(q1).addr(d1).addr(q2).addr(d2).addr(s)
+            .u32(w.cols as u32).u32((n * nb) as u32).u32(x_stride as u32);
+        g.dispatch("q8rows2s", &p, (n * nb).div_ceil(64) as u32);
+        g.barrier();
+        if use_cache {
+            g.mm8_cache = Some((x, x_stride, w.cols, n));
+            g.mm8_s_valid = true;
+        }
+    }
+    let (pipe, tiles) = match (w.kind, n <= 32) {
+        ("mv_q5k", true) => ("kqm8_32_q5k", 32usize),
+        ("mv_q5k", false) => ("kqm8_64_q5k", 64usize),
+        ("mv_iq4xs", true) => ("kqm8_32_iq4xs", 32usize),
+        _ => ("kqm8_64_iq4xs", 64usize),
+    };
+    let row_bytes = (w.cols / 256) * crate::kq::block_bytes(crate::kq::format_id(w.kind));
+    let p = Push::new()
+        .addr(w.qs)
+        .addr(q1)
+        .addr(d1)
+        .addr(q2)
+        .addr(d2)
+        .addr(s)
+        .addr(y)
+        .u32(w.cols as u32)
+        .u32(w.rows as u32)
+        .u32(n as u32)
+        .u32(w.rows as u32)
+        .u32(row_bytes as u32);
+    g.tag_shape(pipe, w.rows, w.cols);
+    g.dispatch2(pipe, &p, w.rows.div_ceil(16) as u32, n.div_ceil(tiles) as u32);
+    true
+}
+
 pub fn mm_tiled(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize, y_stride: usize, accumulate: bool) {
     g.tag_shape("mm", w.rows, w.cols);
     let push = Push::new()
@@ -1525,10 +1586,13 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
         mm_tiled(g, w, x, y, n, x_stride, w.rows, false);
         return;
     }
-    if crate::kq::is_native(w.kind) && n <= 8 {
-        if mm_kq(g, w, x, y, n, x_stride, 0, w.rows, false, 1.0) {
-            return;
+    if crate::kq::is_native(w.kind) {
+        if n <= 8 {
+            mm_kq(g, w, x, y, n, x_stride, 0, w.rows, false, 1.0);
+        } else {
+            mm_kq_tiled(g, w, x, y, n, x_stride);
         }
+        return;
     }
     if n == 1 {
         mv(g, w, x, y, 0, w.rows, false, 1.0);
@@ -1552,7 +1616,7 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
         })
     {
         let words = n * (w.cols / 4);
-        if g.ensure_mm8(words).is_ok() {
+        if g.ensure_mm8(words, false).is_ok() {
             let nb = w.cols / 32;
             let (q1, d1, q2, d2) = (g.mm8_q, g.mm8_d, g.mm8_q2, g.mm8_d2);
             let use_cache = std::env::var("LMX_NOQ8C").is_err();
@@ -1564,6 +1628,7 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
                 if use_cache {
                     g.mm8_cache = Some((x, x_stride, w.cols, n));
                 }
+                g.mm8_s_valid = false;
             }
             let mode = std::env::var("LMX_MM8S").unwrap_or_default();
             let small = match mode.as_str() {
