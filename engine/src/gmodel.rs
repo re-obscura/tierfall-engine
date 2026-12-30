@@ -6,7 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub const NB: usize = 256;
-const DF_CK: u64 = 7;
+pub const DF_CK_DEFAULT: usize = 7;
+fn df_ck_parse(v: Option<&str>) -> usize {
+    v.and_then(|s| s.parse::<usize>().ok()).filter(|&n| (1..=DF_CK_DEFAULT).contains(&n)).unwrap_or(DF_CK_DEFAULT)
+}
+fn df_ck_from_env() -> usize {
+    df_ck_parse(std::env::var("LMX_DFCK").ok().as_deref())
+}
 const NBI: usize = 64;
 const PIPE_MIN: usize = 32;
 const ATTN_SPLIT: usize = 64;
@@ -124,6 +130,7 @@ pub struct GpuModel {
     dm: Dims,
     ho: Host,
     pub max_t: usize,
+    pub df_ck: usize,
     idx_nblk: usize,
     pub t_gpu: f64,
     pub t_experts: f64,
@@ -419,6 +426,7 @@ fn density_victim<F: Fn(usize, usize) -> bool>(
 
 impl GpuModel {
     pub fn load(cpu: Arc<Model>, gpu_index: usize, max_t: usize, vram_budget: u64, draft: bool) -> Result<GpuModel, String> {
+        let df_ck = df_ck_from_env();
         if cpu.cfg.gemma && std::env::var("LMX_GEMMA_GPU").is_err() {
             return Err("Gemma 4 runs on the CPU until its GPU path is fixed".into());
         }
@@ -875,7 +883,7 @@ impl GpuModel {
         let layer_class: Vec<usize> = layer_size.iter().map(|s| class_size.iter().position(|x| x == s).unwrap_or(0)).collect();
         let margin = std::env::var("LMX_MARGIN_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(if cfg!(target_os = "macos") { (vram_budget / 5 >> 20).clamp(1200, 2500) } else if cfg!(target_os = "linux") { 800 } else { 400 }) << 20;
         let dfl_plan = draft;
-        let mtp_extra = if mtp || dfl_plan { state_bytes.iter().map(|s| s.1).sum::<u64>() * if dfl_plan { DF_CK } else { 1 } + (8 * c.vocab * 4) as u64 } else { 0 } + if dfl_plan { 420u64 << 20 } else { 0 };
+        let mtp_extra = if mtp || dfl_plan { state_bytes.iter().map(|s| s.1).sum::<u64>() * if dfl_plan { df_ck as u64 } else { 1 } + (8 * c.vocab * 4) as u64 } else { 0 } + if dfl_plan { 420u64 << 20 } else { 0 };
         let free = vram_budget.saturating_sub(g.vram_used + margin + mtp_extra);
         let cap = std::env::var("LMX_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
         let n_attn = kc.iter().filter(|k| k.is_some()).count();
@@ -938,6 +946,7 @@ impl GpuModel {
             dm,
             ho,
             max_t,
+            df_ck,
             idx_nblk: nblk,
             t_gpu: 0.0,
             t_experts: 0.0,
@@ -1093,7 +1102,7 @@ impl GpuModel {
             gm.pick_turbo()?;
         }
         let dfl = draft;
-        let ck_slots = if dfl { DF_CK } else { 1 };
+        let ck_slots = if dfl { df_ck as u64 } else { 1 };
         if gm.mtp || dfl {
             let ksz = (4 * ihd * 4) as u64;
             let mut states: Vec<(B, u64)> = Vec::new();
@@ -2061,7 +2070,7 @@ impl GpuModel {
     }
 
     pub fn forward_verify(&mut self, sess: &mut GSession, toks: &[u32], argmax: bool) -> Result<Vec<f32>, String> {
-        if toks.len() > 1 + DF_CK as usize {
+        if toks.len() > 1 + self.df_ck {
             return Err("too many tokens to verify".into());
         }
         self.ck_t = 0;
@@ -4633,5 +4642,21 @@ mod kvc_tests {
         c.lookup(0, nblk, &[l0[0]], &gen, 4, 4);
         let invalids_after = c.tag[base..base + 4].iter().filter(|&&t| t == 0).count();
         assert_eq!(invalids_after, invalids_before - 1);
+    }
+}
+
+#[cfg(test)]
+mod df_ck_tests {
+    use super::*;
+
+    #[test]
+    fn lmx_dfck_parse_and_clamp() {
+        assert_eq!(df_ck_parse(None), 7);
+        assert_eq!(df_ck_parse(Some("0")), 7);
+        assert_eq!(df_ck_parse(Some("1")), 1);
+        assert_eq!(df_ck_parse(Some("5")), 5);
+        assert_eq!(df_ck_parse(Some("7")), 7);
+        assert_eq!(df_ck_parse(Some("8")), 7);
+        assert_eq!(df_ck_parse(Some("bogus")), 7);
     }
 }
