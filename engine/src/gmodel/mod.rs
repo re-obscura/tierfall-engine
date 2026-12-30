@@ -26,6 +26,7 @@ pub use cache::{warm_report_at, warm_report_begin, warm_report_end};
 pub use config::{expert_grid, expert_pipe, expert_pipe_for, expert_pipe_n, gpu_kind, moe_cb8, moe_cbk};
 use config::*;
 use cache::*;
+#[cfg(test)]
 use zs::*;
 
 pub const DF_CK_DEFAULT: usize = 7;

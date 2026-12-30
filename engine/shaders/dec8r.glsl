@@ -21,16 +21,17 @@ void cbk_load(U32 grid) {
 }
 #endif
 #ifdef CBH
-void cb8_header(U32 w, uint cols, uint row, uint k0, out float d, out uint h, out uint sc) {
+void cb8_header(U32 w, uint cols, uint row, uint k0, out float db, out uint h) {
     uint j = k0 >> 5;
     uint blk = row * ((cols >> 8) * 110u) + (j >> 3) * 110u;
     uint ib = j & 7u;
-    d = unpackHalf2x16(rh(w, blk)).x;
+    float d = unpackHalf2x16(rh(w, blk)).x;
     h = rb(w, blk + 66u + ib);
-    sc = rb(w, blk + 106u + ib / 2u);
+    uint sc = rb(w, blk + 106u + ib / 2u);
+    db = d * float(1u + 2u * ((ib & 1u) == 0u ? (sc & 15u) : (sc >> 4u)));
 }
 
-void dec8r_k8_h(U32 w, uint cols, uint row, uint k0, uint part, float d, uint h, uint sc, out float v[8]) {
+void dec8r_k8_h(U32 w, uint cols, uint row, uint k0, uint part, float db, uint h, out float v[8]) {
     uint j = k0 >> 5;
     uint blk = row * ((cols >> 8) * 110u) + (j >> 3) * 110u;
     uint ib = j & 7u;
@@ -38,7 +39,6 @@ void dec8r_k8_h(U32 w, uint cols, uint row, uint k0, uint part, float d, uint h,
     uint lo = cb8[rb(w, blk + 2u + 8u * ib + 2u * l) | ((h << (8u - 2u * l)) & 256u)];
     uint hi = cb8[rb(w, blk + 3u + 8u * ib + 2u * l) | ((h << (7u - 2u * l)) & 256u)];
     uint s = rb(w, blk + 74u + 4u * ib + l);
-    float db = d * float(1u + 2u * ((ib & 1u) == 0u ? (sc & 15u) : (sc >> 4u)));
     float g0 = db * float(lo & 0xFFu);
     float g1 = db * float((lo >> 8u) & 0xFFu);
     float g2 = db * float((lo >> 16u) & 0xFFu);
