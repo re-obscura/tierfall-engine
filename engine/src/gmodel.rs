@@ -352,6 +352,12 @@ struct Zs {
 }
 
 const ZS_DOOM: usize = 66;
+/// Zero-stall CPU experts are strictly opt-in: only an explicit `LMX_NOZS=0`
+/// (or `false`/`off`) enables the path; unset or `1` keeps the synchronous path.
+fn zs_requested() -> bool {
+    matches!(std::env::var("LMX_NOZS").map(|v| v.trim().to_ascii_lowercase()), Ok(v) if matches!(v.as_str(), "0" | "false" | "off"))
+}
+
 fn zs_cool() -> usize {
     static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *C.get_or_init(|| std::env::var("LMX_ZS_COOL").ok().and_then(|v| v.parse().ok()).unwrap_or(8).min(64))
@@ -1460,7 +1466,7 @@ impl GpuModel {
         let mtp_plan = mtp || dfl_plan;
         let ck_slots = if mtp_plan { ck_cap as u64 } else { 1 };
         let mtp_extra = if mtp_plan { state_bytes.iter().map(|s| s.1).sum::<u64>() * ck_slots + (8 * c.vocab * 4) as u64 } else { 0 } + if dfl_plan { 420u64 << 20 } else { 0 };
-        let zs_on = gpu_exp && !std::env::var("LMX_NOZS").map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")).unwrap_or(false);
+        let zs_on = gpu_exp && zs_requested();
         let zs_extra = if zs_on {
             let stride = (128 + 2 * dm.h + 63) & !63;
             let guard: u64 = if cfg!(windows) { 0 } else { state_bytes.iter().map(|s| s.1).sum() };
@@ -1679,7 +1685,7 @@ impl GpuModel {
         if gpu_exp && n > 0 {
             gm.pick_moe()?;
         }
-        if gpu_exp && n > 0 && !std::env::var("LMX_NOZS").map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")).unwrap_or(false) {
+        if gpu_exp && n > 0 && zs_requested() {
             let stride = (128 + 2 * dm.h + 63) & !63;
             let mail = gm.g.mailbox_buffer(((c.n_layer * ZT * stride + 64 + dm.pe) * 4) as u64)?;
             unsafe { std::ptr::write_bytes(mail.2, 0, (c.n_layer * ZT * stride + 64 + dm.pe) * 4) };

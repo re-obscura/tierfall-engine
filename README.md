@@ -45,7 +45,7 @@ Q8 KV pages reside permanently in system memory (`LMX_KV_HOST=1`). Dedicated Vul
 
 By default (`LMX_NOZS=1` in `run-api.sh`) every layer waits synchronously for its cold experts. With `LMX_NOZS=0 LMX_ZS_BAR=1`, the GPU records per-layer routing into a BAR mailbox, launches `wait2` polling, and keeps issuing later layers while a CPU service loop parses routes, runs AVX2 experts, and posts results back. `LMX_LATE_SHARE=0.2` defers a share of miss experts so they execute during otherwise idle CPU slots; hidden states `m` travel through a dedicated sysmem buffer (`zsm`), while flags, headers, and `y` stay in BAR. The path's VRAM footprint (guard snapshots, mail, late, zsm) is reserved before expert-slot planning, so the cache never falls into VRAM pressure.
 
-In local tests the path is deterministic across runs, matches the synchronous path at KL 1.8e-5–1.9e-4 with identical top-1, and recovers cleanly from forced `doom/redo` stress (201 redos, 0 errors). It remains env-gated and off by default. Measured warm-decode gain over the synchronous path: **+24% at 253K** (38.9 vs 31.4 tok/s), **+31% at 37.5K** (44.9 vs 34.3), **+35% at 12.7K** (60.2 vs 44.6).
+In local tests the path is deterministic across runs, matches the synchronous path at KL 1.8e-5–1.9e-4 with identical top-1, and recovers cleanly from forced `doom/redo` stress (201 redos, 0 errors). It remains strictly opt-in: `LMX_NOZS=0` is required, while unset or `1` keeps the synchronous path byte-identical. Measured warm-decode gain over the synchronous path: **+24% at 253K** (38.9 vs 31.4 tok/s), **+31% at 37.5K** (44.9 vs 34.3), **+35% at 12.7K** (60.2 vs 44.6).
 
 <p align="center">
   <img src="assets/zero-stall.svg" width="100%" alt="Tierfall — Zero-Stall CPU Experts" />
@@ -218,7 +218,7 @@ All environment variables keep the `LMX_` prefix for compatibility with existing
 | `LMX_DVOCAB` | target vocab | Drafter head rows (`248320` for full-vocab Qwen4) |
 | `LMX_PREFILL_SWAPS` | `4` | Expert-cache swaps per prefill token (`0.5` tuned for the 256K profile) |
 | `LMX_NOTURBO` | unset | `1` = do not load the Turbo drafter |
-| `LMX_NOZS` | `1` in `run-api.sh` | `1` = synchronous cold-expert path; `0` enables zero-stall CPU experts (use with `LMX_ZS_BAR=1`) |
+| `LMX_NOZS` | off (`1` in `run-api.sh`) | `0` = enable zero-stall CPU experts (use with `LMX_ZS_BAR=1`); unset or `1` = synchronous cold-expert path |
 | `LMX_ZS_BAR` | off | `1` = place zero-stall mailboxes in BAR (host-visible device-local memory) |
 | `LMX_LATE_SHARE` | `0.2` | Share of miss experts deferred to the ZS late queue while the GPU keeps running |
 | `LMX_LAG` | `3` | Layer lag for late-expert handoff |
