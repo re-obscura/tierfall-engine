@@ -240,6 +240,7 @@ static SIGN_K: [u64; 128] = {
     t
 };
 
+#[cfg(test)]
 static SIGN_R: [u64; 256] = {
     let mut t = [0u64; 256];
     let mut i = 0;
@@ -255,8 +256,24 @@ unsafe fn signs_k(ss: u32) -> __m256i {
     _mm256_set_epi64x(SIGN_K[((ss >> 21) & 127) as usize] as i64, SIGN_K[((ss >> 14) & 127) as usize] as i64, SIGN_K[((ss >> 7) & 127) as usize] as i64, SIGN_K[(ss & 127) as usize] as i64)
 }
 
+/// Sign bytes for a 32-bit sign word: bit j of `s` becomes byte j as 0x01/0xFF.
+/// Built from registers instead of four SIGN_R loads plus a four-way insert;
+/// byte g of `s` fans out to result bytes `8g..8g+7`, so bit j of the word ends
+/// up in byte j exactly like the table.
 #[inline(always)]
 unsafe fn signs_r(s: u32) -> __m256i {
+    let v = _mm256_shuffle_epi8(
+        _mm256_set1_epi32(s as i32),
+        _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3),
+    );
+    let a = _mm256_and_si256(v, _mm256_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128));
+    let c = _mm256_cmpeq_epi8(a, _mm256_setzero_si256());
+    let b = _mm256_andnot_si256(c, _mm256_set1_epi8(1));
+    _mm256_sub_epi8(_mm256_set1_epi8(1), _mm256_add_epi8(b, b))
+}
+
+#[cfg(test)]
+unsafe fn signs_r_tbl(s: u32) -> __m256i {
     _mm256_set_epi64x(SIGN_R[(s >> 24) as usize] as i64, SIGN_R[((s >> 16) & 255) as usize] as i64, SIGN_R[((s >> 8) & 255) as usize] as i64, SIGN_R[(s & 255) as usize] as i64)
 }
 
@@ -995,4 +1012,178 @@ unsafe fn dot_f32_avx2(row: &[u8], x: &[f32]) -> f32 {
         i += 1;
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const K_TYPES: [u32; 11] = [12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 29];
+
+    fn noise(n: usize, mut s: u32) -> Vec<u32> {
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                s >> 8
+            })
+            .collect()
+    }
+
+    fn floats(n: usize, s: u32) -> Vec<f32> {
+        noise(n, s).iter().map(|v| (v % 2001) as f32 * 0.001 - 1.0).collect()
+    }
+
+    /// Random bytes with the scale fields pinned to a finite 1.0, so the plain
+    /// decode never sees a NaN/inf f16 scale.
+    fn rows(ty: u32, blocks: usize, s: u32) -> Vec<u8> {
+        let bsz = crate::gguf::type_info(ty).unwrap().2 as usize;
+        let mut b: Vec<u8> = noise(blocks * bsz, s).iter().map(|v| *v as u8).collect();
+        for c in b.chunks_mut(bsz) {
+            if ty == 29 {
+                for (i, n) in [0x00u8, 0x00, 0xC0, 0x30].into_iter().enumerate() {
+                    c[49 + 2 * i] = c[49 + 2 * i] & 0x0F | n;
+                }
+            } else if matches!(ty, 12 | 13 | 14) {
+                c[..4].copy_from_slice(&[0x00, 0x3C, 0x00, 0x3C]);
+            } else {
+                c[..2].copy_from_slice(&0x3C00u16.to_le_bytes());
+            }
+        }
+        b
+    }
+
+    fn plain(ty: u32, b: &[u8], n: usize) -> Vec<f32> {
+        let mut out = vec![0f32; n];
+        quant::dequantize(ty, b, n, &mut out).unwrap();
+        out
+    }
+
+    fn want_of(w: &[f32], q: &Q8K) -> f32 {
+        (0..w.len()).map(|i| w[i] * q.d[i / 256] * q.q[i] as f32).sum()
+    }
+
+    /// Every k_path type against the plain dequantize dot, batched and alone.
+    #[test]
+    fn k_path_matches_the_plain_decode() {
+        if !has_avx2() {
+            eprintln!("no avx2, skipped");
+            return;
+        }
+        let n = 2048;
+        let xs: Vec<Vec<f32>> = (0..7).map(|t| floats(n, 100 + t)).collect();
+        let qs: Vec<Q8K> = xs.iter().map(|x| quantize_k(x)).collect();
+        let refs: Vec<&Q8K> = qs.iter().collect();
+        for ty in K_TYPES {
+            assert!(k_path(ty, n), "type {ty} has no fast kernel");
+            let row = rows(ty, n / 256, 7);
+            let w = plain(ty, &row, n);
+            let want: Vec<f32> = qs.iter().map(|q| want_of(&w, q)).collect();
+            let mut out = vec![0f32; 7];
+            dot_k_multi(ty, &row, &refs, &mut out);
+            for (t, a) in out.iter().enumerate() {
+                let b = want[t];
+                assert!((a - b).abs() < 1e-2 * (1.0 + b.abs()), "type {ty}, vector {t}: {a} instead of {b}");
+                let s = dot_k(ty, &row, &qs[t]);
+                assert!((s - b).abs() < 1e-2 * (1.0 + b.abs()), "type {ty}, scalar {t}: {s} instead of {b}");
+            }
+        }
+    }
+
+    /// Batched N-token kernels must produce the exact same bits as N=1 calls:
+    /// each token accumulates in the same order regardless of the batch size.
+    #[test]
+    fn k_batch_is_bit_identical_to_scalar() {
+        if !has_avx2() {
+            return;
+        }
+        let n = 2048;
+        let xs: Vec<Vec<f32>> = (0..8).map(|t| floats(n, 200 + t)).collect();
+        let qs: Vec<Q8K> = xs.iter().map(|x| quantize_k(x)).collect();
+        for ty in K_TYPES {
+            let row = rows(ty, n / 256, 11);
+            let refs: Vec<f32> = qs.iter().map(|q| dot_k(ty, &row, q)).collect();
+            let all: Vec<&Q8K> = qs.iter().collect();
+            for count in [1usize, 2, 3, 4, 5, 7, 8] {
+                let mut out = vec![0f32; count];
+                dot_k_multi(ty, &row, &all[..count], &mut out);
+                for (t, a) in out.iter().enumerate() {
+                    assert_eq!(a.to_bits(), refs[t].to_bits(), "type {ty}, n={count}, vector {t}");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+    unsafe fn signs_same(s: u32) -> bool {
+        let a: [u64; 4] = std::mem::transmute(signs_r(s));
+        let b: [u64; 4] = std::mem::transmute(signs_r_tbl(s));
+        a == b
+    }
+
+    /// The register-built sign expansion must be byte-for-byte the SIGN_R table.
+    #[test]
+    fn signs_r_matches_the_table() {
+        if !has_avx2() {
+            return;
+        }
+        let mut s = 0x1234_5678u32;
+        for _ in 0..4096 {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            assert!(unsafe { signs_same(s) }, "signs diverge at {s:#010x}");
+        }
+        for s in [0u32, u32::MAX, 0x0101_0101, 0x8000_0000, 0xFFFF_FF00, 0xAAAA_5555] {
+            assert!(unsafe { signs_same(s) }, "signs diverge at {s:#010x}");
+        }
+    }
+
+    fn bench_ns<T, F: FnMut() -> T>(reps: usize, mut f: F) -> f64 {
+        for _ in 0..reps / 4 {
+            f();
+        }
+        let t = std::time::Instant::now();
+        for _ in 0..reps {
+            f();
+        }
+        t.elapsed().as_secs_f64() * 1e9 / reps as f64
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+    unsafe fn signs_sum(samples: &[u32], reg: bool) -> __m256i {
+        let mut acc = _mm256_setzero_si256();
+        for &s in samples {
+            acc = _mm256_or_si256(acc, if reg { signs_r(s) } else { signs_r_tbl(s) });
+        }
+        acc
+    }
+
+    /// Throughput of every k_path kernel per row (N=1 and N=8) plus the A/B
+    /// of the sign expansion. Run with `--nocapture`.
+    #[test]
+    fn bench_k_kernels() {
+        if !has_avx2() {
+            return;
+        }
+        let n = 2048;
+        let xs: Vec<Vec<f32>> = (0..8).map(|t| floats(n, 400 + t)).collect();
+        let qs: Vec<Q8K> = xs.iter().map(|x| quantize_k(x)).collect();
+        let refs: [&Q8K; 8] = std::array::from_fn(|i| &qs[i]);
+        eprintln!("type    N=1 ns/row   N=8 ns/token");
+        for ty in K_TYPES {
+            let row = rows(ty, n / 256, 17);
+            let one = bench_ns(4000, || std::hint::black_box(dot_k(ty, &row, &qs[0])));
+            let mut out = [0f32; 8];
+            let eight = bench_ns(2000, || {
+                dot_k_multi(ty, &row, &refs, &mut out);
+                std::hint::black_box(out)
+            }) / 8.0;
+            eprintln!("{ty:>4}  {one:10.1}   {eight:10.1}");
+        }
+        // Sign expansion: table lookups vs register build.
+        let samples: Vec<u32> = noise(2048, 99).into_iter().map(|v| v as u32).collect();
+        let tbl = bench_ns(200, || std::hint::black_box(unsafe { signs_sum(&samples, false) }));
+        let reg = bench_ns(200, || std::hint::black_box(unsafe { signs_sum(&samples, true) }));
+        eprintln!("signs_r: table {tbl:.1} ns / 2048 words, register {reg:.1} ns");
+    }
 }
