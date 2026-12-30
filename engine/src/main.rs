@@ -1097,18 +1097,25 @@ fn bench_experts(path: &str) -> Result<(), String> {
             std::hint::black_box(model.expert_bytes(l, e).iter().map(|b| b.iter().step_by(4096).fold(0u8, |a, x| a ^ x)).fold(0u8, |a, x| a ^ x));
         }
     }
+    let verify = std::env::var("LMX_EXPHASH").is_ok();
     for k in [1usize, 2, 4, 8, 1, 2] {
         let reps = 800 / k;
+        let mut hash = 0xcbf29ce484222325u64;
         let t0 = std::time::Instant::now();
         for _ in 0..reps {
             let l = next(nl);
             let idx: Vec<usize> = (0..k).map(|_| next(c.n_expert)).collect();
             let w = vec![1.0 / k as f32; k];
-            let _ = model.experts_weighted(l, &m, &idx, &w);
+            let y = model.experts_weighted(l, &m, &idx, &w);
+            if verify {
+                for &v in &y {
+                    hash = (hash ^ v.to_bits() as u64).wrapping_mul(0x100000001b3);
+                }
+            }
         }
         let dt = t0.elapsed().as_secs_f64();
         let gb = (reps * k * bytes) as f64 / 1e9;
-        eprintln!("{k} experts per call: {:.3} ms per call, {:.1} GB/s ({} threads)", dt * 1e3 / reps as f64, gb / dt, threads);
+        eprintln!("{k} experts per call: {:.3} ms per call, {:.1} GB/s ({} threads){}", dt * 1e3 / reps as f64, gb / dt, threads, if verify { format!(" hash {hash:016x}") } else { String::new() });
     }
     Ok(())
 }
