@@ -2242,6 +2242,14 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         crate::telemetry::prefill_progress(ids.len());
     }
     let ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
+    if let Some(st) = gpu_guard.as_mut() {
+        if std::env::var("LMX_PROF").is_ok() {
+            if let Some(r) = st.model.g.prof_report() {
+                ipc::log("info", format!("prefill profile:\n{r}"));
+            }
+        }
+        st.model.reset_timers();
+    }
     let stops: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|return|>", "<|call|>", "<|user|>", "<|observation|>", "<turn|>"].iter().filter_map(|t| tok.special(t)).chain(Some(tok.eos)).collect();
     if let Some(st) = gpu_guard.as_mut() {
         st.pool.set_stops(&stops);

@@ -2857,6 +2857,19 @@ impl GpuModel {
         Ok(picks.len())
     }
 
+    /// Reset per-request timing counters (called between prefill and decode).
+    pub fn reset_timers(&mut self) {
+        self.t_gpu = 0.0;
+        self.t_experts = 0.0;
+        self.t_host = 0.0;
+        self.t_fwd = 0.0;
+        self.t_maint = 0.0;
+        self.slow_calls = 0;
+        self.t_slow = 0.0;
+        self.g.t_submit = 0.0;
+        self.g.t_fence = 0.0;
+    }
+
     pub fn take_stats(&mut self, tokens: usize) -> String {
         let n = tokens.max(1) as f64;
         let s = format!(
