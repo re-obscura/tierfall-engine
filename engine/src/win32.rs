@@ -574,3 +574,5 @@ pub fn lock_file(path: &std::path::Path) -> Option<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     std::fs::OpenOptions::new().create(true).truncate(false).write(true).share_mode(0).open(path).ok()
 }
+
+pub fn install_oom_guard() {}

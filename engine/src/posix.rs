@@ -694,9 +694,90 @@ pub fn lock_file(path: &std::path::Path) -> Option<std::fs::File> {
     (unsafe { flock(f.as_raw_fd(), 6) } == 0).then_some(f)
 }
 
+#[cfg(target_os = "linux")]
+pub fn parse_mem_kb(text: &str, key: &str) -> Option<u64> {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(key) {
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn install_oom_guard() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // Make this process the kernel OOM-killer's first target so the desktop,
+        // editor, or system services are never killed instead of the model.
+        let _ = std::fs::write("/proc/self/oom_score_adj", "1000\n");
+        let enabled = std::env::var("LMX_MEM_GUARD")
+            .map(|v| !matches!(v.as_str(), "0" | "false" | "off" | "no"))
+            .unwrap_or(true);
+        if !enabled {
+            return;
+        }
+        let min_avail_kb = std::env::var("LMX_MEM_GUARD_MIN_AVAIL_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(2048)
+            .saturating_mul(1024);
+        let max_proc_kb = std::env::var("LMX_MEM_GUARD_MAX_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(24576)
+            .saturating_mul(1024);
+        let _ = std::thread::Builder::new().name("tierfall-mem-guard".into()).spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+                if let Some(avail_kb) = parse_mem_kb(&meminfo, "MemAvailable:") {
+                    if avail_kb < min_avail_kb {
+                        eprintln!(
+                            "[mem-guard] aborting model process: MemAvailable={} MiB < safety floor {} MiB",
+                            avail_kb / 1024,
+                            min_avail_kb / 1024
+                        );
+                        std::process::exit(137);
+                    }
+                }
+            }
+            if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+                let rss_kb = parse_mem_kb(&status, "VmRSS:").unwrap_or(0);
+                let swap_kb = parse_mem_kb(&status, "VmSwap:").unwrap_or(0);
+                let proc_kb = rss_kb.saturating_add(swap_kb);
+                if proc_kb > max_proc_kb {
+                    eprintln!(
+                        "[mem-guard] aborting model process: RSS+Swap={} MiB > cap {} MiB (RSS={} MiB, Swap={} MiB)",
+                        proc_kb / 1024,
+                        max_proc_kb / 1024,
+                        rss_kb / 1024,
+                        swap_kb / 1024
+                    );
+                    std::process::exit(137);
+                }
+            }
+        });
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn install_oom_guard() {}
+
 #[cfg(test)]
 mod tests {
     use super::{aligned_range, madvise_pageout, madvise_random, page};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_mem_kb_reads_meminfo_and_status() {
+        let meminfo = "MemTotal:       31962812 kB\nMemAvailable:   18756032 kB\n";
+        let status = "Name:\ttierfall-engine\nVmRSS:\t 123456 kB\nVmSwap:\t   4096 kB\n";
+        assert_eq!(super::parse_mem_kb(meminfo, "MemAvailable:"), Some(18756032));
+        assert_eq!(super::parse_mem_kb(status, "VmRSS:"), Some(123456));
+        assert_eq!(super::parse_mem_kb(status, "VmSwap:"), Some(4096));
+        assert_eq!(super::parse_mem_kb(status, "Missing:"), None);
+    }
 
     #[test]
     fn aligned_range_rounds_start_down() {
