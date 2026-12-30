@@ -125,6 +125,7 @@ pub struct Config {
 
 pub struct Model {
     _maps: Vec<MappedFile>,
+    _ple: Vec<bool>,
     _owned: Vec<Vec<u8>>,
     pub cfg: Config,
     t: HashMap<String, W>,
@@ -238,16 +239,8 @@ impl Model {
                 }
             }
         }
-        // Dense tensors have been read once (plain fusion above); mark all mapped
-        // shards for random access so expert/PLE row lookups do not trigger readahead.
-        #[cfg(not(windows))]
-        for (m, is_ple) in maps.iter().zip(ple_shards.iter()) {
-            let b = m.bytes();
-            let _ = crate::os::madvise_random(b.as_ptr(), b.len());
-            if *is_ple {
-                let _ = m.fadvise_random();
-            }
-        }
+        // MADV_RANDOM / POSIX_FADV_RANDOM are deferred until the dense weights
+        // have been uploaded sequentially (see Model::mark_random).
         let a = arch.as_str();
         let n_blocks = meta_u(meta, a, "block_count")?.saturating_sub(meta_u(meta, a, "nextn_predict_layers").unwrap_or(0));
         let extra: Vec<String> = t.keys().filter(|k| k.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|n| n.parse::<usize>().ok()).map(|n| n >= n_blocks).unwrap_or(false)).cloned().collect();
@@ -377,7 +370,7 @@ impl Model {
             softcap: meta.get(&format!("{a}.final_logit_softcapping")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
             embed_scale: if a == "gemma4" { bf16_round((hidden as f32).sqrt()) } else { 1.0 },
         };
-        Ok(Model { _maps: maps, _owned: owned, cfg, t, threads: threads.max(1), exp_bias, router_bias, router_scale, exp_scale })
+        Ok(Model { _maps: maps, _ple: ple_shards, _owned: owned, cfg, t, threads: threads.max(1), exp_bias, router_bias, router_scale, exp_scale })
     }
 
     pub fn attach(&mut self, path: &Path) -> Result<usize, String> {
@@ -403,12 +396,7 @@ impl Model {
             self.t.insert(ti.name.clone(), W { ptr, ty: ti.ggml_type, cols, rows, row_bytes, grp: 0, gstride: 0 });
             added += 1;
         }
-        #[cfg(not(windows))]
-        {
-            let b = map.bytes();
-            let _ = crate::os::madvise_random(b.as_ptr(), b.len());
-            let _ = map.fadvise_random();
-        }
+        self._ple.push(false);
         self._maps.push(map);
         Ok(added)
     }
@@ -419,6 +407,20 @@ impl Model {
 
     pub fn weights(&self) -> impl Iterator<Item = (&String, &W)> {
         self.t.iter()
+    }
+
+    /// Mark all weight mmaps for random access (experts/PLE row lookups). Call
+    /// only after dense weights have been uploaded from the mappings: MADV_RANDOM
+    /// disables readahead and would slow sequential loading substantially.
+    pub fn mark_random(&self) {
+        #[cfg(not(windows))]
+        for (m, is_ple) in self._maps.iter().zip(self._ple.iter()) {
+            let b = m.bytes();
+            let _ = crate::os::madvise_random(b.as_ptr(), b.len());
+            if *is_ple {
+                let _ = m.fadvise_random();
+            }
+        }
     }
 
     pub fn release_mapped(&self, w: &W) {

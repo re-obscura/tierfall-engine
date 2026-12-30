@@ -677,6 +677,7 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
                             }
                             let (slots_used, slots_total) = g.cached_experts();
                             crate::telemetry::set_engine(id, used.as_deref(), context, active, &g.g.name, g.g.vram_used, budget, slots_used, slots_total);
+                            model.mark_random();
                             break Some(GpuState { fit: Fit::new(), model: g, live: None, snap: None, base: None, trail: None, stop: None });
                         }
                         Err(e) if retry && e.contains("allocat") => {
