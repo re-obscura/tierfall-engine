@@ -13,6 +13,34 @@ fn df_ck_parse(v: Option<&str>) -> usize {
 fn df_ck_from_env() -> usize {
     df_ck_parse(std::env::var("LMX_DFCK").ok().as_deref())
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DnbMode {
+    Off,
+    Auto,
+    Fixed(usize),
+}
+impl DnbMode {
+    fn nb_run(self, block: usize, df_ck: usize) -> usize {
+        match self {
+            DnbMode::Off => block,
+            DnbMode::Auto => block.min(df_ck + 1).max(2),
+            DnbMode::Fixed(n) => block.min(n).max(2),
+        }
+    }
+}
+fn dnb_parse(v: Option<&str>) -> DnbMode {
+    match v.map(str::trim) {
+        None | Some("") | Some("0") | Some("off") => DnbMode::Off,
+        Some("auto") | Some("1") => DnbMode::Auto,
+        Some(s) => match s.parse::<usize>() {
+            Ok(n) if n >= 2 => DnbMode::Fixed(n),
+            _ => DnbMode::Off,
+        },
+    }
+}
+fn dnb_from_env() -> DnbMode {
+    dnb_parse(std::env::var("LMX_DNB").ok().as_deref())
+}
 const NBI: usize = 64;
 const PIPE_MIN: usize = 32;
 const ATTN_SPLIT: usize = 64;
@@ -131,6 +159,7 @@ pub struct GpuModel {
     ho: Host,
     pub max_t: usize,
     pub df_ck: usize,
+    dnb: DnbMode,
     idx_nblk: usize,
     pub t_gpu: f64,
     pub t_experts: f64,
@@ -551,6 +580,7 @@ fn density_victim<F: Fn(usize, usize) -> bool>(
 impl GpuModel {
     pub fn load(cpu: Arc<Model>, gpu_index: usize, max_t: usize, vram_budget: u64, draft: bool) -> Result<GpuModel, String> {
         let df_ck = df_ck_from_env();
+        let dnb = dnb_from_env();
         if cpu.cfg.gemma && std::env::var("LMX_GEMMA_GPU").is_err() {
             return Err("Gemma 4 runs on the CPU until its GPU path is fixed".into());
         }
@@ -1075,6 +1105,7 @@ impl GpuModel {
             ho,
             max_t,
             df_ck,
+            dnb,
             idx_nblk: nblk,
             t_gpu: 0.0,
             t_experts: 0.0,
@@ -4020,7 +4051,8 @@ impl GpuModel {
     pub fn draft_cands(&mut self, anchor: u32, pos: usize) -> Result<(Vec<Vec<(u32, f32)>>, Vec<f32>), String> {
         let cpu = Arc::clone(&self.cpu);
         let d = self.drafter.as_ref().ok_or("no drafter attached")?;
-        let (h, nh, nkv, hd, nl, eps, nb, mask, rank, topk, window, dv) = (d.cfg.hidden, d.cfg.nh, d.cfg.nkv, d.cfg.hd, d.cfg.layers, d.cfg.eps, d.cfg.block, d.cfg.mask, d.cfg.rank, d.cfg.topk, d.cfg.window, d.dv);
+        let (h, nh, nkv, hd, nl, eps, block, mask, rank, topk, window, dv) = (d.cfg.hidden, d.cfg.nh, d.cfg.nkv, d.cfg.hd, d.cfg.layers, d.cfg.eps, d.cfg.block, d.cfg.mask, d.cfg.rank, d.cfg.topk, d.cfg.window, d.dv);
+        let nb_run = self.dnb.nb_run(block, self.df_ck);
         let b = |k: &str| d.s[k].a;
         let (x, res, hn, hc, proj, q, qn, k, v, att, o, gate, up, act, hout, hf, logits, hp, kn) = (b("x"), b("res"), b("hn"), b("hc"), b("proj"), b("q"), b("qn"), b("k"), b("v"), b("att"), b("o"), b("gate"), b("up"), b("act"), b("hout"), b("hf"), b("logits"), b("hp"), b("kn"));
         let (xb, logits_b, hp_b) = (d.s["x"].b, d.s["logits"].b, d.s["hp"].b);
@@ -4033,88 +4065,88 @@ impl GpuModel {
             None => cpu.embed(mask),
         };
         let (conv, sel) = (d.conv, d.sel);
-        for _ in 1..nb {
+        for _ in 1..nb_run {
             emb.extend_from_slice(&me);
         }
         unsafe { std::ptr::copy_nonoverlapping(emb.as_ptr(), hostp as *mut f32, emb.len()) };
         self.g.copy(hostb, 0, xb, 0, (emb.len() * 4) as u64);
-        self.put_rope(pos, nb);
+        self.put_rope(pos, nb_run);
         for i in 0..nl {
             let pre = format!("layers.{i}.");
             if i == 0 {
-                self.ew(x, x, x, res, nb * h, 6, 1, 1.0);
+                self.ew(x, x, x, res, nb_run * h, 6, 1, 1.0);
             } else {
-                self.ew(hout, hout, hout, res, nb * h, 4, 1, 1.0);
+                self.ew(hout, hout, hout, res, nb_run * h, 4, 1, 1.0);
             }
-            self.rmsv(res, vv[&format!("{pre}input_layernorm.weight")], h, hn, nb * h, h, eps);
+            self.rmsv(res, vv[&format!("{pre}input_layernorm.weight")], h, hn, nb_run * h, h, eps);
             let ain = if conv {
-                self.dmm(&format!("{pre}attention_conv.kernel_projection.weight"), hn, proj, nb);
+                self.dmm(&format!("{pre}attention_conv.kernel_projection.weight"), hn, proj, nb_run);
                 self.g.barrier();
-                self.dconv(hn, proj, vv[&format!("{pre}attention_conv.base_kernel")], hc, nb, 0);
+                self.dconv(hn, proj, vv[&format!("{pre}attention_conv.base_kernel")], hc, nb_run, 0);
                 hc
             } else {
                 hn
             };
-            self.dmm(&format!("{pre}self_attn.q_proj.weight"), ain, q, nb);
-            self.dmm(&format!("{pre}self_attn.k_proj.weight"), ain, k, nb);
-            self.dmm(&format!("{pre}self_attn.v_proj.weight"), ain, v, nb);
+            self.dmm(&format!("{pre}self_attn.q_proj.weight"), ain, q, nb_run);
+            self.dmm(&format!("{pre}self_attn.k_proj.weight"), ain, k, nb_run);
+            self.dmm(&format!("{pre}self_attn.v_proj.weight"), ain, v, nb_run);
             self.g.barrier();
-            self.rmsv(q, vv[&format!("{pre}self_attn.q_norm.weight")], hd, qn, nb * nh * hd, hd, eps);
-            self.rmsv(k, vv[&format!("{pre}self_attn.k_norm.weight")], hd, kn, nb * nkv * hd, hd, eps);
-            self.drope(qn, qn, qn, qn, nh, pos, nb, false, nh * hd);
-            self.drope(kn, v, rk[i], rv[i], nkv, pos, nb, true, nkv * hd);
+            self.rmsv(q, vv[&format!("{pre}self_attn.q_norm.weight")], hd, qn, nb_run * nh * hd, hd, eps);
+            self.rmsv(k, vv[&format!("{pre}self_attn.k_norm.weight")], hd, kn, nb_run * nkv * hd, hd, eps);
+            self.drope(qn, qn, qn, qn, nh, pos, nb_run, false, nh * hd);
+            self.drope(kn, v, rk[i], rv[i], nkv, pos, nb_run, true, nkv * hd);
             let split = self.dsplit;
-            self.draft_attn([qn, rk[i], rv[i], att], pos, nb, [nh, nkv, hd, window], split);
+            self.draft_attn([qn, rk[i], rv[i], att], pos, nb_run, [nh, nkv, hd, window], split);
             self.g.barrier();
-            self.dmm(&format!("{pre}self_attn.o_proj.weight"), att, o, nb);
+            self.dmm(&format!("{pre}self_attn.o_proj.weight"), att, o, nb_run);
             self.g.barrier();
             if conv {
-                self.dconv(o, proj, vv[&format!("{pre}attention_conv.base_kernel")], hc, nb, 1);
-                self.ew(hc, hc, hc, res, nb * h, 4, 1, 1.0);
+                self.dconv(o, proj, vv[&format!("{pre}attention_conv.base_kernel")], hc, nb_run, 1);
+                self.ew(hc, hc, hc, res, nb_run * h, 4, 1, 1.0);
             } else {
-                self.ew(o, o, o, res, nb * h, 4, 1, 1.0);
+                self.ew(o, o, o, res, nb_run * h, 4, 1, 1.0);
             }
-            self.rmsv(res, vv[&format!("{pre}post_attention_layernorm.weight")], h, hn, nb * h, h, eps);
+            self.rmsv(res, vv[&format!("{pre}post_attention_layernorm.weight")], h, hn, nb_run * h, h, eps);
             let min = if conv {
-                self.dmm(&format!("{pre}mlp_conv.kernel_projection.weight"), hn, proj, nb);
+                self.dmm(&format!("{pre}mlp_conv.kernel_projection.weight"), hn, proj, nb_run);
                 self.g.barrier();
-                self.dconv(hn, proj, vv[&format!("{pre}mlp_conv.base_kernel")], hc, nb, 0);
+                self.dconv(hn, proj, vv[&format!("{pre}mlp_conv.base_kernel")], hc, nb_run, 0);
                 hc
             } else {
                 hn
             };
-            self.dmm(&format!("{pre}mlp.gate_proj.weight"), min, gate, nb);
-            self.dmm(&format!("{pre}mlp.up_proj.weight"), min, up, nb);
+            self.dmm(&format!("{pre}mlp.gate_proj.weight"), min, gate, nb_run);
+            self.dmm(&format!("{pre}mlp.up_proj.weight"), min, up, nb_run);
             self.g.barrier();
             let ffn = self.drafter.as_ref().unwrap().cfg.ff;
-            self.ew(gate, up, up, act, nb * ffn, 3, 1, 1.0);
+            self.ew(gate, up, up, act, nb_run * ffn, 3, 1, 1.0);
             if conv {
-                self.dmm(&format!("{pre}mlp.down_proj.weight"), act, o, nb);
+                self.dmm(&format!("{pre}mlp.down_proj.weight"), act, o, nb_run);
                 self.g.barrier();
-                self.dconv(o, proj, vv[&format!("{pre}mlp_conv.base_kernel")], hout, nb, 1);
+                self.dconv(o, proj, vv[&format!("{pre}mlp_conv.base_kernel")], hout, nb_run, 1);
             } else {
-                self.dmm(&format!("{pre}mlp.down_proj.weight"), act, hout, nb);
+                self.dmm(&format!("{pre}mlp.down_proj.weight"), act, hout, nb_run);
                 self.g.barrier();
             }
         }
-        self.ew(hout, hout, hout, res, nb * h, 4, 1, 1.0);
-        self.rmsv(res, vv["norm.weight"], h, hf, nb * h, h, eps);
+        self.ew(hout, hout, hout, res, nb_run * h, 4, 1, 1.0);
+        self.rmsv(res, vv["norm.weight"], h, hf, nb_run * h, h, eps);
         let head = GpuWeight { rows: dv, ..self.w["output.weight"] };
-        gpu::mm(&mut self.g, &head, hf + (h * 4) as u64, logits, nb - 1, h);
+        gpu::mm(&mut self.g, &head, hf + (h * 4) as u64, logits, nb_run - 1, h);
         let rank = if sel { rank } else { 0 };
         if sel {
-            self.dmm("candidate_selector.hidden_projection.weight", hf + (h * 4) as u64, hp, nb - 1);
+            self.dmm("candidate_selector.hidden_projection.weight", hf + (h * 4) as u64, hp, nb_run - 1);
         }
         self.g.barrier();
-        self.g.copy(logits_b, 0, rbb, 0, ((nb - 1) * dv * 4) as u64);
+        self.g.copy(logits_b, 0, rbb, 0, ((nb_run - 1) * dv * 4) as u64);
         if sel {
-            self.g.copy(hp_b, 0, rbb, ((nb - 1) * dv * 4) as u64, ((nb - 1) * rank * 4) as u64);
+            self.g.copy(hp_b, 0, rbb, ((nb_run - 1) * dv * 4) as u64, ((nb_run - 1) * rank * 4) as u64);
         }
         self.g.submit_wait()?;
-        let lg = unsafe { std::slice::from_raw_parts(rbp as *const f32, (nb - 1) * dv) };
-        let hpv = unsafe { std::slice::from_raw_parts((rbp as *const f32).add((nb - 1) * dv), (nb - 1) * rank) }.to_vec();
-        let mut cands = Vec::with_capacity(nb - 1);
-        for e in 0..nb - 1 {
+        let lg = unsafe { std::slice::from_raw_parts(rbp as *const f32, (nb_run - 1) * dv) };
+        let hpv = unsafe { std::slice::from_raw_parts((rbp as *const f32).add((nb_run - 1) * dv), (nb_run - 1) * rank) }.to_vec();
+        let mut cands = Vec::with_capacity(nb_run - 1);
+        for e in 0..nb_run - 1 {
             let row = &lg[e * dv..(e + 1) * dv];
             cands.push(crate::model::top_of(row, topk));
         }
@@ -4913,6 +4945,27 @@ mod df_ck_tests {
         assert_eq!(df_ck_parse(Some("7")), 7);
         assert_eq!(df_ck_parse(Some("8")), 7);
         assert_eq!(df_ck_parse(Some("bogus")), 7);
+    }
+
+    #[test]
+    fn lmx_dnb_parse_and_clamp() {
+        assert_eq!(dnb_parse(None), DnbMode::Off);
+        assert_eq!(dnb_parse(Some("0")), DnbMode::Off);
+        assert_eq!(dnb_parse(Some("off")), DnbMode::Off);
+        assert_eq!(dnb_parse(Some("auto")), DnbMode::Auto);
+        assert_eq!(dnb_parse(Some("1")), DnbMode::Auto);
+        assert_eq!(dnb_parse(Some("2")), DnbMode::Fixed(2));
+        assert_eq!(dnb_parse(Some("5")), DnbMode::Fixed(5));
+        assert_eq!(dnb_parse(Some("8")), DnbMode::Fixed(8));
+        assert_eq!(dnb_parse(Some("bogus")), DnbMode::Off);
+        assert_eq!(DnbMode::Off.nb_run(8, 7), 8);
+        assert_eq!(DnbMode::Auto.nb_run(8, 7), 8);
+        assert_eq!(DnbMode::Auto.nb_run(8, 4), 5);
+        assert_eq!(DnbMode::Auto.nb_run(8, 2), 3);
+        assert_eq!(DnbMode::Auto.nb_run(8, 1), 2);
+        assert_eq!(DnbMode::Fixed(4).nb_run(8, 7), 4);
+        assert_eq!(DnbMode::Fixed(9).nb_run(8, 7), 8);
+        assert_eq!(DnbMode::Fixed(1).nb_run(8, 7), 2);
     }
 }
 
