@@ -294,14 +294,15 @@ unsafe fn two_scales(lo: i16, hi: i16) -> __m256i {
 
 macro_rules! iq_dot {
     ($name:ident, $bsz:expr, $dmul:expr, |$b:ident, $ib:ident| $decode:block) => {
-        #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+        #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma,f16c"))]
         unsafe fn $name<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
             let nsb = row.len() / $bsz;
             let mut acc = [_mm256_setzero_ps(); N];
             let p = row.as_ptr();
             for sb in 0..nsb {
                 let $b = p.add(sb * $bsz);
-                let d = quant::f16_to_f32(rd16p($b)) * $dmul;
+                _mm_prefetch($b.add(512) as *const i8, _MM_HINT_T0);
+                let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(rd16p($b) as i32))) * $dmul;
                 let mut sumi = [_mm256_setzero_si256(); N];
                 for $ib in 0..8usize {
                     let (w, sg, sc): (__m256i, __m256i, __m256i) = $decode;
@@ -476,7 +477,9 @@ unsafe fn dot_iq1m_n<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
     let xd: [*const f32; N] = std::array::from_fn(|t| qx[t].d.as_ptr());
     let mut acc = [_mm256_setzero_ps(); N];
     for (sb, b) in row.chunks_exact(56).enumerate() {
-        let d = 0.125 * quant::iq1m_scale(b);
+        _mm_prefetch(b.as_ptr().add(512) as *const i8, _MM_HINT_T0);
+        let hs = (0..4).fold(0u32, |v, i| v | ((b[49 + 2 * i] >> 4) as u32) << (4 * i));
+        let d = 0.125 * _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(hs as i32)));
         let mut sumi = [_mm256_setzero_si256(); N];
         for ib in 0..8 {
             let at = |l: usize| g[b[4 * ib + l] as usize | ((b[32 + 2 * ib + l / 2] >> (4 * (l % 2))) as usize & 15) << 8] as i64;
@@ -613,6 +616,7 @@ unsafe fn dot_q5k_q8k_n<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
     let mut sarr = [0i16; 8];
     for sb in 0..nsb {
         let b = p.add(sb * 176);
+        _mm_prefetch(b.add(512) as *const i8, _MM_HINT_T0);
         let dd = _mm_cvtph_ps(_mm_cvtsi32_si128(rd32(b) as i32));
         let d = _mm_cvtss_f32(dd);
         let dmin = _mm_cvtss_f32(_mm_shuffle_ps(dd, dd, 1));
@@ -670,7 +674,8 @@ unsafe fn dot_q6k_q8k_n<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
     let p = row.as_ptr();
     for sb in 0..nsb {
         let b = p.add(sb * 210);
-        let d = quant::f16_to_f32(u16::from_le_bytes([*b.add(208), *b.add(209)]));
+        _mm_prefetch(b.add(512) as *const i8, _MM_HINT_T0);
+        let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(rd16p(b.add(208)) as i32)));
         let sc = b.add(192) as *const i8;
         let mut sumi = [_mm256_setzero_si256(); N];
         for hs in 0..2 {
@@ -716,6 +721,7 @@ unsafe fn dot_q4k_q8k_n<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
     let mut sarr = [0i16; 8];
     for sb in 0..nsb {
         let b = p.add(sb * 144);
+        _mm_prefetch(b.add(512) as *const i8, _MM_HINT_T0);
         let dd = _mm_cvtph_ps(_mm_cvtsi32_si128(rd32(b) as i32));
         let d = _mm_cvtss_f32(dd);
         let dmin = _mm_cvtss_f32(_mm_shuffle_ps(dd, dd, 1));
