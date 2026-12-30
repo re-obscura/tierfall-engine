@@ -37,13 +37,12 @@ void main() {
             KVP sv = kv_page(p.vc, kpos, p.pt);
             uint src0 = (kpos % p.pt) * rw;
             uint dst0 = s * total;
-            for (uint r = 0u; r < 4u; r++) {
-                uint srcr = src0 + r * rw;
-                uint dstr = dst0 + r * rw;
-                for (uint w = tid; w < rw; w += 256u) {
-                    p.kg.v[dstr + w] = sk.v[srcr + w];
-                    p.vg.v[dstr + w] = sv.v[srcr + w];
-                }
+            for (uint ix = tid; ix < total; ix += 256u) {
+                uint r = ix / rw;
+                uint w = ix - r * rw;
+                uint off = r * rw + w;
+                p.kg.v[dst0 + ix] = sk.v[src0 + off];
+                p.vg.v[dst0 + ix] = sv.v[src0 + off];
             }
         }
     }
