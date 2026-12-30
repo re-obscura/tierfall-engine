@@ -35,6 +35,9 @@ layout(push_constant) uniform P {
     uint split;
     float scale;
     uint kvq;
+    U32 remap;
+    uint dedup;
+    uint nsel;
 } p;
 
 shared float qv[512];
@@ -76,7 +79,13 @@ void main() {
     barrier();
     float s = -3.0e38;
     if (valid) {
-        KVP kr = kv_scr(p.kg, j * p.n_kv + kvh, hw);
+        uint krw = j * p.n_kv + kvh;
+        if (p.dedup != 0u) {
+            uint slot = j < p.nsel * 4u ? p.remap.v[j >> 2] : p.remap.v[p.nsel];
+            uint r = j < p.nsel * 4u ? (j & 3u) : (j - p.nsel * 4u);
+            krw = (slot * 4u + r) * p.n_kv + kvh;
+        }
+        KVP kr = kv_scr(p.kg, krw, hw);
         float acc = 0.0;
         if (p.kvq == 0u) {
             for (uint i = 0; i < hw; i++) {
@@ -103,7 +112,14 @@ void main() {
     for (uint d = t; d < p.hd; d += 256) {
         float acc = 0.0;
         for (uint kk = 0u; kk < k1 - k0; kk++) {
-            KVP vr = kv_scr(p.vg, (k0 + kk) * p.n_kv + kvh, hw);
+            uint jv = k0 + kk;
+            uint vrw = jv * p.n_kv + kvh;
+            if (p.dedup != 0u) {
+                uint slot = jv < p.nsel * 4u ? p.remap.v[jv >> 2] : p.remap.v[p.nsel];
+                uint r = jv < p.nsel * 4u ? (jv & 3u) : (jv - p.nsel * 4u);
+                vrw = (slot * 4u + r) * p.n_kv + kvh;
+            }
+            KVP vr = kv_scr(p.vg, vrw, hw);
             acc += w[kk] * kv_val(vr, 0u, d, p.hd, p.kvq);
         }
         p.part.v[pb + 2u + d] = acc;

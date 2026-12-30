@@ -13,6 +13,10 @@ const ATTN_SPLIT: usize = 64;
 const ZT: usize = 8;
 const NSEL: usize = 512;
 const MAX_KEYS: usize = NSEL * 4 + 4;
+/// Slots in the block-major host-KV dedup cache: one request per selected block
+/// plus one for the current partial block, for up to ZT tokens per chunk.
+const KV_DEDUP_SLOTS: usize = ZT * (NSEL + 1);
+const KV_DEDUP_EPOCH_MAX: u32 = u32::MAX >> 13;
 const KV_OWN: usize = usize::MAX;
 const LATE_HEAD: usize = 64;
 pub const LATE: &str = "the processor was late for the graphics card";
@@ -155,6 +159,11 @@ pub struct GpuModel {
     kv_host_chunk_pages: usize,
     kv_kg: Option<B>,
     kv_vg: Option<B>,
+    kv_dedup: bool,
+    kv_entries: Option<B>,
+    kv_uniq: Option<B>,
+    kv_remap: Option<B>,
+    kv_epoch: u32,
     layer_class: Vec<usize>,
     counts: Vec<f32>,
     warm_stop: Arc<std::sync::atomic::AtomicBool>,
@@ -596,12 +605,25 @@ impl GpuModel {
         let kv_host_chunk_pages = ((64u64 << 20) / kv_page_bytes.max(1)).max(1) as usize;
         let (kv_kg, kv_vg) = if kv_host {
             let hw = kv_words_h(dm.hd, kv_q8);
-            let words = (ZT * (NSEL * 4 + 4) * dm.nkv.max(1) * hw) as u64;
+            // Same size as the old token-major scratch: KV_DEDUP_SLOTS * 4 == ZT * (NSEL * 4 + 4).
+            let words = (KV_DEDUP_SLOTS * 4 * dm.nkv.max(1) * hw) as u64;
             let (a1, b1) = g.buffer(words * 4)?;
             let (a2, b2) = g.buffer(words * 4)?;
             (Some(B { a: a1, b: b1 }), Some(B { a: a2, b: b2 }))
         } else {
             (None, None)
+        };
+        let kv_dedup_on = std::env::var("LMX_KV_DEDUP").map(|v| v != "0").unwrap_or(true);
+        let (kv_dedup, kv_entries, kv_uniq, kv_remap) = if kv_host && kv_dedup_on {
+            let eb = nblk;
+            let (ea, ebuf) = g.buffer((eb * 4) as u64)?;
+            g.fill_zero(ebuf, (eb * 4) as u64);
+            g.submit_wait()?;
+            let (ua, ub) = g.buffer((KV_DEDUP_SLOTS * 4) as u64)?;
+            let (ra, rb) = g.buffer((KV_DEDUP_SLOTS * 4) as u64)?;
+            (true, Some(B { a: ea, b: ebuf }), Some(B { a: ua, b: ub }), Some(B { a: ra, b: rb }))
+        } else {
+            (false, None, None, None)
         };
         let max_pages = idx_max_t.div_ceil(kv_pt) + 1;
         let mut state_bytes = Vec::new();
@@ -806,6 +828,11 @@ impl GpuModel {
             kv_host_chunk_pages,
             kv_kg,
             kv_vg,
+            kv_dedup,
+            kv_entries,
+            kv_uniq,
+            kv_remap,
+            kv_epoch: 0,
             counts: vec![0.0; c.n_layer * c.n_expert],
             warm_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cold: 0,
@@ -1934,11 +1961,39 @@ impl GpuModel {
             let sub = (n - t0).min(ZT);
             let tlen = (pos0 + t0 + 1) as u32;
             let sel_a = sel.a + (t0 * NSEL * 4) as u64;
-            let gp = Push::new()
-                .addr(kc).addr(vc).addr(sel_a).addr(kg.a).addr(vg.a)
-                .u32(tlen).u32(NSEL as u32).u32(self.kv_pt as u32).u32(dm.nkv as u32).u32(hw).u32(win as u32).u32(nkmax);
-            self.g.dispatch2("kv_gather", &gp, sub as u32, nkmax.div_ceil(16));
-            self.g.barrier();
+            let dedup = self.kv_dedup && (pos0 + t0) / 4 > NSEL;
+            let remap_a = if dedup { self.kv_remap.expect("host kv dedup remap").a } else { kg.a };
+            if dedup {
+                let entries = self.kv_entries.expect("host kv dedup entries");
+                let uniq = self.kv_uniq.expect("host kv dedup uniq");
+                let remap = self.kv_remap.expect("host kv dedup remap");
+                let slots = sub * (NSEL + 1);
+                let mut ep = self.kv_epoch.wrapping_add(1);
+                if ep == 0 || ep > KV_DEDUP_EPOCH_MAX {
+                    let nblk = self.idx_nblk;
+                    self.g.fill_zero(entries.b, (nblk * 4) as u64);
+                    ep = 1;
+                }
+                self.kv_epoch = ep;
+                self.g.fill_u32(uniq.b, (slots * 4) as u64, u32::MAX);
+                self.g.barrier();
+                let ip = Push::new()
+                    .addr(sel_a).addr(entries.a).addr(uniq.a).addr(remap.a)
+                    .u32(slots as u32).u32(NSEL as u32).u32(tlen).u32(ep);
+                self.g.dispatch("kv_dedup_index", &ip, groups(slots, 256));
+                self.g.barrier();
+                let cp = Push::new()
+                    .addr(kc).addr(vc).addr(kg.a).addr(vg.a).addr(uniq.a)
+                    .u32(slots as u32).u32(self.kv_pt as u32).u32(dm.nkv as u32).u32(hw);
+                self.g.dispatch("kv_dedup_copy", &cp, (slots as u32).min(128));
+                self.g.barrier();
+            } else {
+                let gp = Push::new()
+                    .addr(kc).addr(vc).addr(sel_a).addr(kg.a).addr(vg.a)
+                    .u32(tlen).u32(NSEL as u32).u32(self.kv_pt as u32).u32(dm.nkv as u32).u32(hw).u32(win as u32).u32(nkmax);
+                self.g.dispatch2("kv_gather", &gp, sub as u32, nkmax.div_ceil(16));
+                self.g.barrier();
+            }
             let gq = q.a + (t0 * dm.nh * dm.hd * 4) as u64;
             let ggate = gate.a + (t0 * dm.nh * dm.hd * 4) as u64;
             let go = o.a + (t0 * dm.nh * dm.hd * 4) as u64;
@@ -1951,7 +2006,8 @@ impl GpuModel {
                 let p = Push::new()
                     .addr(gq).addr(part.a).addr(kg.a).addr(vg.a)
                     .u32(nk as u32).u32(dm.nkv as u32).u32(dm.hd as u32).u32(group)
-                    .u32(ATTN_SPLIT as u32).f32(scale).u32(self.kv_q8 as u32);
+                    .u32(ATTN_SPLIT as u32).f32(scale).u32(self.kv_q8 as u32)
+                    .addr(remap_a).u32(dedup as u32).u32(NSEL as u32);
                 self.g.dispatch2("attn_dec_g", &p, dm.nh as u32, ns as u32);
                 self.g.barrier();
                 let p = Push::new().addr(part.a).addr(ggate).addr(go).u32(dm.hd as u32).u32(ns as u32).addr(sinks.unwrap_or(part.a)).u32(sinks.is_some() as u32);
@@ -1960,7 +2016,8 @@ impl GpuModel {
                 let p = Push::new()
                     .addr(gq).addr(ggate).addr(kg.a).addr(vg.a).addr(go).addr(sinks.unwrap_or(go))
                     .u32(tlen).u32(dm.nkv as u32).u32(dm.hd as u32).u32(group).u32(NSEL as u32)
-                    .f32(scale).u32(dm.nh as u32).u32(self.kv_q8 as u32).u32(win as u32).u32(sinks.is_some() as u32).u32(nkmax);
+                    .f32(scale).u32(dm.nh as u32).u32(self.kv_q8 as u32).u32(win as u32).u32(sinks.is_some() as u32).u32(nkmax)
+                    .addr(remap_a).u32(dedup as u32);
                 self.g.dispatch("attn_gqa_g", &p, (sub * dm.nkv) as u32);
             }
             self.g.barrier();
@@ -3773,6 +3830,69 @@ impl GpuModel {
                 eprintln!("warmed {} experts in {:.1}s", next.load(std::sync::atomic::Ordering::Relaxed).min(order.len()), t0.elapsed().as_secs_f64());
             }
             self.warm_stop.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+#[cfg(test)]
+mod kv_dedup_tests {
+    use super::*;
+
+    #[test]
+    fn host_kv_block_cache_layout_and_remap() {
+        assert_eq!(KV_DEDUP_SLOTS * 4, ZT * (NSEL * 4 + 4));
+        assert!(KV_DEDUP_SLOTS < (1usize << 13));
+        assert_eq!((KV_DEDUP_EPOCH_MAX << 13) | ((1u32 << 13) - 1), u32::MAX);
+        let sub = ZT;
+        let slots = sub * (NSEL + 1);
+        let pos0 = 100_000usize;
+        let sels: Vec<Vec<u32>> = (0..sub)
+            .map(|tk| (0..NSEL).map(|j| (((pos0 + tk) >> 2) - 1 - ((j * 7 + tk * 3) % 600)) as u32).collect())
+            .collect();
+        let epoch = 7u32;
+        let mut entries: HashMap<u32, u32> = HashMap::new();
+        let mut uniq = vec![u32::MAX; KV_DEDUP_SLOTS];
+        let mut remap = vec![0u32; KV_DEDUP_SLOTS];
+        let mut winners = 0usize;
+        let mut block_of = vec![0u32; slots];
+        for tk in 0..sub {
+            for j in 0..=NSEL {
+                let idx = tk * (NSEL + 1) + j;
+                let b = if j < NSEL { sels[tk][j] } else { ((pos0 + tk) >> 2) as u32 };
+                block_of[idx] = b;
+                let cur = *entries.get(&b).unwrap_or(&0);
+                let slot = if (cur >> 13) == epoch {
+                    cur & 0x1fff
+                } else {
+                    entries.insert(b, (epoch << 13) | idx as u32);
+                    uniq[idx] = b;
+                    winners += 1;
+                    idx as u32
+                };
+                remap[idx] = slot;
+            }
+        }
+        assert!(winners <= slots);
+        assert_eq!(uniq.iter().filter(|&&v| v != u32::MAX).count(), winners);
+        for idx in 0..slots {
+            assert_eq!(uniq[remap[idx] as usize], block_of[idx]);
+        }
+        for tk in 0..sub {
+            let pos = pos0 + tk;
+            let cb = (pos >> 2) as u32;
+            let rb = tk * (NSEL + 1);
+            for jx in 0..(NSEL * 4 + (pos & 3) + 1) {
+                let (slot, r) = if jx < NSEL * 4 {
+                    (remap[rb + (jx >> 2)], (jx & 3) as u32)
+                } else {
+                    (remap[rb + NSEL], (jx - NSEL * 4) as u32)
+                };
+                let orig = if jx < NSEL * 4 {
+                    sels[tk][jx >> 2] * 4 + (jx & 3) as u32
+                } else {
+                    cb * 4 + (jx - NSEL * 4) as u32
+                };
+                assert_eq!(uniq[slot as usize] * 4 + r, orig);
+            }
         }
     }
 }

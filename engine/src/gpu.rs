@@ -304,6 +304,8 @@ impl Gpu {
             ("attn_dec", ATTN_DEC),
             ("attn_dec_g", ATTN_DEC_G),
             ("kv_gather", KV_GATHER),
+            ("kv_dedup_index", KV_DEDUP_INDEX),
+            ("kv_dedup_copy", KV_DEDUP_COPY),
             ("attn_comb", ATTN_COMB),
             ("idx_prep", IDX_PREP),
             ("idx_pool", IDX_POOL),
