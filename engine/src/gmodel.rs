@@ -2342,7 +2342,7 @@ impl GpuModel {
                 self.g.barrier();
                 let p = Push::new().addr(part.a).addr(ggate).addr(go).u32(dm.hd as u32).u32(ns as u32).addr(sinks.unwrap_or(part.a)).u32(sinks.is_some() as u32);
                 self.g.dispatch("attn_comb", &p, dm.nh as u32);
-            } else if std::env::var("LMX_ATTN_BATCH").as_deref() == Ok("1") && self.kv_q8 && dm.hd <= 256 && group <= 8 && sparse_sub {
+            } else if use_kvc && std::env::var("LMX_ATTN_BATCH").as_deref() == Ok("1") && self.kv_q8 && dm.hd <= 256 && group <= 8 && sparse_sub {
                 let ns = (NSEL * 4 + 4).div_ceil(ATTN_SPLIT);
                 let p = Push::new().addr(gq).addr(part.a).addr(kg_a).addr(vg_a).addr(remap_a)
                     .u32((pos0 + t0) as u32).u32(dm.nkv as u32).u32(dm.hd as u32).u32(group).u32(NSEL as u32)
