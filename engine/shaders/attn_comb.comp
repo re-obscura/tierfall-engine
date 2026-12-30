@@ -13,13 +13,17 @@ layout(push_constant) uniform P {
     uint ns;
     F32 sinks;
     uint has_sink;
+    uint p_stride;
+    uint t_stride;
 } p;
 
 void main() {
     uint h = gl_WorkGroupID.x;
+    uint tk = gl_WorkGroupID.y;
     uint t = gl_LocalInvocationID.x;
     uint stride = p.hd + 2u;
-    uint hb = h * p.ns * stride;
+    uint hb = tk * p.p_stride + h * p.ns * stride;
+    uint ob = tk * p.t_stride + h * p.hd;
     float mx = -3.0e38;
     for (uint s = 0; s < p.ns; s++) mx = max(mx, p.part.v[hb + s * stride]);
     float sk = p.has_sink != 0u ? p.sinks.v[h] : -3.0e38;
@@ -29,7 +33,7 @@ void main() {
     for (uint d = t; d < p.hd; d += 256) {
         float acc = 0.0;
         for (uint s = 0; s < p.ns; s++) acc += exp(p.part.v[hb + s * stride] - mx) * p.part.v[hb + s * stride + 2u + d];
-        float g = 1.0 / (1.0 + exp(-p.gate.v[h * p.hd + d]));
-        p.o.v[h * p.hd + d] = acc / l * g;
+        float g = 1.0 / (1.0 + exp(-p.gate.v[ob + d]));
+        p.o.v[ob + d] = acc / l * g;
     }
 }

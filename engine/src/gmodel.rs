@@ -2458,7 +2458,7 @@ impl GpuModel {
                 .u32(wk0 as u32);
             self.g.dispatch2("attn_dec", &p, dm.nh as u32, ns as u32);
             self.g.barrier();
-            let p = Push::new().addr(part.a).addr(gate.a).addr(o.a).u32(dm.hd as u32).u32(ns as u32).addr(sinks.unwrap_or(part.a)).u32(sinks.is_some() as u32);
+            let p = Push::new().addr(part.a).addr(gate.a).addr(o.a).u32(dm.hd as u32).u32(ns as u32).addr(sinks.unwrap_or(part.a)).u32(sinks.is_some() as u32).u32(0).u32(0);
             self.g.dispatch("attn_comb", &p, dm.nh as u32);
         } else if self.split && n <= ZT && sinks.is_none() {
             self.split_attn(kc.a, vc.a, pos0, n, win, scale);
@@ -2779,8 +2779,12 @@ impl GpuModel {
         self.g.dispatch("mtp_cat", &p, groups(n * dm.s * dm.h, 256));
         self.g.barrier();
         let eh = format!("blk.{ml}.nextn.eh_proj.weight");
-        for t in 0..n {
-            self.mm(&eh, cat.at(t * 2 * dm.r), xm.at(t * dm.r), dm.s, 2 * dm.h, false);
+        if std::env::var("LMX_MTP_BATCH_EH").as_deref() != Ok("0") {
+            self.mm(&eh, cat.a, xm.a, n * dm.s, 2 * dm.h, false);
+        } else {
+            for t in 0..n {
+                self.mm(&eh, cat.at(t * 2 * dm.r), xm.at(t * dm.r), dm.s, 2 * dm.h, false);
+            }
         }
         self.g.barrier();
         let a_att = self.s("a_att");
@@ -3065,7 +3069,7 @@ impl GpuModel {
                     .addr(remap_a).u32(dedup).u32(NSEL as u32);
                 self.g.dispatch2("attn_dec_g", &p, dm.nh as u32, ns as u32);
                 self.g.barrier();
-                let p = Push::new().addr(part.a).addr(ggate).addr(go).u32(dm.hd as u32).u32(ns as u32).addr(sinks.unwrap_or(part.a)).u32(sinks.is_some() as u32);
+                let p = Push::new().addr(part.a).addr(ggate).addr(go).u32(dm.hd as u32).u32(ns as u32).addr(sinks.unwrap_or(part.a)).u32(sinks.is_some() as u32).u32(0).u32(0);
                 self.g.dispatch("attn_comb", &p, dm.nh as u32);
             } else if use_kvc && std::env::var("LMX_ATTN_BATCH").as_deref() == Ok("1") && self.kv_q8 && dm.hd <= 256 && group <= 8 && sparse_sub {
                 let ns = (NSEL * 4 + 4).div_ceil(ATTN_SPLIT);
@@ -3076,10 +3080,8 @@ impl GpuModel {
                 self.g.barrier();
                 let toff = dm.nh * dm.hd * 4;
                 let poff = dm.nh * ns * (dm.hd + 2) * 4;
-                for tk in 0..sub {
-                    let q = Push::new().addr(part.a + (tk * poff) as u64).addr(ggate + (tk * toff) as u64).addr(go + (tk * toff) as u64).u32(dm.hd as u32).u32(ns as u32).addr(sinks.unwrap_or(part.a)).u32(sinks.is_some() as u32);
-                    self.g.dispatch("attn_comb", &q, dm.nh as u32);
-                }
+                let q = Push::new().addr(part.a).addr(ggate).addr(go).u32(dm.hd as u32).u32(ns as u32).addr(sinks.unwrap_or(part.a)).u32(sinks.is_some() as u32).u32((poff / 4) as u32).u32((toff / 4) as u32);
+                self.g.dispatch2("attn_comb", &q, dm.nh as u32, sub as u32);
             } else {
                 let p = Push::new()
                     .addr(gq).addr(ggate).addr(kg_a).addr(vg_a).addr(go).addr(sinks.unwrap_or(go))
