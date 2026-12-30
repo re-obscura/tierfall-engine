@@ -573,6 +573,13 @@ fn nested_on() -> bool {
     *NESTED.get_or_init(|| nested_parse(std::env::var("LMX_NESTED").ok().as_deref()))
 }
 
+static ZS_BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// LMX_ZS_BATCH: default off; any set value except 0/false/off (case-insensitive) enables it.
+fn zs_force_batch() -> bool {
+    *ZS_BATCH.get_or_init(|| matches!(std::env::var("LMX_ZS_BATCH").ok().as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(), Some(v) if !matches!(v, "0" | "false" | "off")))
+}
+
 const CBK_PIPES: &[(u32, &str, &str, &str, &str)] = &[
     (4, "moen_gu", "moen_gu_k4_cb", "moen_gu_k4_cb_m4", "moen_gu_k4_cb_m5"),
     (5, "moen_gu", "moen_gu_k5_cb", "moen_gu_k5_cb_m4", "moen_gu_k5_cb_m5"),
@@ -933,6 +940,14 @@ fn warm_picks_nested_w<W: Fn(usize) -> f32>(
         }
     }
     (picks, ahead)
+}
+
+fn zs_use_batch(force: bool, share: usize, n: usize, uq: f32, share_max: f32, nu: usize) -> bool {
+    if force {
+        n >= 2 && nu <= 8 && n * nu <= 64
+    } else {
+        share > 0 && n >= share && nu <= 8 && uq < share_max
+    }
 }
 
 impl GpuModel {
@@ -3372,7 +3387,7 @@ impl GpuModel {
             .addr(zsm_l);
         self.g.dispatch("route1", &p, n as u32);
         self.g.barrier();
-        let both = if self.share > 0 && n >= self.share && dm.nu <= 8 && self.uq < self.share_max { self.zs.as_ref().map(|z| z.both) } else { None };
+        let both = if zs_use_batch(zs_force_batch(), self.share, n, self.uq, self.share_max, dm.nu) { self.zs.as_ref().map(|z| z.both) } else { None };
         self.run_experts(l, n, both);
         if !self.marks.is_empty() {
             self.marks[l] = self.g.hand_over()?;
@@ -6792,5 +6807,17 @@ mod hostopt_tests {
                 by_e[*e].clear();
             }
         }
+    }
+
+    #[test]
+    fn zs_use_batch_force_and_share_gate() {
+        assert!(!zs_use_batch(true, 0, 1, 0.0, 0.5, 4));
+        assert!(zs_use_batch(true, 0, 2, 0.0, 0.5, 8));
+        assert!(zs_use_batch(true, 0, 8, 0.9, 0.1, 8));
+        assert!(!zs_use_batch(true, 0, 8, 0.0, 0.5, 9));
+        assert!(!zs_use_batch(true, 0, 9, 0.0, 0.5, 8));
+        assert!(zs_use_batch(false, 2, 2, 0.2, 0.5, 8));
+        assert!(!zs_use_batch(false, 0, 2, 0.2, 0.5, 8));
+        assert!(!zs_use_batch(false, 2, 2, 0.6, 0.5, 8));
     }
 }
