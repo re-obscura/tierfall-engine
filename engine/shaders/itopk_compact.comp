@@ -46,7 +46,7 @@ void main() {
     uint lid = gl_LocalInvocationID.x;
     uint base = tk * p.stride;
     uint p12 = p.state.v[tk * 8u + 0u] >> 20u;
-    uint cb_base = tk * (CAP * 2u);
+    uint cb_base = tk * CAP;
     if (lid == 0u) ovf = 0u;
     barrier();
 
@@ -62,8 +62,8 @@ void main() {
         for (uint b = 0u; b < pad && b < cb; b++) {
             uint u = floatBitsToUint(max(p.sc.v[base + b], 0.0));
             if ((u >> 20u) >= p12) {
-                if (cnt < CAP) p.cand.v[cb_base + cnt * 2u] = uvec2(b, u);
-                else ovf = 1u;
+                if (cnt < CAP) p.cand.v[cb_base + cnt] = uvec2(b, u);
+                else atomicOr(ovf, 1u);
                 cnt++;
             }
         }
@@ -72,36 +72,45 @@ void main() {
     barrier();
 
     uint run = head_cnt;
-    for (uint q = lid; q < n4; q += 256u) {
-        uvec4 bits = p.sc4.v[(first_w >> 2u) + q];
-        uvec4 u4 = floatBitsToUint(max(uintBitsToFloat(bits), vec4(0.0)));
+    uint iters = (n4 + 255u) >> 8u;
+    for (uint it = 0u; it < iters; it++) {
+        uint q = it * 256u + lid;
         uint b0 = pad + q * 4u;
-        uint f0 = (b0 < cb && (u4.x >> 20u) >= p12) ? 1u : 0u;
-        uint f1 = (b0 + 1u < cb && (u4.y >> 20u) >= p12) ? 1u : 0u;
-        uint f2 = (b0 + 2u < cb && (u4.z >> 20u) >= p12) ? 1u : 0u;
-        uint f3 = (b0 + 3u < cb && (u4.w >> 20u) >= p12) ? 1u : 0u;
+        uvec4 u4 = uvec4(0u);
+        uint f0 = 0u, f1 = 0u, f2 = 0u, f3 = 0u;
+        if (q < n4) {
+            uvec4 bits = p.sc4.v[(first_w >> 2u) + q];
+            u4 = floatBitsToUint(max(uintBitsToFloat(bits), vec4(0.0)));
+            f0 = (b0 < cb && (u4.x >> 20u) >= p12) ? 1u : 0u;
+            f1 = (b0 + 1u < cb && (u4.y >> 20u) >= p12) ? 1u : 0u;
+            f2 = (b0 + 2u < cb && (u4.z >> 20u) >= p12) ? 1u : 0u;
+            f3 = (b0 + 3u < cb && (u4.w >> 20u) >= p12) ? 1u : 0u;
+        }
         uint m = f0 + f1 + f2 + f3;
         SCAN256(m)
+        barrier();
         uint total = s0[255];
         uint pos = run + s0[lid] - m;
-        if (f0 != 0u) {
-            if (pos < CAP) p.cand.v[cb_base + pos * 2u] = uvec2(b0, u4.x);
-            else ovf = 1u;
-            pos++;
-        }
-        if (f1 != 0u) {
-            if (pos < CAP) p.cand.v[cb_base + pos * 2u] = uvec2(b0 + 1u, u4.y);
-            else ovf = 1u;
-            pos++;
-        }
-        if (f2 != 0u) {
-            if (pos < CAP) p.cand.v[cb_base + pos * 2u] = uvec2(b0 + 2u, u4.z);
-            else ovf = 1u;
-            pos++;
-        }
-        if (f3 != 0u) {
-            if (pos < CAP) p.cand.v[cb_base + pos * 2u] = uvec2(b0 + 3u, u4.w);
-            else ovf = 1u;
+        if (q < n4) {
+            if (f0 != 0u) {
+                if (pos < CAP) p.cand.v[cb_base + pos] = uvec2(b0, u4.x);
+                else atomicOr(ovf, 1u);
+                pos++;
+            }
+            if (f1 != 0u) {
+                if (pos < CAP) p.cand.v[cb_base + pos] = uvec2(b0 + 1u, u4.y);
+                else atomicOr(ovf, 1u);
+                pos++;
+            }
+            if (f2 != 0u) {
+                if (pos < CAP) p.cand.v[cb_base + pos] = uvec2(b0 + 2u, u4.z);
+                else atomicOr(ovf, 1u);
+                pos++;
+            }
+            if (f3 != 0u) {
+                if (pos < CAP) p.cand.v[cb_base + pos] = uvec2(b0 + 3u, u4.w);
+                else atomicOr(ovf, 1u);
+            }
         }
         run += total;
         barrier();
@@ -111,8 +120,8 @@ void main() {
         for (uint b = tail_b; b < cb; b++) {
             uint u = floatBitsToUint(max(p.sc.v[base + b], 0.0));
             if ((u >> 20u) >= p12) {
-                if (cnt < CAP) p.cand.v[cb_base + cnt * 2u] = uvec2(b, u);
-                else ovf = 1u;
+                if (cnt < CAP) p.cand.v[cb_base + cnt] = uvec2(b, u);
+                else atomicOr(ovf, 1u);
                 cnt++;
             }
         }

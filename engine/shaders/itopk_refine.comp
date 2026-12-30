@@ -54,11 +54,7 @@ void main() {
             for (uint q = lid; (q << 1u) < cnt; q += 256u) {
                 uvec4 e = p.cand4.v[cbase + q];
                 if ((e.y & mask) == prefix) atomicAdd(hist[(e.y >> shift) & bmask], 1u);
-                if ((e.w & mask) == prefix) atomicAdd(hist[(e.w >> shift) & bmask], 1u);
-            }
-            if ((cnt & 1u) != 0u && lid == 0u) {
-                uvec4 e = p.cand4.v[cbase + ((cnt - 1u) >> 1u)];
-                if ((e.w & mask) == prefix) atomicAdd(hist[(e.w >> shift) & bmask], 1u);
+                if (((q << 1u) + 1u) < cnt && (e.w & mask) == prefix) atomicAdd(hist[(e.w >> shift) & bmask], 1u);
             }
         }
         barrier();

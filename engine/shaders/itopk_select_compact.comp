@@ -66,25 +66,34 @@ void main() {
     uint cbase = tk * (CAP / 2u);
     uint gt_run = 0u;
     uint eq_run = 0u;
-    for (uint q = lid; q < ((cnt + 1u) >> 1u); q += 256u) {
-        uvec4 e = p.cand4.v[cbase + q];
-        uint b0 = q << 1u;
-        uint u0 = e.y;
-        uint u1 = e.w;
-        uint g0 = (b0 < cnt && u0 > thr) ? 1u : 0u;
-        uint g1 = (b0 + 1u < cnt && u1 > thr) ? 1u : 0u;
-        uint f0 = (b0 < cnt && u0 == thr) ? 1u : 0u;
-        uint f1 = (b0 + 1u < cnt && u1 == thr) ? 1u : 0u;
+    uint nq = (cnt + 1u) >> 1u;
+    uint iters = (nq + 255u) >> 8u;
+    for (uint it = 0u; it < iters; it++) {
+        uint q = it * 256u + lid;
+        uvec4 e = uvec4(0u);
+        uint g0 = 0u, g1 = 0u, f0 = 0u, f1 = 0u;
+        if (q < nq) {
+            e = p.cand4.v[cbase + q];
+            uint b0 = q << 1u;
+            g0 = (e.y > thr) ? 1u : 0u;
+            g1 = (b0 + 1u < cnt && e.w > thr) ? 1u : 0u;
+            f0 = (e.y == thr) ? 1u : 0u;
+            f1 = (b0 + 1u < cnt && e.w == thr) ? 1u : 0u;
+        }
         SCAN2(g0 + g1, sg0, sg1)
+        barrier();
         uint tot_g = sg0[255];
         uint pos_g = gt_run + sg0[lid] - (g0 + g1);
         SCAN2(f0 + f1, se0, se1)
+        barrier();
         uint tot_e = se0[255];
         uint pos_e = eq_run + se0[lid] - (f0 + f1);
-        if (g0 != 0u && pos_g < gt_total) p.sel.v[sel_base + pos_g] = e.x;
-        if (g1 != 0u && pos_g + g0 < gt_total) p.sel.v[sel_base + pos_g + g0] = e.z;
-        if (f0 != 0u && pos_e < keep_eq) p.sel.v[sel_base + gt_total + pos_e] = e.x;
-        if (f1 != 0u && pos_e + f0 < keep_eq) p.sel.v[sel_base + gt_total + pos_e + f0] = e.z;
+        if (q < nq) {
+            if (g0 != 0u && pos_g < gt_total) p.sel.v[sel_base + pos_g] = e.x;
+            if (g1 != 0u && pos_g + g0 < gt_total) p.sel.v[sel_base + pos_g + g0] = e.z;
+            if (f0 != 0u && pos_e < keep_eq) p.sel.v[sel_base + gt_total + pos_e] = e.x;
+            if (f1 != 0u && pos_e + f0 < keep_eq) p.sel.v[sel_base + gt_total + pos_e + f0] = e.z;
+        }
         gt_run += tot_g;
         eq_run += tot_e;
         barrier();
