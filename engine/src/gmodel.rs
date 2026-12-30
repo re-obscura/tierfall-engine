@@ -5006,6 +5006,22 @@ mod df_ck_tests {
         assert_eq!(DnbMode::Fixed(9).nb_run(8, 7), 8);
         assert_eq!(DnbMode::Fixed(1).nb_run(8, 7), 2);
     }
+
+    /// Auto keeps the ring K/V coverage contiguous: a verify can consume at
+    /// most df_ck+1 positions, so the next draft_cands call starts at or before
+    /// the last ring position written by this call. Head and selector buffers
+    /// are sized for 8 rows and never exceed `block`.
+    #[test]
+    fn dnb_auto_covers_ring_for_all_ck() {
+        for block in [4usize, 8] {
+            for ck in 1..=crate::gmodel::DF_CK_DEFAULT {
+                let nb = DnbMode::Auto.nb_run(block, ck);
+                assert!(nb <= block && nb >= 2, "block={block} ck={ck} nb={nb}");
+                assert!(nb >= ck + 1 || nb == block, "ring gap for block={block} ck={ck} nb={nb}");
+                assert!(nb - 1 <= crate::turbo::MAX_ROWS.min(8));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

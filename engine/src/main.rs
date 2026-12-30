@@ -1110,6 +1110,14 @@ fn bench_experts(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Number of draft tokens fed to a verify pass. `draft_block` only produces
+/// `nb_run - 1` candidates, and `forward_verify` refuses more than `df_ck`, so
+/// both bounds have to be applied here (LMX_DNB=auto shrinks `nb_run` to
+/// df_ck+1, which can be smaller than the LMX_DFK default of 7).
+fn turbo_k(kmax: usize, left: usize, cands: usize, df_ck: usize) -> usize {
+    kmax.min(left).min(cands).min(df_ck)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn turbo_decode(g: &mut gmodel::GpuModel, sess: &mut gmodel::GSession, tok: &tokenizer::Tokenizer, stops: &[u32], first: Vec<f32>, max_new: usize, sel: bool, dec: &mut tokenizer::StreamDecoder, out: &mut std::io::Stdout) -> Result<(usize, u64, u64), String> {
     use std::io::Write;
@@ -1130,7 +1138,7 @@ fn turbo_decode(g: &mut gmodel::GpuModel, sess: &mut gmodel::GSession, tok: &tok
     'outer: while n < max_new {
         let t0 = std::time::Instant::now();
         let d = g.draft_block(a, sess.pos, sel)?;
-        let k = kmax.min(max_new - n);
+        let k = turbo_k(kmax, max_new - n, d.len(), g.df_ck);
         let mut toks = vec![a];
         toks.extend_from_slice(&d[..k]);
         let t1 = std::time::Instant::now();
@@ -1635,4 +1643,20 @@ fn dq_cmp_cli(a: &str, b: &str, name: &str, nrows: usize) -> Result<(), String> 
     let rb: f64 = y.iter().map(|v| (*v as f64).powi(2)).sum::<f64>().sqrt();
     println!("{name}: {ta} vs {tb} · {take} rows · mean cos {:.4} · worst {:.4} · norm ratio {:.3}", sum / take as f64, worst, rb / ra.max(1e-30));
     Ok(())
+}
+#[cfg(test)]
+mod turbo_decode_tests {
+    use super::*;
+
+    /// LMX_DNB=auto (nb_run=df_ck+1) or a manual nb smaller than LMX_DFK must
+    /// never index past `d` or exceed `forward_verify`'s 1+df_ck token limit.
+    #[test]
+    fn turbo_k_respects_candidates_and_ck() {
+        assert_eq!(turbo_k(7, 192, 7, 7), 7); // default DNB=off, DFK=7
+        assert_eq!(turbo_k(7, 192, 4, 4), 4); // LMX_DFCK=4, LMX_DNB=auto
+        assert_eq!(turbo_k(7, 192, 2, 4), 2); // LMX_DNB=3
+        assert_eq!(turbo_k(7, 3, 4, 4), 3);   // near max_new
+        assert_eq!(turbo_k(1, 192, 4, 4), 1);
+        assert_eq!(turbo_k(7, 0, 4, 4), 0);
+    }
 }

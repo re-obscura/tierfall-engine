@@ -224,11 +224,19 @@ impl Drafter {
     }
 
     pub fn sure(&self, anchor: u32, cands: &[Vec<(u32, f32)>], hp: &[f32], said: &[u32]) -> Vec<f32> {
+        self.sure_rows(anchor, cands, hp, said, 0)
+    }
+
+    /// Same scores as `sure`, starting from `prev0` with `cands[0]`'s selector
+    /// features at `hp[start * rank ..]`; lets a caller reuse an already scored
+    /// first row without recomputing its rank x topk dot products.
+    pub fn sure_rows(&self, prev0: u32, cands: &[Vec<(u32, f32)>], hp: &[f32], said: &[u32], start: usize) -> Vec<f32> {
         let rank = if self.sel { self.cfg.rank } else { 0 };
-        let mut prev = anchor;
+        let mut prev = prev0;
         let mut out = Vec::with_capacity(said.len());
         for (e, cs) in cands.iter().enumerate().take(said.len()) {
-            let pv: Vec<f32> = (0..rank).map(|r| self.code(self.pred, prev, r) * hp[e * rank + r]).collect();
+            let h = hp.get((start + e) * rank..(start + e) * rank + rank).unwrap_or(&[]);
+            let pv: Vec<f32> = (0..rank).map(|r| self.code(self.pred, prev, r) * h[r]).collect();
             let sc: Vec<f32> = cs.iter().map(|&(id, u)| u + (0..rank).map(|r| pv[r] * self.code(self.succ, id, r)).sum::<f32>()).collect();
             let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
             let all: f32 = sc.iter().map(|s| (s - mx).exp()).sum();
