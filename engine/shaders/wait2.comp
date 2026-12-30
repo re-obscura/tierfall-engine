@@ -29,12 +29,12 @@ void main() {
     uint i = 0u;
     if (total != 0u) {
         for (; i < lim; i++) {
-            if (atomicAdd(p.mail.v[64], 0u) == p.seq) break;
+            if (atomicCompSwap(p.mail.v[64], 0u, 0u) == p.seq) break;
         }
     }
     if (p.land != 0u) {
         for (; i < lim; i++) {
-            if (atomicAdd(p.late.v[0], 0u) == p.seq) break;
+            if (atomicCompSwap(p.late.v[0], 0u, 0u) == p.seq) break;
         }
     }
     memoryBarrierBuffer();

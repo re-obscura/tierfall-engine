@@ -3458,6 +3458,7 @@ impl GpuModel {
             }
             Self::host_release();
             unsafe { std::ptr::write_volatile(pb, seq) };
+            Self::host_release();
             self.t_host += th.elapsed().as_secs_f64();
         }
         let post = |l: usize, mask: u32, y: &[f32]| {
@@ -3468,6 +3469,7 @@ impl GpuModel {
             unsafe { std::ptr::write_volatile(p.add(1), mask) };
             Self::host_release();
             unsafe { std::ptr::write_volatile(p, seq) };
+            Self::host_release();
         };
         let mut later: std::collections::VecDeque<Later> = std::collections::VecDeque::new();
         let mut l = 0;
@@ -3582,6 +3584,7 @@ impl GpuModel {
                 }
                 Self::host_release();
                 unsafe { std::ptr::write_volatile(lp.add(64), seq) };
+                Self::host_release();
             }
             if let Some(m) = self.marks.get(l) {
                 self.g.reply(*m);
