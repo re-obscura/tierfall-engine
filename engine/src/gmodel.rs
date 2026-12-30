@@ -275,7 +275,10 @@ struct Zs {
 }
 
 const ZS_DOOM: usize = 66;
-const ZS_COOL: usize = 8;
+fn zs_cool() -> usize {
+    static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("LMX_ZS_COOL").ok().and_then(|v| v.parse().ok()).unwrap_or(8).min(64))
+}
 
 static DBG_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DBG_ITEMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3723,7 +3726,7 @@ impl GpuModel {
         let Some(z) = self.zs.as_mut() else {
             return Ok(false);
         };
-        z.cool = ZS_COOL;
+        z.cool = zs_cool();
         z.redo += 1;
         if z.redo <= 3 {
             crate::ipc::log("info", format!("cpu experts were late for the gpu, redoing the step safely ({})", z.redo));
