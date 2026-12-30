@@ -47,11 +47,23 @@ layout(push_constant) uniform P {
 const uint G = 8u;
 const uint TK = 64u;
 const uint QS = 256u;
+const uint KS = 68u;
 shared float qs[G * QS];
 shared float ps[G * TK];
 shared float mrun[G];
 shared float lrun[G];
 shared float alpha[G];
+shared uint ks[64 * 68];
+
+uint k_row_addr(uint jx, uint tk, uint kvh) {
+    if (p.dedup != 0u) {
+        uint rb = tk * (p.nsel + 1u);
+        uint slot = jx < p.nsel * 4u ? p.remap.v[rb + (jx >> 2)] : p.remap.v[rb + p.nsel];
+        uint r = jx < p.nsel * 4u ? (jx & 3u) : (jx - p.nsel * 4u);
+        return (slot * 4u + r) * p.n_kv + kvh;
+    }
+    return (tk * p.nkmax + jx) * p.n_kv + kvh;
+}
 
 void main() {
     uint tk = gl_WorkGroupID.x / p.n_kv;
@@ -83,20 +95,19 @@ void main() {
     uint hp = tid / TK;
     for (uint j0 = 0u; j0 < nk; j0 += TK) {
         uint cnt = min(TK, nk - j0);
+        bool ks_ok = p.kvq != 0u && hw == KS;
+        if (ks_ok) {
+            for (uint ix = tid; ix < cnt * KS; ix += 256u) {
+                uint k = ix / KS;
+                uint w = ix % KS;
+                ks[ix] = kv_scr(p.kg, k_row_addr(j0 + k, tk, kvh), hw).v[w];
+            }
+            barrier();
+        }
         float s0 = -3.0e38;
         float s1 = -3.0e38;
         if (jj < cnt) {
-            uint jx = j0 + jj;
-            uint krw;
-            if (p.dedup != 0u) {
-                uint rb = tk * (p.nsel + 1u);
-                uint slot = jx < p.nsel * 4u ? p.remap.v[rb + (jx >> 2)] : p.remap.v[rb + p.nsel];
-                uint r = jx < p.nsel * 4u ? (jx & 3u) : (jx - p.nsel * 4u);
-                krw = (slot * 4u + r) * p.n_kv + kvh;
-            } else {
-                krw = (tk * p.nkmax + jx) * p.n_kv + kvh;
-            }
-            KVP kr = kv_scr(p.kg, krw, hw);
+            KVP kr = kv_scr(p.kg, k_row_addr(j0 + jj, tk, kvh), hw);
             uint ha = 2u * hp;
             float a0 = 0.0;
             float a1 = 0.0;
@@ -107,16 +118,20 @@ void main() {
                     a1 += qs[(ha + 1u) * QS + 2u * i] * kk.x + qs[(ha + 1u) * QS + 2u * i + 1u] * kk.y;
                 }
             } else {
+                uint kbase = jj * KS;
                 for (uint blk = 0u; blk < p.hd / 32u; blk++) {
                     float b0 = 0.0;
                     float b1 = 0.0;
                     for (uint w8 = 0u; w8 < 8u; w8++) {
                         uint qi = blk * 32u + w8 * 4u;
-                        vec4 kq = kv_q4(kr.v[blk * 8u + w8]);
+                        uint kw = blk * 8u + w8;
+                        vec4 kq = kv_q4(ks_ok ? ks[kbase + kw] : kr.v[kw]);
                         b0 += dot(kq, vec4(qs[ha * QS + qi], qs[ha * QS + qi + 1u], qs[ha * QS + qi + 2u], qs[ha * QS + qi + 3u]));
                         b1 += dot(kq, vec4(qs[(ha + 1u) * QS + qi], qs[(ha + 1u) * QS + qi + 1u], qs[(ha + 1u) * QS + qi + 2u], qs[(ha + 1u) * QS + qi + 3u]));
                     }
-                    float ksc = kv_scale(kr, 0u, p.hd, blk);
+                    float ksc = ks_ok
+                        ? unpackHalf2x16(ks[kbase + p.hd / 4u + (blk >> 1u)] >> (16u * (blk & 1u))).x
+                        : kv_scale(kr, 0u, p.hd, blk);
                     a0 += ksc * b0;
                     a1 += ksc * b1;
                 }
