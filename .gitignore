@@ -11,9 +11,11 @@ engine/.cargo/
 # Models and downloads
 models/
 *.gguf
+*.bin
 *.part
 *.aria2
 *.log
+engine/shaders/*.spv
 
 # Local notes / editors
 .DS_Store
