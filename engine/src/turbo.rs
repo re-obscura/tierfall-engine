@@ -104,6 +104,7 @@ impl Drafter {
         let Json::Obj(entries) = &header else { return Err("drafter header is not an object".into()) };
         let mut w = HashMap::new();
         let mut v = HashMap::new();
+        let q4 = std::env::var("LMX_DRAFT_Q4").as_deref() == Ok("1");
         let (mut pred, mut succ) = (usize::MAX, usize::MAX);
         let mut mask_emb = None;
         for (name, t) in entries {
@@ -139,7 +140,11 @@ impl Drafter {
                 continue;
             }
             if shape.len() == 2 && !name.ends_with("base_kernel") {
-                let gw = gpu::upload_weight_q8(g, ty, shape[0], shape[1], shape[1] * es, data)?;
+                let gw = if q4 && gpu::q4kg_ok(shape[1]) {
+                    gpu::upload_weight_q4k(g, ty, shape[0], shape[1], shape[1] * es, data)?
+                } else {
+                    gpu::upload_weight_q8(g, ty, shape[0], shape[1], shape[1] * es, data)?
+                };
                 w.insert(name.clone(), gw);
             } else {
                 let f: Vec<u8> = (0..count).flat_map(|i| val(i).to_le_bytes()).collect();
