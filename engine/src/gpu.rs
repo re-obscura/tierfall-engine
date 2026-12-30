@@ -401,7 +401,7 @@ impl Gpu {
         if g.dot8 && g.add_pipeline("moe_q8", MOE_Q8).is_err() {
             g.dot8 = false;
         }
-        if g.dot8 && std::env::var("LMX_NOMVI").is_err() {
+        if g.dot8 && !nomvi() {
             for (n, spv) in [("mvi_l8", MVI_L8), ("mvi_l16", MVI_L16), ("mvi_l32", MVI_L32), ("mvi_l64", MVI_L64), ("mvi_l128", MVI_L128), ("mvi_l256", MVI_L256)] {
                 g.add_pipeline(n, spv)?;
             }
@@ -409,8 +409,8 @@ impl Gpu {
                 g.add_pipeline(n, spv)?;
             }
             g.mvi_q = g.buffer(MVI_RING * MVI_SLOT)?.0;
-            g.mvi_d = g.buffer(MVI_RING * 8 * 256 * 4)?.0;
-            g.mvi_s = g.buffer(MVI_RING * 8 * 256 * 4)?.0;
+            g.mvi_d = g.buffer(MVI_RING * MVI_YSLOT)?.0;
+            g.mvi_s = g.buffer(MVI_RING * MVI_YSLOT)?.0;
         }
         if deep {
             g.add_deepseek()?;
@@ -1288,8 +1288,16 @@ pub fn v4(g: &mut Gpu, w: &GpuWeight, x: u64, x_step: usize, split: (usize, usiz
 
 const MM_PART: u64 = 8 << 20;
 const MVI_RING: u64 = 8;
-const MVI_SLOT: u64 = 8 * 8192;
+const MVI_MAX_N: u64 = 8;
+const MVI_MAX_COLS: u64 = 10240;
+const MVI_SLOT: u64 = MVI_MAX_N * MVI_MAX_COLS;
+const MVI_YSLOT: u64 = MVI_MAX_N * (MVI_MAX_COLS / 32) * 4;
 const MM_TARGET_WG: usize = 192;
+
+fn nomvi() -> bool {
+    static NOMVI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NOMVI.get_or_init(|| std::env::var("LMX_NOMVI").is_ok())
+}
 
 fn kind_id(kind: &str) -> u32 {
     match kind {
@@ -1302,7 +1310,7 @@ fn kind_id(kind: &str) -> u32 {
     }
 }
 
-const MVI_PIPES: [(&str, &[u8]); 48] = [
+const MVI_PIPES: [(&str, &[u8]); 64] = [
     ("mvi_l8_n1", MVI_L8_N1),
     ("mvi_l8_n2", MVI_L8_N2),
     ("mvi_l8_n3", MVI_L8_N3),
@@ -1351,26 +1359,47 @@ const MVI_PIPES: [(&str, &[u8]); 48] = [
     ("mvi_l256_n6", MVI_L256_N6),
     ("mvi_l256_n7", MVI_L256_N7),
     ("mvi_l256_n8", MVI_L256_N8),
+    ("mvi_l192_n1", MVI_L192_N1),
+    ("mvi_l192_n2", MVI_L192_N2),
+    ("mvi_l192_n3", MVI_L192_N3),
+    ("mvi_l192_n4", MVI_L192_N4),
+    ("mvi_l192_n5", MVI_L192_N5),
+    ("mvi_l192_n6", MVI_L192_N6),
+    ("mvi_l192_n7", MVI_L192_N7),
+    ("mvi_l192_n8", MVI_L192_N8),
+    ("mvi_l320_n1", MVI_L320_N1),
+    ("mvi_l320_n2", MVI_L320_N2),
+    ("mvi_l320_n3", MVI_L320_N3),
+    ("mvi_l320_n4", MVI_L320_N4),
+    ("mvi_l320_n5", MVI_L320_N5),
+    ("mvi_l320_n6", MVI_L320_N6),
+    ("mvi_l320_n7", MVI_L320_N7),
+    ("mvi_l320_n8", MVI_L320_N8),
 ];
 
-fn mvi_pipe(cols: usize, n: usize) -> Option<&'static str> {
-    let li = match cols {
-        256 => 0,
-        512 => 1,
-        1024 => 2,
-        2048 => 3,
-        4096 => 4,
-        8192 => 5,
+fn mvi_pipe(cols: usize, n: usize) -> Option<(&'static str, usize)> {
+    let (li, lpr) = match cols {
+        256 => (0, 8),
+        512 => (1, 16),
+        1024 => (2, 32),
+        2048 => (3, 64),
+        4096 => (4, 128),
+        8192 => (5, 256),
+        6144 => (6, 64),
+        10240 => (7, 64),
         _ => return None,
     };
     if n == 0 || n > 8 {
         return None;
     }
-    MVI_PIPES.get(li * 8 + n - 1).map(|(name, _)| *name)
+    MVI_PIPES.get(li * 8 + n - 1).map(|(name, _)| (*name, 256 / lpr))
 }
 
 pub fn mm_int8(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize) -> bool {
-    let pipe = match mvi_pipe(w.cols, n) {
+    if nomvi() {
+        return false;
+    }
+    let (pipe, rps) = match mvi_pipe(w.cols, n) {
         Some(p) => p,
         None => return false,
     };
@@ -1378,7 +1407,6 @@ pub fn mm_int8(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: u
         return false;
     }
     let nb = w.cols / 32;
-    let rps = 256 / nb;
     let use_cache = std::env::var("LMX_NOQ8C").is_err();
     let hit = if use_cache { g.mvi_cache.filter(|c| c.0 == x && c.1 == x_stride && c.2 == w.cols && c.3 == n) } else { None };
     let (q, d) = if let Some(c) = hit {
@@ -1386,7 +1414,7 @@ pub fn mm_int8(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: u
     } else {
         let k = g.mvi_next % MVI_RING;
         g.mvi_next += 1;
-        let (q, d, s) = (g.mvi_q + k * MVI_SLOT, g.mvi_d + k * 8 * 256 * 4, g.mvi_s + k * 8 * 256 * 4);
+        let (q, d, s) = (g.mvi_q + k * MVI_SLOT, g.mvi_d + k * MVI_YSLOT, g.mvi_s + k * MVI_YSLOT);
         let p = Push::new().addr(x).addr(q).addr(d).addr(s).u32(w.cols as u32).u32((n * nb) as u32).u32(x_stride as u32);
         g.dispatch("q8rows", &p, (n * nb).div_ceil(32) as u32);
         g.barrier();
