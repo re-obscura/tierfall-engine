@@ -2278,6 +2278,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     let cool_on = std::env::var("LMX_COOL").map(|v| !matches!(v.as_str(), "0" | "false" | "off")).unwrap_or(true);
     let cool_rest = envi("LMX_COOL_REST", 8, 1);
     let mut rest = cool_rest;
+    let (mut cool_trig, mut probes, mut probe_ok) = (0u32, 0u32, 0u32);
     if let Some(st) = gpu_guard.as_mut() {
         st.model.writing = true;
         st.trail = None;
@@ -2403,14 +2404,17 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
                     rate_s = if tries == 0 { 0.5 * r + 0.6 * rate_p } else { 0.8 * rate_s + 0.2 * r };
                     tries += 1;
                     if was_probe {
+                        probes += 1;
                         // Half a cooldown later spec is back to plain speed: stop
                         // serving the rest of it. Otherwise finish it as planned.
                         if rate_p == 0.0 || r >= rate_p * (1.0 - margin) {
+                            probe_ok += 1;
                             cool = 0;
                             rest = cool_rest;
                             tries = 0;
                         }
                     } else if cool_on && tries >= 3 && rate_p > 0.0 && rate_s < rate_p * (1.0 - margin) {
+                        cool_trig += 1;
                         cool = rest;
                         probe_in = rest / 2;
                         rest = (rest * 2).min(coolmax);
@@ -2499,7 +2503,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     let n = out.n;
     if std::env::var("LMX_SPEC_STATS").is_ok() {
         let per = |t: u32, k: u32| if k > 0 { t as f64 / k as f64 } else { 0.0 };
-        ipc::log("info", format!("spec stats: {spec_n} verifies, {spec_tok} tokens ({:.2}/verify); copy {copy_n} checks, {copy_tok} tokens ({:.2}/check); gate skipped {skip_n}, warm plain {warm_n}; total {n} tokens; ng {}/{} pool={}", per(spec_tok, spec_n), per(copy_tok, copy_n), ng_stats.0, ng_stats.1, ng_stats.2));
+        ipc::log("info", format!("spec stats: {spec_n} verifies, {spec_tok} tokens ({:.2}/verify); copy {copy_n} checks, {copy_tok} tokens ({:.2}/check); gate skipped {skip_n}, warm plain {warm_n}; cooldown {cool_trig} probes {probes}/{probe_ok}; total {n} tokens; ng {}/{} pool={}", per(spec_tok, spec_n), per(copy_tok, copy_n), ng_stats.0, ng_stats.1, ng_stats.2));
     }
     Ok(Ok(Turn { text: out.raw, reasoning: out.reasoning, calls: out.calls, client, n, cancelled, full: !cancelled && n >= max_tokens && max_tokens < params.max_tokens, prompt: ids.len(), reused, ttft_ms, secs: first.elapsed().as_secs_f64() }))
 }
