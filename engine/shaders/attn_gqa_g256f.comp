@@ -75,25 +75,8 @@ void main() {
     }
     barrier();
 
-    // Value phase output mapping: hd=128 uses all 256 threads (4 heads each),
-    // hd=256 uses one thread per d (8 heads), other hd<=256 uses tid<hd fallback.
-    uint d;
-    uint hbase;
-    uint hcnt;
-    bool live;
-    if (p.hd == 128u) {
-        d = tid & 127u;
-        hbase = (tid >> 7) << 2u;
-        hcnt = 4u;
-        live = true;
-    } else {
-        d = tid;
-        hbase = 0u;
-        hcnt = 8u;
-        live = tid < p.hd;
-    }
-    float acc[8];
-    for (uint i = 0u; i < 8u; i++) acc[i] = 0.0;
+    float acc[G];
+    for (uint h = 0u; h < G; h++) acc[h] = 0.0;
     uint warp = tid >> 5;
     uint lane = tid & 31u;
     uint jj = tid % TK;
@@ -168,8 +151,8 @@ void main() {
             s = subgroupAdd(s);
             if (lane == 0u) lrun[warp] = lrun[warp] * alpha[warp] + s;
         }
-        for (uint i = 0u; i < hcnt; i++) acc[i] *= alpha[hbase + i];
-        if (live) {
+        for (uint h = 0u; h < G; h++) acc[h] *= alpha[h];
+        if (tid < p.hd) {
             for (uint k = 0u; k < cnt; k++) {
                 uint jx = j0 + k;
                 uint vrw;
@@ -182,22 +165,19 @@ void main() {
                     vrw = (tk * p.nkmax + jx) * p.n_kv + kvh;
                 }
                 KVP vr = kv_scr(p.vg, vrw, hw);
-                float v = kv_val(vr, 0u, d, p.hd, p.kvq);
-                for (uint i = 0u; i < hcnt; i++) {
-                    uint h = hbase + i;
-                    if (h >= p.group) break;
-                    acc[i] += ps[h * TK + k] * v;
+                float v = kv_val(vr, 0u, tid, p.hd, p.kvq);
+                for (uint h = 0u; h < G; h++) {
+                    acc[h] += ps[h * TK + k] * v;
                 }
             }
         }
         barrier();
     }
-    if (live) {
-        for (uint i = 0u; i < hcnt; i++) {
-            uint h = hbase + i;
+    if (tid < p.hd) {
+        for (uint h = 0u; h < G; h++) {
             if (h >= p.group) break;
             uint ob = (tk * p.n_head + h0 + h) * p.hd;
-            float a = acc[i];
+            float a = acc[h];
             float l = lrun[h];
             if (p.has_sink != 0u) {
                 float sk = p.sinks.v[h0 + h];
@@ -206,7 +186,7 @@ void main() {
                 a *= f;
                 l = l * f + exp(sk - m2);
             }
-            p.o.v[ob + d] = a / l / (1.0 + exp(-p.gate.v[ob + d]));
+            p.o.v[ob + tid] = a / l / (1.0 + exp(-p.gate.v[ob + tid]));
         }
     }
 }
