@@ -397,6 +397,7 @@ impl Gpu {
             ("mm8s", MM8S),
             ("mm8t", MM8T),
             ("mm8s32", MM8S32),
+            ("mtp_cat", MTP_CAT),
         ] {
             if cfg!(target_os = "macos") && matches!(n, "t_attf" | "t_attbq") {
                 continue;
@@ -1011,6 +1012,13 @@ impl Gpu {
     }
 
     pub fn barrier(&mut self) {
+        // A pipeline barrier separates independent read/write groups; a quantized-input
+        // cache entry from before the barrier can belong to a scratch buffer whose contents
+        // were rewritten in between (same address, same shape, new data). mm_kq/native
+        // callers populate the cache after their internal q8rows barrier, so consecutive
+        // projections on one unchanged input still hit within a group.
+        self.mvi_cache = None;
+        self.mm8_s_valid = false;
         self.begin();
         let mb = [vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
