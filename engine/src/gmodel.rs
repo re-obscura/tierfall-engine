@@ -160,6 +160,7 @@ pub struct GpuModel {
     kv_pt: usize,
     kv_row: usize,
     kv_q8: bool,
+    kblk_q8: bool,
     kv_page_bytes: u64,
     kv_pages: usize,
     kv_slot: Vec<Vec<usize>>,
@@ -295,6 +296,11 @@ fn kv_words_h(hd: usize, q8: bool) -> usize {
     if q8 { hd / 4 + hd / 64 } else { hd / 2 }
 }
 
+/// Words per indexer K block: fp16 pairs, or q8_0-style int8 + one f32 scale per 32 dims.
+fn kblk_words_h(ihd: usize, q8: bool) -> usize {
+    if q8 { ihd / 4 + ihd / 32 } else { ihd / 2 }
+}
+
 /// Cache capacity LMX_KVC_BLOCKS: power of two >= 1024, default 8192.
 fn kvc_blocks_spec(v: Option<&str>) -> usize {
     v.and_then(|s| s.parse::<usize>().ok()).filter(|p| *p >= 1024 && p.is_power_of_two()).unwrap_or(8192)
@@ -318,6 +324,17 @@ pub fn gpu_kind(ty: u32) -> Option<u32> {
         29 => Some(17),
         _ => None,
     }
+}
+
+static KBLK_Q8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// LMX_KBLK_Q8: default off (0/false/off/unset = old fp16 K blocks).
+fn kblk_q8_parse(v: Option<&str>) -> bool {
+    matches!(v.unwrap_or_default().trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
+}
+
+fn kblk_q8_on() -> bool {
+    *KBLK_Q8.get_or_init(|| kblk_q8_parse(std::env::var("LMX_KBLK_Q8").ok().as_deref()))
 }
 
 static EXPEC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -664,6 +681,10 @@ impl GpuModel {
         };
         let max_t = if idx.is_some() || c.mla.is_some() || (dm.nh / dm.nkv.max(1) <= 8 && dm.hd <= 512) { max_t } else { max_t.min(MAX_KEYS) };
         let (ih, ihd) = idx.unwrap_or((1, 128));
+        // LMX_KBLK_Q8: pack indexer K blocks as q8 (32-dim groups) instead of fp16.
+        // Falls back to fp16 when ihd is not a multiple of 32 or outside [32, 512].
+        let kblk_q8 = kblk_q8_on() && idx.is_some() && ihd >= 32 && ihd <= 512 && ihd % 32 == 0;
+        let kblk_words = kblk_words_h(ihd, kblk_q8);
         // LMX_IDX_CTX caps the indexer/context scratch allocated at load (default: max_t).
         // At 100K (131072 cap) this saves ~277 MB VRAM vs 512K -> ~+216 expert slots on IQ3_S.
         let idx_max_t = std::env::var("LMX_IDX_CTX").ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v.max(4096)).unwrap_or(max_t).min(max_t);
@@ -805,7 +826,7 @@ impl GpuModel {
                 let (va, vb) = g.buffer((max_pages * 8) as u64)?;
                 kc.push(Some(B { a: ka, b: kb }));
                 vc.push(Some(B { a: va, b: vb }));
-                let (ba, bb) = g.buffer((nblk * ihd * 2) as u64)?;
+                let (ba, bb) = g.buffer((nblk * kblk_words * 4) as u64)?;
                 kblk.push(Some(B { a: ba, b: bb }));
                 let ps = (4 * ihd * 4) as u64;
                 let (pa, pb) = g.buffer(ps)?;
@@ -837,7 +858,7 @@ impl GpuModel {
             let (va, vb) = g.buffer((max_pages * 8) as u64)?;
             kc.push(Some(B { a: ka, b: kb }));
             vc.push(Some(B { a: va, b: vb }));
-            let (ba, bb) = g.buffer((nblk * ihd * 2) as u64)?;
+            let (ba, bb) = g.buffer((nblk * kblk_words * 4) as u64)?;
             kblk.push(Some(B { a: ba, b: bb }));
             let ps = (4 * ihd * 4) as u64;
             let (pa, pb) = g.buffer(ps)?;
@@ -1006,6 +1027,7 @@ impl GpuModel {
             kv_pt,
             kv_row,
             kv_q8,
+            kblk_q8,
             kv_page_bytes,
             kv_pages: 0,
             kv_slot: Vec::new(),
@@ -1799,7 +1821,8 @@ impl GpuModel {
                     (kb.a, 0u32, 0u32)
                 };
                 let p = Push::new().addr(pooled.a).addr(knw).addr(br.a).addr(kb.a).addr(blkver_a).u32(b0 as u32).u32(ihd as u32).u32(dm.rd as u32).f32(eps).u32(ver_on).u32(klid).u32(self.idx_nblk as u32);
-                self.g.dispatch("idx_blk", &p, (b1 - b0) as u32);
+                let blk_pipe = if self.kblk_q8 { "idx_blk_q8" } else { "idx_blk" };
+                self.g.dispatch(blk_pipe, &p, (b1 - b0) as u32);
             }
             if sparse {
                 let qnw = self.w[&format!("blk.{l}.indexer.q_norm.weight")].qs;
@@ -1815,9 +1838,14 @@ impl GpuModel {
                     let p = Push::new().addr(iq.at(t0 * ih * ihd)).addr(kb.a).addr(isc.a).u32((pos0 + t0) as u32).u32(NSEL as u32).u32(stride as u32).u32(ih as u32).u32(ihd as u32).u32((ih * ihd) as u32).u32(m_n as u32);
                     let gx = groups(max_cb, 256);
                     if m_n == 1 {
-                        self.g.dispatch2("idx_score", &p, gx, 1);
+                        let pipe = if self.kblk_q8 { "idx_score_q8" } else { "idx_score" };
+                        self.g.dispatch2(pipe, &p, gx, 1);
                     } else {
-                        let (pipe, tok) = if m_n <= 2 { ("idx_score2", 2) } else if m_n <= 4 { ("idx_score4", 4) } else { ("idx_score8", 8) };
+                        let (pipe, tok) = if m_n <= 2 {
+                            if self.kblk_q8 { ("idx_score2_q8", 2) } else { ("idx_score2", 2) }
+                        } else if m_n <= 4 {
+                            if self.kblk_q8 { ("idx_score4_q8", 4) } else { ("idx_score4", 4) }
+                        } else if self.kblk_q8 { ("idx_score8_q8", 8) } else { ("idx_score8", 8) };
                         self.g.dispatch2(pipe, &p, gx, ((m_n + tok - 1) / tok) as u32);
                     }
                     self.g.barrier();
@@ -4865,5 +4893,112 @@ mod expec_tests {
         assert!(!expec_parse(Some("0")));
         assert!(!expec_parse(Some("false")));
         assert!(!expec_parse(Some("OFF")));
+    }
+}
+
+#[cfg(test)]
+mod kblk_q8_tests {
+    use super::*;
+
+    /// GLSL round() is round-to-nearest-even (SPIR-V RoundEven).
+    fn round_even(x: f32) -> i32 {
+        let f = x.floor();
+        let d = x - f;
+        let r = if d > 0.5 { f + 1.0 } else if d < 0.5 { f } else if (f as i32) % 2 == 0 { f } else { f + 1.0 };
+        r as i32
+    }
+
+    fn pack_group(v: &[f32; 32]) -> ([u32; 8], f32) {
+        let amax = v.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+        let dd = amax / 127.0;
+        let inv = if dd > 0.0 { 1.0 / dd } else { 0.0 };
+        let mut words = [0u32; 8];
+        for j in 0..8 {
+            let mut w = 0u32;
+            for c in 0..4 {
+                let q = round_even(v[j * 4 + c] * inv).clamp(-127, 127);
+                w |= ((q as i8 as u8 as u32) & 255u32) << (8 * c);
+            }
+            words[j] = w;
+        }
+        (words, dd)
+    }
+
+    fn q_at(words: &[u32], d: usize) -> i32 {
+        (words[d >> 2] << (24 - 8 * (d & 3))) as i32 >> 24
+    }
+
+    /// Mirrors kvpage.glsl / idx_scorek.glsl scalar u32 + f32 scale decode.
+    fn unpack(words: &[u32], scales: &[f32], d: usize) -> f32 {
+        q_at(words, d) as f32 * scales[d >> 5]
+    }
+
+    fn check_group(v: &[f32; 32]) {
+        let (words, dd) = pack_group(v);
+        let scales = [dd];
+        let amax = v.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+        for d in 0..32 {
+            let q = q_at(&words, d);
+            assert!((-127..=127).contains(&q), "int8 range: {q}");
+            let recon = unpack(&words, &scales, d);
+            let err = (v[d] - recon).abs();
+            // Quantization step dd/2 plus f32 scale/div roundoff; clamp never binds
+            // because amax/dd = 127 by construction.
+            assert!(err <= dd * 0.5 + amax * 1e-5 + 1e-6, "d={d} x={} recon={recon} err={err} dd={dd}", v[d]);
+        }
+    }
+
+    #[test]
+    fn lmx_kblk_q8_env_parsing() {
+        for off in [None, Some("0"), Some("false"), Some("OFF"), Some(""), Some("bogus")] {
+            assert!(!kblk_q8_parse(off), "off={off:?}");
+        }
+        for on in [Some("1"), Some("true"), Some("ON"), Some(" TRUE ")] {
+            assert!(kblk_q8_parse(on), "on={on:?}");
+        }
+    }
+
+    #[test]
+    fn kblk_stride_words_matches_layout() {
+        assert_eq!(kblk_words_h(128, false), 64); // 256 B fp16
+        assert_eq!(kblk_words_h(128, true), 36);  // 32 int8 words + 4 f32 scales = 144 B
+        assert_eq!(kblk_words_h(32, true), 9);    // 8 + 1 = 36 B
+        assert_eq!(kblk_words_h(512, true), 144); // 128 + 16 = 576 B
+    }
+
+    #[test]
+    fn q8_pack_unpack_roundtrip_and_error() {
+        check_group(&[0.0; 32]);
+        check_group(&[1.0; 32]);
+        check_group(&[-1.0; 32]);
+        let mut spike = [0.0f32; 32];
+        spike[17] = 3.5;
+        check_group(&spike);
+        let mut alt = [0.0f32; 32];
+        for d in 0..32 {
+            alt[d] = if d & 1 == 0 { 0.75 } else { -0.75 };
+        }
+        check_group(&alt);
+
+        let mut st = 0x12345678u32;
+        for _ in 0..64 {
+            let mut v = [0.0f32; 32];
+            for d in 0..32 {
+                st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                let u = (st >> 8) as f32 / (1u32 << 24) as f32;
+                v[d] = (u * 2.0 - 1.0) * (((st & 7) + 1) as f32);
+            }
+            check_group(&v);
+        }
+        // Exact extreme: full-scale ±amax maps to ±127 and round-trips to amax.
+        let mut full = [0.0f32; 32];
+        full[3] = -2.0;
+        full[9] = 2.0;
+        let (words, dd) = pack_group(&full);
+        assert_eq!(dd, 2.0 / 127.0);
+        assert_eq!(q_at(&words, 0), 0);
+        assert_eq!(q_at(&words, 3), -127);
+        assert_eq!(q_at(&words, 9), 127);
+        assert!((unpack(&words, &[dd], 9) - 2.0).abs() < 1e-6);
     }
 }

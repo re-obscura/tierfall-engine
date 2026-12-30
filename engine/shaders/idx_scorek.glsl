@@ -24,6 +24,13 @@ layout(push_constant) uniform P {
 
 shared float q[TOK * 512];
 
+#ifdef KBLK_Q8
+float kblk_q8_val(uint kb, uint qw, uint d) {
+    uint w = p.kblk.v[kb + (d >> 2u)];
+    return float(int(w << (24u - 8u * (d & 3u))) >> 24) * uintBitsToFloat(p.kblk.v[kb + qw + (d >> 5u)]);
+}
+#endif
+
 #define ACC_D(j, d) { uint qb = uint(j) * nq + qo + 2u * i; d += q[qb] * k.x + q[qb + 1u] * k.y; }
 #define ADD_MAX(d, s) s += max(d, 0.0);
 #define STORE_S(j, s) if (uint(j) < cnt) { uint tk = gtok + uint(j); uint pos = p.pos0 + tk; uint cb = pos >> 2; if (cb > p.nsel && b < cb) p.sc.v[tk * p.stride + b] = s * inv; }
@@ -46,6 +53,10 @@ void main() {
     uint b = b0 + lid;
     if (b >= cb_max) return;
     uint hw = p.hd / 2u;
+#ifdef KBLK_Q8
+    uint qw = p.hd / 4u;
+    uint kb = b * (qw + p.hd / 32u);
+#endif
     float s0 = 0.0, s1 = 0.0;
 #if TOK >= 4
     float s2 = 0.0, s3 = 0.0;
@@ -63,7 +74,11 @@ void main() {
         float d4 = 0.0, d5 = 0.0, d6 = 0.0, d7 = 0.0;
 #endif
         for (uint i = 0u; i < hw; i++) {
+#ifdef KBLK_Q8
+            vec2 k = vec2(kblk_q8_val(kb, qw, 2u * i), kblk_q8_val(kb, qw, 2u * i + 1u));
+#else
             vec2 k = unpackHalf2x16(p.kblk.v[b * hw + i]);
+#endif
             ACC_D(0, d0);
             ACC_D(1, d1);
 #if TOK >= 4
