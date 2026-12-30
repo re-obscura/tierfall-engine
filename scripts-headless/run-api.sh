@@ -21,6 +21,17 @@
 set -euo pipefail
 # Prefer killing the inference engine rather than the desktop/editor on OOM.
 echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true
+# Run the engine in a transient user scope with a hard memory cap so an OOM
+# inside the engine can never take down the desktop/OpenCode service.
+# Override with LMX_SCOPE=0, LMX_SCOPE_MAX/HIGH/SWAP (systemd unit sizes).
+if [ -z "${LMX_SCOPE:-}" ] && command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+  export LMX_SCOPE=1
+  exec systemd-run --user --quiet --scope \
+    -p "MemoryHigh=${LMX_SCOPE_HIGH:-24G}" \
+    -p "MemoryMax=${LMX_SCOPE_MAX:-26G}" \
+    -p "MemorySwapMax=${LMX_SCOPE_SWAP:-6G}" \
+    "$0" "$@"
+fi
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 export LMX_MODELS="${LMX_MODELS:-$HOME/.local/share/LocalMaxxer/models}"
 export LMX_KV_HOST="${LMX_KV_HOST:-1}"
