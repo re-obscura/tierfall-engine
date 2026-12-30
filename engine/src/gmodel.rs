@@ -541,6 +541,31 @@ fn lcnu_scale() -> f32 {
     *LCNU_SCALE.get_or_init(|| lcnu_scale_parse(std::env::var("LMX_LCNU_SCALE").ok().as_deref()))
 }
 
+/// LMX_DECAY: per-token decay of residency counts, clamped to 0.9..=1.0 (default 0.995).
+fn decay_parse(v: Option<&str>) -> f32 {
+    v.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.9, 1.0))
+        .unwrap_or(0.995)
+}
+
+static DECAY: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+
+fn decay_value() -> f32 {
+    *DECAY.get_or_init(|| decay_parse(std::env::var("LMX_DECAY").ok().as_deref()))
+}
+
+static NESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// LMX_NESTED: default off (0/false/off/unset = exact slot classes only).
+fn nested_parse(v: Option<&str>) -> bool {
+    matches!(v.unwrap_or_default().trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
+}
+
+fn nested_on() -> bool {
+    *NESTED.get_or_init(|| nested_parse(std::env::var("LMX_NESTED").ok().as_deref()))
+}
+
 const CBK_PIPES: &[(u32, &str, &str, &str, &str)] = &[
     (4, "moen_gu", "moen_gu_k4_cb", "moen_gu_k4_cb_m4", "moen_gu_k4_cb_m5"),
     (5, "moen_gu", "moen_gu_k5_cb", "moen_gu_k5_cb_m4", "moen_gu_k5_cb_m5"),
@@ -835,6 +860,72 @@ fn density_victim<F: Fn(usize, usize) -> bool>(
     eligible: F,
 ) -> Option<(usize, f32)> {
     density_victim_w(owner, &|k| counts[k], exp_sizes, ne, eligible)
+}
+
+/// Hits/MiB of `key` over the physical bytes of the slot it occupies.
+fn slot_density_w<W: Fn(usize) -> f32>(w: &W, key: usize, slot_bytes: u64) -> f32 {
+    w(key) / (slot_bytes.max(1) as f32 / ((1u64 << 20) as f32))
+}
+
+/// Resident slot with the lowest hits/MiB counted against its physical slot bytes.
+fn density_victim_nested_w<W: Fn(usize) -> f32, F: Fn(usize, usize) -> bool>(
+    owner: &[Option<usize>],
+    w: &W,
+    slot_class: &[usize],
+    class_size: &[u64],
+    eligible: F,
+) -> Option<(usize, f32)> {
+    owner
+        .iter()
+        .enumerate()
+        .filter(|(s, o)| match o {
+            Some(k) if *k != KV_OWN => eligible(*s, *k),
+            _ => false,
+        })
+        .map(|(s, o)| (s, slot_density_w(w, o.unwrap(), class_size[slot_class[s]])))
+        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
+}
+
+/// Nested-class warm picks: a free slot of class `c` can host any candidate with
+/// `layer_class <= c`. Slots are filled from smallest class upward with the
+/// highest-weight fitting candidate (density over the occupied slot's bytes),
+/// so small slots stay reserved for small experts.
+fn warm_picks_nested_w<W: Fn(usize) -> f32>(
+    w: &W,
+    ne: usize,
+    dense: &[bool],
+    layer_class: &[usize],
+    slot_of: &HashMap<usize, usize>,
+    max: usize,
+    free: Vec<Vec<usize>>,
+) -> (Vec<(usize, usize)>, Vec<usize>) {
+    let mut cand: Vec<usize> = (0..dense.len() * ne).filter(|k| !slot_of.contains_key(k) && !dense[k / ne]).collect();
+    cand.sort_by(|a, b| w(*b).total_cmp(&w(*a)).then(a.cmp(b)));
+    let mut used = vec![false; cand.len()];
+    let mut picks = Vec::new();
+    for (c, mut slots) in free.into_iter().enumerate() {
+        if picks.len() >= max {
+            break;
+        }
+        while let Some(s) = slots.pop() {
+            if picks.len() >= max {
+                break;
+            }
+            let Some(i) = cand.iter().enumerate().position(|(i, &k)| !used[i] && layer_class[k / ne] <= c) else { break };
+            used[i] = true;
+            picks.push((cand[i], s));
+        }
+    }
+    let mut ahead = Vec::new();
+    for (i, &k) in cand.iter().enumerate() {
+        if !used[i] {
+            if ahead.len() >= max {
+                break;
+            }
+            ahead.push(k);
+        }
+    }
+    (picks, ahead)
 }
 
 impl GpuModel {
@@ -3554,7 +3645,11 @@ impl GpuModel {
             self.owner[s] = Some(KV_OWN);
             return Ok(s);
         }
-        let victim = density_victim(&self.owner, &self.counts, &self.exp_sizes, self.dm.ne, |s, _| fits(self, s)).map(|(s, _)| s);
+        let victim = if nested_on() {
+            density_victim_nested_w(&self.owner, &|k| self.counts[k], &self.slot_class, &self.class_size, |s, _| fits(self, s)).map(|(s, _)| s)
+        } else {
+            density_victim(&self.owner, &self.counts, &self.exp_sizes, self.dm.ne, |s, _| fits(self, s)).map(|(s, _)| s)
+        };
         match victim {
             Some(s) => {
                 let old = self.owner[s].unwrap();
@@ -3677,7 +3772,11 @@ impl GpuModel {
             return Ok(0);
         }
         let ne = self.dm.ne;
-        let (picks, ahead) = warm_picks_w(&|k| self.weight(k), &self.exp_sizes, ne, &self.dense, &self.layer_class, &self.slot_of, max, free);
+        let (picks, ahead) = if nested_on() {
+            warm_picks_nested_w(&|k| self.weight(k), ne, &self.dense, &self.layer_class, &self.slot_of, max, free)
+        } else {
+            warm_picks_w(&|k| self.weight(k), &self.exp_sizes, ne, &self.dense, &self.layer_class, &self.slot_of, max, free)
+        };
         let cpu = Arc::clone(&self.cpu);
         let bytes: Vec<&[u8]> = picks.iter().map(|p| p.0).chain(ahead.iter().copied()).flat_map(|k| cpu.expert_bytes(k / ne, k % ne)).collect();
         crate::os::prefetch(&bytes);
@@ -3782,7 +3881,7 @@ impl GpuModel {
     }
 
     fn maintain_inner(&mut self, n_tok: usize, max_swaps: usize) -> Result<(), String> {
-        let decay = 0.995f32.powi(n_tok as i32);
+        let decay = decay_value().powi(n_tok as i32);
         for c in self.counts.iter_mut() {
             *c *= decay;
         }
@@ -3809,34 +3908,69 @@ impl GpuModel {
         let ne = self.dm.ne;
         let weights = self.weights();
         let w = |k| weights[k];
+        let nested = nested_on();
         let mut cand: Vec<(f32, usize)> = (0..self.counts.len())
             .filter(|k| w(*k) > 0.5 && !self.slot_of.contains_key(k))
-            .map(|k| (expert_density_w(&w, &self.exp_sizes, ne, k), k))
+            .map(|k| (if nested { w(k) } else { expert_density_w(&w, &self.exp_sizes, ne, k) }, k))
             .collect();
         cand.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         cand.truncate(most);
+        let mut free: Vec<Vec<usize>> = Vec::new();
+        if nested {
+            free = vec![Vec::new(); self.class_size.len()];
+            for (s, o) in self.owner.iter().enumerate().rev() {
+                if o.is_none() {
+                    free[self.slot_class[s]].push(s);
+                }
+            }
+        }
         let cpu = Arc::clone(&self.cpu);
         let mut moves: Vec<(vk::Buffer, u64, Vec<&[u8]>)> = Vec::new();
         for (i, (cnt, key)) in cand.into_iter().enumerate() {
             let kc = self.layer_class[key / ne];
             let mib = expert_slot_bytes(&self.exp_sizes, key / ne) as f32 / ((1u64 << 20) as f32);
             let room = self.slot_of.len() < self.exp_cap;
-            let slot = match (0..self.owner.len()).find(|&s| room && self.owner[s].is_none() && self.slot_class[s] == kc) {
-                Some(s) => s,
-                None => {
-                    let Some((vs, vc)) = density_victim_w(&self.owner, &w, &self.exp_sizes, ne, |s, _| self.slot_class[s] == kc) else {
-                        continue;
-                    };
-                    // Victim and candidate share class kc, so multiplying by mib
-                    // keeps the hysteresis margin in weight units (counts when off).
-                    if vc * times + (if i < sure { plus } else { extra }) / mib >= cnt {
-                        continue;
+            let slot = if nested {
+                match (kc..free.len()).find(|&c| room && !free[c].is_empty()) {
+                    Some(c) => {
+                        let s = free[c].pop().unwrap();
+                        Some(s)
                     }
-                    let old = self.owner[vs].take().unwrap();
-                    self.set_slot(old, None);
-                    vs
+                    None => {
+                        let Some((vs, vc)) = density_victim_nested_w(&self.owner, &w, &self.slot_class, &self.class_size, |s, _| self.slot_class[s] >= kc) else {
+                            continue;
+                        };
+                        let bytes = self.class_size[self.slot_class[vs]];
+                        let slot_mib = bytes as f32 / ((1u64 << 20) as f32);
+                        // Both densities use the victim's occupied slot bytes, so the
+                        // hysteresis margin stays in weight units (counts when off).
+                        if vc * times + (if i < sure { plus } else { extra }) / slot_mib >= slot_density_w(&w, key, bytes) {
+                            continue;
+                        }
+                        let old = self.owner[vs].take().unwrap();
+                        self.set_slot(old, None);
+                        Some(vs)
+                    }
+                }
+            } else {
+                match (0..self.owner.len()).find(|&s| room && self.owner[s].is_none() && self.slot_class[s] == kc) {
+                    Some(s) => Some(s),
+                    None => {
+                        let Some((vs, vc)) = density_victim_w(&self.owner, &w, &self.exp_sizes, ne, |s, _| self.slot_class[s] == kc) else {
+                            continue;
+                        };
+                        // Victim and candidate share class kc, so multiplying by mib
+                        // keeps the hysteresis margin in weight units (counts when off).
+                        if vc * times + (if i < sure { plus } else { extra }) / mib >= cnt {
+                            continue;
+                        }
+                        let old = self.owner[vs].take().unwrap();
+                        self.set_slot(old, None);
+                        Some(vs)
+                    }
                 }
             };
+            let Some(slot) = slot else { continue; };
             let (_, buf, off) = self.slots[slot];
             moves.push((buf, off, cpu.expert_bytes(key / ne, key % ne).to_vec()));
             self.owner[slot] = Some(key);
@@ -5225,6 +5359,91 @@ mod expert_cache_tests {
         let cnt = expert_density(&counts, &sz, NE, 4 * NE + 1);
         let (times, plus) = (1.5, 0.5);
         assert_eq!(vc * times + plus / mib >= cnt, counts[4 * NE] * times + plus >= counts[4 * NE + 1]);
+    }
+
+    #[test]
+    fn lmx_decay_parsing_and_clamping() {
+        assert_eq!(decay_parse(None), 0.995);
+        assert_eq!(decay_parse(Some(" 0.999 ")), 0.999);
+        assert_eq!(decay_parse(Some("0.9")), 0.9);
+        assert_eq!(decay_parse(Some("1.0")), 1.0);
+        assert_eq!(decay_parse(Some("0.5")), 0.9);
+        assert_eq!(decay_parse(Some("2.0")), 1.0);
+        for v in ["", "nan", "inf", "-inf", "junk"] {
+            assert_eq!(decay_parse(Some(v)), 0.995, "expected default decay for {v:?}");
+        }
+    }
+
+    #[test]
+    fn lmx_nested_switch_parsing() {
+        assert!(!nested_parse(None));
+        for v in ["", "0", "false", "OFF", " no "] {
+            assert!(!nested_parse(Some(v)), "expected off for {v:?}");
+        }
+        for v in ["1", "true", "on", " TRUE ", "On"] {
+            assert!(nested_parse(Some(v)), "expected on for {v:?}");
+        }
+    }
+
+    #[test]
+    fn nested_warm_picks_place_smaller_expert_in_larger_free_slot() {
+        let sz = sizes();
+        let (cs, lc) = layout(&sz);
+        let dense = vec![false; NL];
+        let slot_of = HashMap::new();
+        let mut counts = vec![0.0; NL * NE];
+        counts[1] = 20.0;
+        counts[4 * NE] = 5.0;
+
+        // Only a big free slot: exact classes cannot place the hot light expert
+        // and fall back to the cold heavy expert; nested picks the light one.
+        let free = vec![vec![], vec![4]];
+        assert_eq!(warm_picks_w(&|k| counts[k], &sz, NE, &dense, &lc, &slot_of, 1, free.clone()).0, vec![(4 * NE, 4)]);
+        let (picks, _) = warm_picks_nested_w(&|k| counts[k], NE, &dense, &lc, &slot_of, 1, free);
+        assert_eq!(picks, vec![(1, 4)]);
+        assert!(cs[1] >= expert_slot_bytes(&sz, 1));
+        assert_eq!(slot_density_w(&|k| counts[k], 1, cs[1]), counts[1] / (cs[1] as f32 / ((1u64 << 20) as f32)));
+
+        // Both slots free: smallest class upward keeps slot 0 for the light expert.
+        counts[4 * NE] = 30.0;
+        let (picks, ahead) = warm_picks_nested_w(&|k| counts[k], NE, &dense, &lc, &slot_of, 2, vec![vec![0], vec![4]]);
+        assert_eq!(picks, vec![(1, 0), (4 * NE, 4)]);
+        assert!(ahead.iter().all(|&k| k != 1 && k != 4 * NE));
+    }
+
+    #[test]
+    fn nested_victim_density_uses_occupied_slot_bytes() {
+        let sz = sizes();
+        let (cs, _) = layout(&sz);
+        let light = 1;
+        let heavy = 4 * NE;
+        let mut counts = vec![0.0; NL * NE];
+        counts[light] = 25.0;
+        counts[heavy] = 30.0;
+        let slot_class = vec![0, 1, 1];
+        // Light expert nested in a big slot (1), heavy expert in a big slot (2).
+        let owner = vec![None, Some(light), Some(heavy)];
+        let victim = density_victim_nested_w(&owner, &|k| counts[k], &slot_class, &cs, |_, _| true);
+        assert_eq!(victim, Some((1, slot_density_w(&|k| counts[k], light, cs[1]))));
+        // Candidate size would have ranked heavy (30/1.32 < 25/0.86) as the victim.
+        assert!(victim.unwrap().1 < slot_density_w(&|k| counts[k], heavy, cs[1]));
+        // KV_OWN is never evicted.
+        let owner = vec![Some(KV_OWN), Some(light), Some(heavy)];
+        assert_eq!(density_victim_nested_w(&owner, &|k| counts[k], &slot_class, &cs, |_, _| true), victim);
+    }
+
+    #[test]
+    fn nested_hysteresis_compares_occupied_slot_density() {
+        let sz = sizes();
+        let (cs, _) = layout(&sz);
+        let bytes = cs[1];
+        let mib = bytes as f32 / ((1u64 << 20) as f32);
+        let w = |k| if k == 0 { 20.0 } else { 10.0 };
+        let vc = slot_density_w(&w, 1, bytes);
+        let cnt = slot_density_w(&w, 0, bytes);
+        let margin = 4.0 / mib;
+        assert!(vc * 1.5 + margin < cnt);
+        assert_eq!(vc * 1.5 + margin >= cnt, w(1) * 1.5 + 4.0 >= w(0));
     }
 
     #[test]
