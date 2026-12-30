@@ -928,15 +928,34 @@ impl GpuState {
     }
 
     fn check(&mut self, anchor: u32, guess: &[u32], params: &GenParams, rng: &mut u64, bans: &[u32]) -> Result<(Vec<u32>, u32), String> {
+        match self.check_once(anchor, guess, params, rng, bans) {
+            Err(e) if e == crate::gmodel::LATE => {
+                self.again()?;
+                self.check_once(anchor, guess, params, rng, bans)
+            }
+            r => r,
+        }
+    }
+
+    fn check_once(&mut self, anchor: u32, guess: &[u32], params: &GenParams, rng: &mut u64, bans: &[u32]) -> Result<(Vec<u32>, u32), String> {
         let (s, c) = self.live.as_mut().ok_or("no active session")?;
         let mut toks = Vec::with_capacity(guess.len() + 1);
         toks.push(anchor);
         toks.extend_from_slice(guess);
+        let mtp_sync = self.model.mtp && !self.mtp_broken;
+        if mtp_sync {
+            // forward_verify's checkpoint rollback restores every state buffer,
+            // including the MTP layer's partial indexer block, which the target
+            // layers never update. Save the real prefix state first.
+            self.model.mtp_save_ik();
+        }
         let before = s.clone();
         let lg = match self.model.forward_verify(s, &toks, false) {
             Ok(v) => v,
             Err(e) => {
-                self.live = None;
+                if e != crate::gmodel::LATE {
+                    self.live = None;
+                }
                 return Err(e);
             }
         };
@@ -950,16 +969,23 @@ impl GpuState {
             acc += 1;
         };
         if acc < guess.len() {
-            self.model.rollback_to(s, &before, &toks, acc)?;
+            if let Err(e) = self.model.rollback_to(s, &before, &toks, acc) {
+                self.live = None;
+                return Err(e);
+            }
         }
-        if self.model.mtp && !self.mtp_broken {
+        if mtp_sync {
+            self.model.mtp_restore_ik();
             if let Err(e) = self.model.mtp_fill_chunk(&toks[..=acc], before.pos) {
                 self.live = None;
                 return Err(e);
             }
         }
         c.extend_from_slice(&toks[..=acc]);
-        self.model.maintain_n(acc + 1, 3)?;
+        if let Err(e) = self.model.maintain_n(acc + 1, 3) {
+            self.live = None;
+            return Err(e);
+        }
         let pool_on = self.pool.enabled() && self.pool.w() > 0.0;
         if pool_on {
             self.pool.observe_many(&toks[..=acc]);
@@ -2616,7 +2642,8 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         }
         if !written.is_empty() {
             written.push(t);
-            let guess = if out.call.is_some() { seen_before(&written, left.min(gpu_guard.as_ref().map(|st| st.model.df_ck).unwrap_or(crate::gmodel::DF_CK_DEFAULT))) } else { Vec::new() };
+            let guess_max = gpu_guard.as_ref().map(|st| if has_mtp { st.model.ck_cap } else { st.model.df_ck }).unwrap_or(crate::gmodel::DF_CK_DEFAULT);
+            let guess = if out.call.is_some() { seen_before(&written, left.min(guess_max)) } else { Vec::new() };
             if guess.len() >= 2 {
                 match gpu_guard.as_mut().unwrap().check(t, &guess, params, &mut rng, &bans) {
                     Ok((acc, nt)) => {
@@ -2684,7 +2711,11 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
                         next = Some(nt);
                         continue;
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if was_probe {
+                            probe = true;
+                        }
+                    }
                     Err(e) => {
                         ipc::log("error", format!("MTP spec failed: {e}"));
                         st.mtp_broken = true;
@@ -2796,6 +2827,9 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         st.stop = None;
         if st.model.mtp && st.mtp_broken {
             st.live = None;
+            st.snap = None;
+            st.base = None;
+            st.mtp_broken = false;
         }
         let (su, stt) = st.model.cached_experts();
         crate::telemetry::cache_end(st.model.hits, st.model.misses, st.model.swaps, su, stt);

@@ -1221,8 +1221,7 @@ impl GpuModel {
         };
         let mtp_plan = mtp || dfl_plan;
         let ck_slots = if mtp_plan { ck_cap as u64 } else { 1 };
-        let hprev_bufs = (2 + usize::from(cfg!(windows))) as u64 * (dm.r as u64 * 4);
-        let mtp_extra = if mtp_plan { state_bytes.iter().map(|s| s.1).sum::<u64>() * ck_slots + (8 * c.vocab * 4) as u64 + hprev_bufs } else { 0 } + if dfl_plan { 420u64 << 20 } else { 0 };
+        let mtp_extra = if mtp_plan { state_bytes.iter().map(|s| s.1).sum::<u64>() * ck_slots + (8 * c.vocab * 4) as u64 } else { 0 } + if dfl_plan { 420u64 << 20 } else { 0 };
         let free = vram_budget.saturating_sub(g.vram_used + margin + mtp_extra);
         let cap = std::env::var("LMX_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
         let n_attn = kc.iter().filter(|k| k.is_some()).count();
@@ -2401,9 +2400,10 @@ impl GpuModel {
         self.mtp_step(src_tok, tok, pos, false).map(|_| ())
     }
 
-    fn mtp_save_ik(&mut self) {
+    pub fn mtp_save_ik(&mut self) {
         if let (Some(ck), Some(part)) = (self.mtp_ik, self.ikpart.get(self.cpu.cfg.n_layer).copied().flatten()) {
             self.g.copy(part.b, 0, ck.b, 0, self.mtp_ik_bytes);
+            self.g.barrier();
         }
     }
 
