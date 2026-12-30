@@ -2,10 +2,10 @@
 """Benchmark the Tierfall engine on an OpenCode-shaped request (stdlib only).
 
 Usage:
-  python3 scripts-headless/bench_opencode.py real --pad-file /tmp/opencode/p500k.txt --count 1 --out r.json
-  python3 scripts-headless/bench_opencode.py real --pad-file /tmp/opencode/p100k.txt --pad-repeat 4 --max-tokens 128
-  python3 scripts-headless/bench_opencode.py scenarios --max-tokens 1.0
-  python3 scripts-headless/bench_opencode.py tokens --file /tmp/opencode/p100k.txt
+  python3 scripts/bench_opencode.py real --pad-file /tmp/opencode/p500k.txt --count 1 --out r.json
+  python3 scripts/bench_opencode.py real --pad-file /tmp/opencode/p100k.txt --pad-repeat 4 --max-tokens 128
+  python3 scripts/bench_opencode.py scenarios --max-tokens 1.0
+  python3 scripts/bench_opencode.py tokens --file /tmp/opencode/p100k.txt
 
 Env: PORT=8789 (default), MODEL=qwen4-35b-a3b (scenarios default).
 Each request prints one compact JSON line; --out gets the list of records.

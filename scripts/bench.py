@@ -2,11 +2,11 @@
 """Uniform API benchmarks for the Tierfall headless server (stdlib only).
 
 Usage:
-  python3 scripts-headless/bench.py bench --mode short [--count 3] [--out r.json]
-  python3 scripts-headless/bench.py bench --mode long [--count 3] [--out r.json]
-  python3 scripts-headless/bench.py bench --mode prefill [--base STR] [--reps 100] [--max-tokens 8]
-  python3 scripts-headless/bench.py bench --mode file --file /tmp/opencode/p100k.txt --count 2
-  python3 scripts-headless/bench.py stats [--out stats.json]
+  python3 scripts/bench.py bench --mode short [--count 3] [--out r.json]
+  python3 scripts/bench.py bench --mode long [--count 3] [--out r.json]
+  python3 scripts/bench.py bench --mode prefill [--base STR] [--reps 100] [--max-tokens 8]
+  python3 scripts/bench.py bench --mode file --file /tmp/opencode/p100k.txt --count 2
+  python3 scripts/bench.py stats [--out stats.json]
 
 Env: PORT=8789 (default), MODEL=qwen4-35b-a3b (default).
 Common flags: --load (POST /v1/model/load), --wait-loaded, --timeout 7200,
