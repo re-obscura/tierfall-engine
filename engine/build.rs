@@ -51,6 +51,14 @@ fn main() {
         compile_defs(&glslang, &src, &shaders, &dst, &["K3ONLY"]);
         list.push_str(&format!("pub const MOEN_DOWN_K3: &[u8] = include_bytes!(r\"{}\");\n", dst.display()));
     }
+    for base in ["kqv_q5k", "kqv_iq4xs"] {
+        for lpr in [64u32, 128u32] {
+            let name = format!("{base}_l{lpr}");
+            let dst = out.join(format!("{name}.spv"));
+            compile_defs(&glslang, &shaders.join(format!("{base}.comp")), &shaders, &dst, &[&format!("LPR={lpr}u")]);
+            list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", name.to_uppercase(), dst.display()));
+        }
+    }
     for name in ["idx_blk", "idx_score", "idx_score2", "idx_score4", "idx_score8"] {
         let dst = out.join(format!("{name}_q8.spv"));
         let src = shaders.join(format!("{name}.comp"));

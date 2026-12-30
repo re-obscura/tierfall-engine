@@ -18,6 +18,7 @@ mod iq1grid;
 #[cfg(test)]
 mod iq1_tests;
 mod iqgrid;
+mod kq;
 mod json;
 mod kernels;
 mod model;
