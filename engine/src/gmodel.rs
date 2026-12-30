@@ -190,6 +190,7 @@ pub struct GpuModel {
     kv_row: usize,
     kv_q8: bool,
     kblk_q8: bool,
+    idx_dp4a: bool,
     kv_page_bytes: u64,
     kv_pages: usize,
     kv_slot: Vec<Vec<usize>>,
@@ -870,6 +871,12 @@ impl GpuModel {
         // LMX_KBLK_Q8: pack indexer K blocks as q8 (32-dim groups) instead of fp16.
         // Falls back to fp16 when ihd is not a multiple of 32 or outside [32, 512].
         let kblk_q8 = kblk_q8_on() && idx.is_some() && ihd >= 32 && ihd <= 512 && ihd % 32 == 0;
+        // LMX_IDX_DP4A: int8 dot (DP4A) indexer scoring, default off. Requires q8 K blocks,
+        // device shader_integer_dot_product and ihd <= 256 (idx_prep shared buf limit).
+        let idx_dp4a = kblk_q8
+            && g.dot8
+            && ihd <= 256
+            && matches!(std::env::var("LMX_IDX_DP4A").unwrap_or_default().trim().to_ascii_lowercase().as_str(), "1" | "true" | "on");
         let kblk_words = kblk_words_h(ihd, kblk_q8);
         // LMX_IDX_CTX caps the indexer/context scratch allocated at load (default: max_t).
         // At 100K (131072 cap) this saves ~277 MB VRAM vs 512K -> ~+216 expert slots on IQ3_S.
@@ -889,6 +896,7 @@ impl GpuModel {
             ("yh", dm.h),
             ("part", part_n),
             ("iq", NB * ih * ihd),
+            ("iq8", NB * ih * (ihd / 4 + ihd / 32)),
             ("ik", NB * ihd),
             ("pooled", (NB / 4 + 2) * ihd),
             ("isc", NBI * nblk),
@@ -911,10 +919,11 @@ impl GpuModel {
         if !bank_sc.is_empty() {
             let (a, b) = g.buffer((meta_len * 4) as u64)?;
             bank_sc.insert("meta", B { a, b });
-            for name in ["iq", "ik", "sel", "pooled", "brope_dev"] {
+            for name in ["iq", "iq8", "ik", "sel", "pooled", "brope_dev"] {
                 if let Some(&B { b: _, .. }) = sc.get(name) {
                     let per = match name {
                         "iq" => NB * ih * ihd,
+                        "iq8" => NB * ih * (ihd / 4 + ihd / 32),
                         "ik" => NB * ihd,
                         "sel" => NB * NSEL,
                         "pooled" => (NB / 4 + 2) * ihd,
@@ -1215,6 +1224,7 @@ impl GpuModel {
             kv_row,
             kv_q8,
             kblk_q8,
+            idx_dp4a,
             kv_page_bytes,
             kv_pages: 0,
             kv_slot: Vec::new(),
@@ -2000,6 +2010,7 @@ impl GpuModel {
         let sparse = (pos0 + n - 1) / 4 > NSEL;
         if let Some((ih, ihd)) = self.idx {
             let (iq, ik) = (self.s("iq"), self.s("ik"));
+            let iq8 = self.s("iq8");
             self.mm(&format!("blk.{l}.indexer.k_proj.weight"), m.a, ik.a, n, 0, false);
             if sparse {
                 self.mm(&format!("blk.{l}.indexer.q_proj.weight"), m.a, iq.a, n, 0, false);
@@ -2029,8 +2040,9 @@ impl GpuModel {
             }
             if sparse {
                 let qnw = self.w[&format!("blk.{l}.indexer.q_norm.weight")].qs;
-                let p = Push::new().addr(iq.a).addr(qnw).addr(rope.a).u32(ihd as u32).u32(ih as u32).u32((ih * ihd) as u32).u32(dm.rd as u32).f32(eps);
-                self.g.dispatch("idx_prep", &p, (n * ih) as u32);
+                let iq8_stride = ih * (ihd / 4 + ihd / 32);
+                let p = Push::new().addr(iq.a).addr(qnw).addr(rope.a).u32(ihd as u32).u32(ih as u32).u32((ih * ihd) as u32).u32(dm.rd as u32).f32(eps).addr(iq8.a);
+                self.g.dispatch(if self.idx_dp4a { "idx_prep_dp" } else { "idx_prep" }, &p, (n * ih) as u32);
                 self.g.barrier();
                 let isc = self.s("isc");
                 let stride = self.idx_nblk;
@@ -2038,17 +2050,17 @@ impl GpuModel {
                 while t0 < n {
                     let m_n = (n - t0).min(NBI);
                     let max_cb = (pos0 + t0 + m_n - 1) / 4;
-                    let p = Push::new().addr(iq.at(t0 * ih * ihd)).addr(kb.a).addr(isc.a).u32((pos0 + t0) as u32).u32(NSEL as u32).u32(stride as u32).u32(ih as u32).u32(ihd as u32).u32((ih * ihd) as u32).u32(m_n as u32);
+                    let p = Push::new().addr(iq.at(t0 * ih * ihd)).addr(kb.a).addr(isc.a).u32((pos0 + t0) as u32).u32(NSEL as u32).u32(stride as u32).u32(ih as u32).u32(ihd as u32).u32((ih * ihd) as u32).u32(m_n as u32).addr(iq8.at(t0 * iq8_stride));
                     let gx = groups(max_cb, 256);
                     if m_n == 1 {
-                        let pipe = if self.kblk_q8 { "idx_score_q8" } else { "idx_score" };
+                        let pipe = if self.idx_dp4a { "idx_score_q8dp" } else if self.kblk_q8 { "idx_score_q8" } else { "idx_score" };
                         self.g.dispatch2(pipe, &p, gx, 1);
                     } else {
                         let (pipe, tok) = if m_n <= 2 {
-                            if self.kblk_q8 { ("idx_score2_q8", 2) } else { ("idx_score2", 2) }
+                            if self.idx_dp4a { ("idx_score2_q8dp", 2) } else if self.kblk_q8 { ("idx_score2_q8", 2) } else { ("idx_score2", 2) }
                         } else if m_n <= 4 {
-                            if self.kblk_q8 { ("idx_score4_q8", 4) } else { ("idx_score4", 4) }
-                        } else if self.kblk_q8 { ("idx_score8_q8", 8) } else { ("idx_score8", 8) };
+                            if self.idx_dp4a { ("idx_score4_q8dp", 4) } else if self.kblk_q8 { ("idx_score4_q8", 4) } else { ("idx_score4", 4) }
+                        } else if self.idx_dp4a { ("idx_score8_q8dp", 8) } else if self.kblk_q8 { ("idx_score8_q8", 8) } else { ("idx_score8", 8) };
                         self.g.dispatch2(pipe, &p, gx, ((m_n + tok - 1) / tok) as u32);
                     }
                     self.g.barrier();

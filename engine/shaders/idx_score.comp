@@ -1,5 +1,8 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
+#ifdef IDX_DP4A
+#extension GL_EXT_integer_dot_product : require
+#endif
 
 layout(local_size_x = 256) in;
 
@@ -16,9 +19,13 @@ layout(push_constant) uniform P {
     uint heads;
     uint hd;
     uint q_stride;
+    uint ntok;
+    U32 q8;
 } p;
 
-#ifdef KBLK_Q8
+#if defined(KBLK_Q8) && defined(IDX_DP4A)
+shared uint q8s[144];
+#elif defined(KBLK_Q8)
 shared vec4 q4[128];
 #define Q8_K4(w, sc) (vec4(float(int((w) << 24u) >> 24), float(int((w) << 16u) >> 16), float(int((w) << 8u) >> 8), float(int(w) >> 24)) * (sc))
 #define Q8_ACC(qv, d, kk) { d += qv.x * kk.x + qv.y * kk.y; d += qv.z * kk.z + qv.w * kk.w; }
@@ -31,14 +38,20 @@ void main() {
     uint pos = p.pos0 + tk;
     uint cb = pos >> 2;
     uint b0 = gl_WorkGroupID.x * 256u;
-#ifdef KBLK_Q8
+#if defined(KBLK_Q8)
     if (cb <= p.nsel || b0 * 2u >= cb) return;
 #else
     if (cb <= p.nsel || b0 >= cb) return;
 #endif
     uint lid = gl_LocalInvocationID.x;
     uint nq = p.heads * p.hd;
-#ifdef KBLK_Q8
+#if defined(KBLK_Q8) && defined(IDX_DP4A)
+    uint qw = p.hd / 4u;
+    uint nsc = p.hd / 32u;
+    uint nw = qw + nsc;
+    uint nqs = p.heads * nw;
+    for (uint i = lid; i < nqs; i += 256u) q8s[i] = p.q8.v[tk * nqs + i];
+#elif defined(KBLK_Q8)
     uint nq4 = nq >> 2u;
     for (uint i = lid; i < nq4; i += 256u) {
         uint ib = tk * p.q_stride + 4u * i;
@@ -48,7 +61,41 @@ void main() {
     for (uint i = lid; i < nq; i += 256u) q[i] = p.iq.v[tk * p.q_stride + i];
 #endif
     barrier();
-#ifdef KBLK_Q8
+#if defined(KBLK_Q8) && defined(IDX_DP4A)
+    uint bb0 = b0 * 2u + lid;
+    uint bb1 = bb0 + 256u;
+    uint kb0 = bb0 * nw;
+    uint kb1 = bb1 * nw;
+    float s0 = 0.0;
+    float s1 = 0.0;
+    for (uint h = 0u; h < p.heads; h++) {
+        uint qbase = h * nw;
+        float d0 = 0.0;
+        float d1 = 0.0;
+        for (uint si = 0u; si < nsc; si++) {
+            float sc0 = uintBitsToFloat(p.kblk.v[kb0 + qw + si]);
+            float sc1 = uintBitsToFloat(p.kblk.v[kb1 + qw + si]);
+            int g0 = 0;
+            int g1 = 0;
+            for (uint j8 = 0u; j8 < 8u; j8++) {
+                uint jw = si * 8u + j8;
+                uint qv = q8s[qbase + jw];
+                uint w0 = p.kblk.v[kb0 + jw];
+                uint w1 = p.kblk.v[kb1 + jw];
+                g0 += dotPacked4x8EXT(int(w0), int(qv));
+                g1 += dotPacked4x8EXT(int(w1), int(qv));
+            }
+            float qs = uintBitsToFloat(q8s[qbase + qw + si]);
+            d0 += float(g0) * (sc0 * qs);
+            d1 += float(g1) * (sc1 * qs);
+        }
+        s0 += max(d0, 0.0);
+        s1 += max(d1, 0.0);
+    }
+    float inv = inversesqrt(float(p.hd));
+    if (bb0 < cb) p.sc.v[tk * p.stride + bb0] = s0 * inv;
+    if (bb1 < cb) p.sc.v[tk * p.stride + bb1] = s1 * inv;
+#elif defined(KBLK_Q8)
     uint qw = p.hd / 4u;
     uint nsc = p.hd / 32u;
     uint nw = qw + nsc;

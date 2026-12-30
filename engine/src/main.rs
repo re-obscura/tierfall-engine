@@ -19,6 +19,8 @@ mod iq1grid;
 mod iq1_tests;
 #[cfg(test)]
 mod q4kg_tests;
+#[cfg(test)]
+mod idx_dp4a_tests;
 mod iqgrid;
 mod kq;
 mod json;

@@ -6,6 +6,7 @@
 layout(local_size_x = 64) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
 
 layout(push_constant) uniform P {
     F32 x;
@@ -16,6 +17,7 @@ layout(push_constant) uniform P {
     uint stride;
     uint rope_dims;
     float eps;
+    U32 q8;
 } p;
 
 shared float buf[256];
@@ -52,4 +54,25 @@ void main() {
     }
     barrier();
     for (uint i = t; i < p.hd; i += 64) p.x.v[base + i] = buf[i];
+#ifdef IDX_DP4A
+    // Pack the normalized q vector per 32 dims: 8 u32 of int8 + one f32 scale.
+    // Layout per (token, head): qw packed words followed by nsc scale words.
+    uint qw = p.hd / 4u;
+    uint nsc = p.hd / 32u;
+    uint nw = qw + nsc;
+    uint qb = (tk * p.heads + h) * nw;
+    if (t < nsc) {
+        uint g = t;
+        float amax = 0.0;
+        for (uint j = 0u; j < 32u; j++) amax = max(amax, abs(buf[g * 32u + j]));
+        float dd = amax / 127.0;
+        float inv = dd > 0.0 ? 1.0 / dd : 0.0;
+        p.q8.v[qb + qw + g] = floatBitsToUint(dd);
+        for (uint j = 0u; j < 8u; j++) {
+            uint d0 = g * 32u + j * 4u;
+            ivec4 q = clamp(ivec4(round(vec4(buf[d0], buf[d0 + 1u], buf[d0 + 2u], buf[d0 + 3u]) * inv)), ivec4(-127), ivec4(127));
+            p.q8.v[qb + g * 8u + j] = (uint(q.x) & 255u) | ((uint(q.y) & 255u) << 8u) | ((uint(q.z) & 255u) << 16u) | ((uint(q.w) & 255u) << 24u);
+        }
+    }
+#endif
 }

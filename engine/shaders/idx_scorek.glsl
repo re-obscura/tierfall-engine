@@ -1,4 +1,7 @@
 #extension GL_EXT_buffer_reference : require
+#ifdef IDX_DP4A
+#extension GL_EXT_integer_dot_product : require
+#endif
 
 layout(local_size_x = 256) in;
 
@@ -16,13 +19,16 @@ layout(push_constant) uniform P {
     uint hd;
     uint q_stride;
     uint ntok;
+    U32 q8;
 } p;
 
 #ifndef TOK
 #define TOK 8
 #endif
 
-#ifdef KBLK_Q8
+#if defined(KBLK_Q8) && defined(IDX_DP4A)
+shared uint q8s[TOK * 144];
+#elif defined(KBLK_Q8)
 shared vec4 q4[TOK * 128];
 #else
 shared float q[TOK * 512];
@@ -78,6 +84,36 @@ shared float q[TOK * 512];
 #define Q8_BB3 (bb0 + 768u)
 #endif
 #endif
+#if defined(KBLK_Q8) && defined(IDX_DP4A)
+#define DQ_QW(t, jw) uint dq##t = q8s[uint(t) * 144u + qbase + (jw)];
+#define DQ_WORDS2 uint w0 = p.kblk.v[kb0 + jw]; uint w1 = p.kblk.v[kb1 + jw];
+#define DQ_WORDS4 DQ_WORDS2 uint w2 = p.kblk.v[kb2 + jw]; uint w3 = p.kblk.v[kb3 + jw];
+#if TOK >= 8
+#define DQ_GZERO int g0_0=0,g0_1=0,g0_2=0,g0_3=0,g0_4=0,g0_5=0,g0_6=0,g0_7=0,g1_0=0,g1_1=0,g1_2=0,g1_3=0,g1_4=0,g1_5=0,g1_6=0,g1_7=0;
+#define DQ_QWORDS DQ_QW(0, jw) DQ_QW(1, jw) DQ_QW(2, jw) DQ_QW(3, jw) DQ_QW(4, jw) DQ_QW(5, jw) DQ_QW(6, jw) DQ_QW(7, jw)
+#define DQ_DOT2(t) g0_##t += dotPacked4x8EXT(int(w0), int(dq##t)); g1_##t += dotPacked4x8EXT(int(w1), int(dq##t));
+#define DQ_DOTS DQ_DOT2(0) DQ_DOT2(1) DQ_DOT2(2) DQ_DOT2(3) DQ_DOT2(4) DQ_DOT2(5) DQ_DOT2(6) DQ_DOT2(7)
+#define DQ_ADD2(t) { float qs = uintBitsToFloat(q8s[uint(t) * 144u + qbase + qw + si]); a0_##t += float(g0_##t) * (sc0 * qs); a1_##t += float(g1_##t) * (sc1 * qs); }
+#define DQ_GADD DQ_ADD2(0) DQ_ADD2(1) DQ_ADD2(2) DQ_ADD2(3) DQ_ADD2(4) DQ_ADD2(5) DQ_ADD2(6) DQ_ADD2(7)
+#define DQ_WORDS DQ_WORDS2
+#elif TOK >= 4
+#define DQ_GZERO int g0_0=0,g0_1=0,g0_2=0,g0_3=0,g1_0=0,g1_1=0,g1_2=0,g1_3=0;
+#define DQ_QWORDS DQ_QW(0, jw) DQ_QW(1, jw) DQ_QW(2, jw) DQ_QW(3, jw)
+#define DQ_DOT2(t) g0_##t += dotPacked4x8EXT(int(w0), int(dq##t)); g1_##t += dotPacked4x8EXT(int(w1), int(dq##t));
+#define DQ_DOTS DQ_DOT2(0) DQ_DOT2(1) DQ_DOT2(2) DQ_DOT2(3)
+#define DQ_ADD2(t) { float qs = uintBitsToFloat(q8s[uint(t) * 144u + qbase + qw + si]); a0_##t += float(g0_##t) * (sc0 * qs); a1_##t += float(g1_##t) * (sc1 * qs); }
+#define DQ_GADD DQ_ADD2(0) DQ_ADD2(1) DQ_ADD2(2) DQ_ADD2(3)
+#define DQ_WORDS DQ_WORDS2
+#else
+#define DQ_GZERO int g0_0=0,g0_1=0,g1_0=0,g1_1=0,g2_0=0,g2_1=0,g3_0=0,g3_1=0;
+#define DQ_QWORDS DQ_QW(0, jw) DQ_QW(1, jw)
+#define DQ_DOT4(t) g0_##t += dotPacked4x8EXT(int(w0), int(dq##t)); g1_##t += dotPacked4x8EXT(int(w1), int(dq##t)); g2_##t += dotPacked4x8EXT(int(w2), int(dq##t)); g3_##t += dotPacked4x8EXT(int(w3), int(dq##t));
+#define DQ_DOTS DQ_DOT4(0) DQ_DOT4(1)
+#define DQ_ADD4(t) { float qs = uintBitsToFloat(q8s[uint(t) * 144u + qbase + qw + si]); a0_##t += float(g0_##t) * (sc0 * qs); a1_##t += float(g1_##t) * (sc1 * qs); a2_##t += float(g2_##t) * (sc2 * qs); a3_##t += float(g3_##t) * (sc3 * qs); }
+#define DQ_GADD DQ_ADD4(0) DQ_ADD4(1)
+#define DQ_WORDS DQ_WORDS4
+#endif
+#endif
 #define ADD_MAX(d, s) s += max(d, 0.0);
 #define STORE_S(j, s) if (uint(j) < cnt) { uint tk = gtok + uint(j); uint pos = p.pos0 + tk; uint cb = pos >> 2; if (cb > p.nsel && b < cb) p.sc.v[tk * p.stride + b] = s * inv; }
 
@@ -87,7 +123,15 @@ void main() {
     uint cnt = min(uint(TOK), p.ntok - gtok);
     uint lid = gl_LocalInvocationID.x;
     uint nq = p.heads * p.hd;
-#ifdef KBLK_Q8
+#if defined(KBLK_Q8) && defined(IDX_DP4A)
+    uint nw = p.hd / 4u + p.hd / 32u;
+    uint nqs = p.heads * nw;
+    for (uint i = lid; i < uint(TOK) * nqs; i += 256u) {
+        uint j = i / nqs;
+        uint off = i - j * nqs;
+        q8s[j * 144u + off] = j < cnt ? p.q8.v[(gtok + j) * nqs + off] : 0u;
+    }
+#elif defined(KBLK_Q8)
     uint nq4 = nq >> 2u;
     for (uint i = lid; i < uint(TOK) * nq4; i += 256u) {
         uint j = i / nq4;
@@ -106,7 +150,66 @@ void main() {
     uint b0 = gl_WorkGroupID.x * 256u;
     uint cb_max = (p.pos0 + gtok + cnt - 1u) >> 2;
     if (b0 >= cb_max) return;
-#ifdef KBLK_Q8
+#if defined(KBLK_Q8) && defined(IDX_DP4A)
+    uint qw = p.hd / 4u;
+    uint nsc = p.hd / 32u;
+    if (b0 * uint(NB) >= cb_max) return;
+    uint bb0 = b0 * uint(NB) + lid;
+    uint kb0 = bb0 * nw;
+    uint bb1 = Q8_BB1;
+    uint kb1 = bb1 * nw;
+#if NB == 4
+    uint bb2 = Q8_BB2;
+    uint kb2 = bb2 * nw;
+    uint bb3 = Q8_BB3;
+    uint kb3 = bb3 * nw;
+#endif
+    Q8_CBS
+    Q8_ZEROS(s0_)
+    Q8_ZEROS(s1_)
+#if NB == 4
+    Q8_ZEROS(s2_)
+    Q8_ZEROS(s3_)
+#endif
+    for (uint h = 0u; h < p.heads; h++) {
+        uint qbase = h * nw;
+        Q8_ZEROS(a0_)
+        Q8_ZEROS(a1_)
+#if NB == 4
+        Q8_ZEROS(a2_)
+        Q8_ZEROS(a3_)
+#endif
+        for (uint si = 0u; si < nsc; si++) {
+            float sc0 = uintBitsToFloat(p.kblk.v[kb0 + qw + si]);
+            float sc1 = uintBitsToFloat(p.kblk.v[kb1 + qw + si]);
+#if NB == 4
+            float sc2 = uintBitsToFloat(p.kblk.v[kb2 + qw + si]);
+            float sc3 = uintBitsToFloat(p.kblk.v[kb3 + qw + si]);
+#endif
+            DQ_GZERO
+            for (uint j8 = 0u; j8 < 8u; j8++) {
+                uint jw = si * 8u + j8;
+                DQ_QWORDS
+                DQ_WORDS
+                DQ_DOTS
+            }
+            DQ_GADD
+        }
+        Q8_ADDMAXS(a0_, s0_)
+        Q8_ADDMAXS(a1_, s1_)
+#if NB == 4
+        Q8_ADDMAXS(a2_, s2_)
+        Q8_ADDMAXS(a3_, s3_)
+#endif
+    }
+    float inv = inversesqrt(float(p.hd));
+    Q8_STORES(bb0, s0_)
+    Q8_STORES(bb1, s1_)
+#if NB == 4
+    Q8_STORES(bb2, s2_)
+    Q8_STORES(bb3, s3_)
+#endif
+#elif defined(KBLK_Q8)
     uint qw = p.hd / 4u;
     uint nsc = p.hd / 32u;
     uint nw = qw + nsc;
