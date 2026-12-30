@@ -133,6 +133,14 @@ struct Host {
     brope: usize,
 }
 
+#[derive(Clone, Copy)]
+enum MtpSrc {
+    Target(usize),
+    Addr(u64),
+    Xm,
+    Prev,
+}
+
 pub struct GpuModel {
     pub g: Gpu,
     pub cpu: Arc<Model>,
@@ -159,6 +167,11 @@ pub struct GpuModel {
     ho: Host,
     pub max_t: usize,
     pub df_ck: usize,
+    pub ck_cap: usize,
+    fill_only: bool,
+    pub last_pipe: bool,
+    mtp_ik: Option<B>,
+    mtp_ik_bytes: u64,
     dnb: DnbMode,
     idx_nblk: usize,
     pub t_gpu: f64,
@@ -853,9 +866,29 @@ impl GpuModel {
             sc.insert(name, B { a, b });
         }
         let mut bank_sc: HashMap<&'static str, B> = HashMap::new();
-        if std::env::var("LMX_NOPIPE").is_err() {
+        let bank_on = std::env::var("LMX_NOPIPE").is_err();
+        if bank_on {
             for &(name, n) in &sizes {
                 let (a, b) = g.buffer((NB * n.max(1) * 4) as u64)?;
+                bank_sc.insert(name, B { a, b });
+            }
+        }
+        // MTP scratch: 8 tokens for batched prompt KV fill, one token for the chain source
+        // and the last target hidden row (hprev).
+        let mtp_sc: [(&'static str, usize); 7] = [
+            ("eraw", 8 * dm.h),
+            ("en", 8 * dm.h),
+            ("hn", 8 * dm.r),
+            ("cat", 16 * dm.r),
+            ("xm", 8 * dm.r),
+            ("srcm", dm.r),
+            ("hprev", dm.r),
+        ];
+        for &(name, n) in &mtp_sc {
+            let (a, b) = g.buffer((n * 4) as u64)?;
+            sc.insert(name, B { a, b });
+            if bank_on {
+                let (a, b) = g.buffer((n * 4) as u64)?;
                 bank_sc.insert(name, B { a, b });
             }
         }
@@ -902,11 +935,6 @@ impl GpuModel {
             ("isc", NBI * nblk),
             ("sel", NB * NSEL),
             ("brope_dev", (NB / 4 + 2) * dm.rd),
-            ("eraw", 8 * dm.h),
-            ("en", 8 * dm.h),
-            ("hn", 8 * dm.r),
-            ("cat", 16 * dm.r),
-            ("xm", 8 * dm.r),
         ] {
             let (a, b) = g.buffer((n.max(1) * 4) as u64)?;
             sc.insert(name, B { a, b });
@@ -1046,6 +1074,13 @@ impl GpuModel {
             }
         }
         let mtp = w.contains_key(&format!("blk.{}.nextn.eh_proj.weight", c.n_layer));
+        let (mtp_ik, mtp_ik_bytes) = if mtp {
+            let bytes = (4 * ihd * 4) as u64;
+            let (a, b) = g.buffer(bytes)?;
+            (Some(B { a, b }), bytes)
+        } else {
+            (None, 0)
+        };
         if mtp {
             conv.push(None);
             ssm.push(None);
@@ -1139,7 +1174,18 @@ impl GpuModel {
         let layer_class: Vec<usize> = layer_size.iter().map(|s| class_size.iter().position(|x| x == s).unwrap_or(0)).collect();
         let margin = std::env::var("LMX_MARGIN_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(if cfg!(target_os = "macos") { (vram_budget / 5 >> 20).clamp(1200, 2500) } else if cfg!(target_os = "linux") { 800 } else { 400 }) << 20;
         let dfl_plan = draft;
-        let mtp_extra = if mtp || dfl_plan { state_bytes.iter().map(|s| s.1).sum::<u64>() * if dfl_plan { df_ck as u64 } else { 1 } + (8 * c.vocab * 4) as u64 } else { 0 } + if dfl_plan { 420u64 << 20 } else { 0 };
+        // MTP needs state checkpoints + argmax readback for multi-draft verify. Allocate
+        // slots for the configured draft depth (LMX_MTP_N) so 7 slots do not steal expert cache.
+        let ck_cap = if draft {
+            df_ck
+        } else if mtp {
+            std::env::var("LMX_MTP_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, df_ck)
+        } else {
+            df_ck
+        };
+        let mtp_plan = mtp || dfl_plan;
+        let ck_slots = if mtp_plan { ck_cap as u64 } else { 1 };
+        let mtp_extra = if mtp_plan { state_bytes.iter().map(|s| s.1).sum::<u64>() * ck_slots + (8 * c.vocab * 4) as u64 } else { 0 } + if dfl_plan { 420u64 << 20 } else { 0 };
         let free = vram_budget.saturating_sub(g.vram_used + margin + mtp_extra);
         let cap = std::env::var("LMX_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
         let n_attn = kc.iter().filter(|k| k.is_some()).count();
@@ -1203,6 +1249,11 @@ impl GpuModel {
             ho,
             max_t,
             df_ck,
+            ck_cap,
+            fill_only: false,
+            last_pipe: false,
+            mtp_ik,
+            mtp_ik_bytes,
             dnb,
             idx_nblk: nblk,
             t_gpu: 0.0,
@@ -1377,7 +1428,6 @@ impl GpuModel {
             gm.pick_turbo()?;
         }
         let dfl = draft;
-        let ck_slots = if dfl { df_ck as u64 } else { 1 };
         if gm.mtp || dfl {
             let ksz = (4 * ihd * 4) as u64;
             let mut states: Vec<(B, u64)> = Vec::new();
@@ -2012,7 +2062,7 @@ impl GpuModel {
             let (iq, ik) = (self.s("iq"), self.s("ik"));
             let iq8 = self.s("iq8");
             self.mm(&format!("blk.{l}.indexer.k_proj.weight"), m.a, ik.a, n, 0, false);
-            if sparse {
+            if sparse && !self.fill_only {
                 self.mm(&format!("blk.{l}.indexer.q_proj.weight"), m.a, iq.a, n, 0, false);
             }
             self.mm(&format!("blk.{l}.attn_v.weight"), m.a, vq.a, n, 0, true);
@@ -2038,7 +2088,7 @@ impl GpuModel {
                 let blk_pipe = if self.kblk_q8 { "idx_blk_q8" } else { "idx_blk" };
                 self.g.dispatch(blk_pipe, &p, (b1 - b0) as u32);
             }
-            if sparse {
+            if sparse && !self.fill_only {
                 let qnw = self.w[&format!("blk.{l}.indexer.q_norm.weight")].qs;
                 let iq8_stride = ih * (ihd / 4 + ihd / 32);
                 let p = Push::new().addr(iq.a).addr(qnw).addr(rope.a).u32(ihd as u32).u32(ih as u32).u32((ih * ihd) as u32).u32(dm.rd as u32).f32(eps).addr(iq8.a);
@@ -2086,7 +2136,7 @@ impl GpuModel {
         let donorm = self.w.contains_key(&format!("blk.{l}.attn_q_norm.weight"));
         let qn = self.w.get(&format!("blk.{l}.attn_q_norm.weight")).map(|w| w.qs).unwrap_or(qg.a);
         let kn = self.w.get(&format!("blk.{l}.attn_k_norm.weight")).map(|w| w.qs).unwrap_or(kq.a);
-        let win = if self.cpu.cfg.swa[l] { self.cpu.cfg.window } else { 0 };
+        let win = if self.cpu.cfg.swa.get(l).copied().unwrap_or(false) { self.cpu.cfg.window } else { 0 };
         let sinks = self.w.get(&format!("blk.{l}.attn_sinks.weight")).map(|w| w.qs);
         let p = Push::new()
             .addr(qg.a)
@@ -2113,6 +2163,9 @@ impl GpuModel {
             .u32(self.dm.rd as u32);
         self.g.dispatch("qk_rope", &p, (n * (dm.nh + dm.nkv)) as u32);
         self.g.barrier();
+        if self.fill_only {
+            return;
+        }
         let nsel = if self.idx.is_some() { NSEL } else { (u32::MAX / 8) as usize };
         let p = Push::new()
             .addr(q.a)
@@ -2229,10 +2282,57 @@ impl GpuModel {
     }
 
     pub fn mtp_draft(&mut self, src_tok: Option<usize>, tok: u32, pos: usize) -> Result<Vec<f32>, String> {
-        self.mtp_step(src_tok, tok, pos, true)
+        let r = self.mtp_step(src_tok, tok, pos, true)?;
+        if let (Some(ck), Some(part)) = (self.mtp_ik, self.ikpart.get(self.cpu.cfg.n_layer).copied().flatten()) {
+            self.g.copy(part.b, 0, ck.b, 0, self.mtp_ik_bytes);
+        }
+        Ok(r)
+    }
+
+    /// Restore layer-KV/MTP partial indexer block state saved after the first draft step.
+    pub fn mtp_restore_ik(&mut self) {
+        if let (Some(ck), Some(part)) = (self.mtp_ik, self.ikpart.get(self.cpu.cfg.n_layer).copied().flatten()) {
+            self.g.copy(ck.b, 0, part.b, 0, self.mtp_ik_bytes);
+            self.g.barrier();
+        }
+    }
+
+    /// Fill MTP draft-KV cells for accepted drafts at `pos0..pos0+toks.len()`,
+    /// pairing each with target hidden row `toks[i]` from the verify batch x rows.
+    pub fn mtp_fill_catchup(&mut self, toks: &[u32], pos0: usize) -> Result<(), String> {
+        if !self.mtp || toks.is_empty() {
+            return Ok(());
+        }
+        let dm = self.dm;
+        let r4 = (dm.r * 4) as u64;
+        let xa = self.s("x").a;
+        let mut start = 0usize;
+        while start < toks.len() {
+            let len = (toks.len() - start).min(8);
+            let mut srcs = Vec::with_capacity(len);
+            for j in 0..len {
+                srcs.push(xa + (start + j) as u64 * r4);
+            }
+            self.mtp_fill_batch_addrs(&toks[start..start + len], pos0 + start, &srcs)?;
+            start += len;
+        }
+        Ok(())
+    }
+
+    /// Chain one draft step from the previous MTP step's widened h_nextn output.
+    pub fn mtp_draft_chain(&mut self, tok: u32, pos: usize) -> Result<Vec<f32>, String> {
+        self.mtp_step_src(MtpSrc::Prev, tok, pos, true)
     }
 
     fn mtp_step(&mut self, src_tok: Option<usize>, tok: u32, pos: usize, want: bool) -> Result<Vec<f32>, String> {
+        let src = match src_tok {
+            Some(t) => MtpSrc::Target(t),
+            None => MtpSrc::Xm,
+        };
+        self.mtp_step_src(src, tok, pos, want)
+    }
+
+    fn mtp_step_src(&mut self, src: MtpSrc, tok: u32, pos: usize, want: bool) -> Result<Vec<f32>, String> {
         self.ensure_kv(pos + 1)?;
         let cpu = Arc::clone(&self.cpu);
         let c = &cpu.cfg;
@@ -2262,10 +2362,12 @@ impl GpuModel {
             self.put_host(ho.brope, &br);
         }
         let hb = self.hin.1;
-        let (eraw, en, hn, cat, xm, x, rp) = (self.s("eraw"), self.s("en"), self.s("hn"), self.s("cat"), self.s("xm"), self.s("x"), self.s("rope"));
-        let src_addr = match src_tok {
-            Some(t) => x.at(t * dm.r),
-            None => xm.a,
+        let (eraw, en, hn, cat, xm, x, rp, srcm) = (self.s("eraw"), self.s("en"), self.s("hn"), self.s("cat"), self.s("xm"), self.s("x"), self.s("rope"), self.s("srcm"));
+        let src_addr = match src {
+            MtpSrc::Target(t) => x.at(t * dm.r),
+            MtpSrc::Addr(a) => a,
+            MtpSrc::Xm => xm.a,
+            MtpSrc::Prev => srcm.a,
         };
         self.g.copy(hb, (ho.emb * 4) as u64, eraw.b, 0, (dm.h * 4) as u64);
         self.g.copy(hb, (ho.rope * 4) as u64, rp.b, 0, (dm.rd * 4) as u64);
@@ -2317,6 +2419,8 @@ impl GpuModel {
         self.g.barrier();
         self.ew(rt.a, sg.a, sh.a, y.a, dm.h, 8, dm.h, 1.0);
         self.write_back_to(xm.a, a_ffn, al, 1);
+        // Save the widened pre-mixer residual as h_nextn for a chained draft step.
+        self.g.copy(xm.b, 0, srcm.b, 0, (dm.r * 4) as u64);
         let (nb, a2, u, out) = (self.s("n"), self.s("a2"), self.s("u"), self.s("out"));
         self.rms(xm.a, &format!("blk.{ml}.nextn.hc_head_norm.weight"), nb.a, dm.r, dm.h);
         let dn = format!("blk.{ml}.nextn.hc_head_down.weight");
@@ -2337,6 +2441,134 @@ impl GpuModel {
         Ok(unsafe { std::slice::from_raw_parts((self.hout.2 as *const f32).add(NB * (dm.h + dm.ne)), dv).to_vec() })
     }
 
+
+    /// Fill one draft-KV cell from the last target hidden row (hprev).
+    pub fn mtp_fill_prev(&mut self, tok: u32, pos: usize) -> Result<(), String> {
+        let a = self.s("hprev").a;
+        self.mtp_step_src(MtpSrc::Addr(a), tok, pos, false).map(|_| ())
+    }
+
+    /// Batched MTP layer-KV fill for prompt tokens (no FFN/output head needed):
+    /// `srcs[t]` is the widened target hidden row paired with token t (u64::MAX = zero).
+    fn mtp_fill_batch_addrs(&mut self, toks: &[u32], pos0: usize, srcs: &[u64]) -> Result<(), String> {
+        let n = toks.len();
+        if n == 0 || n > 8 || srcs.len() != n {
+            return Err(format!("mtp_fill_batch: bad n={n} srcs={}", srcs.len()));
+        }
+        self.ensure_kv(pos0 + n)?;
+        let cpu = Arc::clone(&self.cpu);
+        let c = &cpu.cfg;
+        let dm = self.dm;
+        let ho = self.ho;
+        let ml = c.n_layer;
+        for (t, &tok) in toks.iter().enumerate() {
+            let emb = cpu.embed(tok);
+            self.put_host(ho.emb + t * dm.h, &emb);
+        }
+        let half = c.rope_freqs.len();
+        let mut rope = vec![0f32; n * dm.rd];
+        for t in 0..n {
+            for i in 0..half {
+                let freq = c.rope_freqs[i];
+                let (sn, cs) = ((pos0 + t) as f64 * freq).sin_cos();
+                rope[t * dm.rd + i] = cs as f32 * c.rope_scale;
+                rope[t * dm.rd + half + i] = sn as f32 * c.rope_scale;
+            }
+        }
+        self.put_host(ho.rope, &rope);
+        let (b0, b1) = (pos0 / 4, (pos0 + n) / 4);
+        let mut brope = vec![0f32; (b1 - b0) * dm.rd];
+        for (k, b) in (b0..b1).enumerate() {
+            for i in 0..half {
+                let freq = c.rope_freqs[i];
+                let (sn, cs) = ((4 * b) as f64 * freq).sin_cos();
+                brope[k * dm.rd + i] = cs as f32;
+                brope[k * dm.rd + half + i] = sn as f32;
+            }
+        }
+        self.put_host(ho.brope, &brope);
+        let hb = self.hin.1;
+        let (eraw, en, hn, cat, xm, rp, brd) = (self.s("eraw"), self.s("en"), self.s("hn"), self.s("cat"), self.s("xm"), self.s("rope"), self.s("brope_dev"));
+        self.g.copy(hb, (ho.emb * 4) as u64, eraw.b, 0, (n * dm.h * 4) as u64);
+        self.g.copy(hb, (ho.rope * 4) as u64, rp.b, 0, (n * dm.rd * 4) as u64);
+        if b1 > b0 {
+            self.g.copy(hb, (ho.brope * 4) as u64, brd.b, 0, ((b1 - b0) * dm.rd * 4) as u64);
+        }
+        self.g.barrier();
+        self.g.fill_zero(hn.b, (n * dm.r * 4) as u64);
+        self.g.barrier();
+        self.rms(eraw.a, &format!("blk.{ml}.nextn.enorm.weight"), en.a, n * dm.h, dm.h);
+        for t in 0..n {
+            if srcs[t] != u64::MAX {
+                self.rms(srcs[t], &format!("blk.{ml}.nextn.hnorm.weight"), hn.at(t * dm.r), dm.r, dm.h);
+            }
+        }
+        let p = Push::new().addr(en.a).addr(hn.a).addr(cat.a).u32(dm.h as u32).u32(dm.s as u32).u32(n as u32);
+        self.g.dispatch("mtp_cat", &p, groups(n * dm.s * dm.h, 256));
+        self.g.barrier();
+        let eh = format!("blk.{ml}.nextn.eh_proj.weight");
+        for t in 0..n {
+            self.mm(&eh, cat.at(t * 2 * dm.r), xm.at(t * dm.r), dm.s, 2 * dm.h, false);
+        }
+        self.g.barrier();
+        let a_att = self.s("a_att");
+        self.hc(&format!("blk.{ml}.hc_attn"), a_att, xm.a, n);
+        self.fill_only = true;
+        self.attention(ml, pos0, n);
+        self.fill_only = false;
+        Ok(())
+    }
+
+    /// Fill MTP draft KV for a prompt chunk just processed by `forward_batch`.
+    /// `last_pipe` selects the split-bank x layout of `forward_pipe`.
+    pub fn mtp_fill_chunk(&mut self, toks: &[u32], pos0: usize) -> Result<(), String> {
+        if !self.mtp || toks.is_empty() {
+            return Ok(());
+        }
+        let n = toks.len();
+        let dm = self.dm;
+        let r4 = (dm.r * 4) as u64;
+        let pipe = self.last_pipe;
+        let na = if pipe { n / 2 } else { n };
+        let hprev = self.s("hprev").a;
+        let (x1_a, x1_b) = (self.s("x").a, self.s("x").b);
+        let (x2_a, x2_b) = if pipe {
+            let b = self.bank.as_ref().ok_or("mtp_fill_chunk: no second bank")?;
+            (b.sc["x"].a, b.sc["x"].b)
+        } else {
+            (x1_a, x1_b)
+        };
+        let mut start = 0usize;
+        while start < n {
+            let len = (n - start).min(8);
+            let mut srcs = Vec::with_capacity(len);
+            for u in 0..len {
+                let i = start + u;
+                if i == 0 {
+                    srcs.push(if pos0 == 0 { u64::MAX } else { hprev });
+                } else {
+                    let prev = i - 1;
+                    if pipe && prev >= na {
+                        srcs.push(x2_a + (prev - na) as u64 * r4);
+                    } else {
+                        srcs.push(x1_a + prev as u64 * r4);
+                    }
+                }
+            }
+            self.mtp_fill_batch_addrs(&toks[start..start + len], pos0 + start, &srcs)?;
+            start += len;
+        }
+        // Remember the chunk's last hidden row for the next chunk / first decode token.
+        let last = n - 1;
+        let (sb, so) = if pipe && last >= na {
+            (x2_b, (last - na) as u64 * r4)
+        } else {
+            (x1_b, last as u64 * r4)
+        };
+        self.g.copy(sb, so, self.s("hprev").b, 0, r4);
+        self.g.barrier();
+        Ok(())
+    }
 
     pub fn rollback_to_first(&mut self, sess: &mut GSession, before: &GSession, first: u32) -> Result<(), String> {
         self.g.barrier();
@@ -2362,7 +2594,7 @@ impl GpuModel {
     }
 
     pub fn forward_verify(&mut self, sess: &mut GSession, toks: &[u32], argmax: bool) -> Result<Vec<f32>, String> {
-        if toks.len() > 1 + self.df_ck {
+        if toks.len() > 1 + self.ck_cap {
             return Err("too many tokens to verify".into());
         }
         self.ck_t = 0;
@@ -3598,6 +3830,7 @@ impl GpuModel {
             return self.forward_pipe(sess, toks, want_logits);
         }
         let defer = n == 1 && self.zs_live() && self.cpu.cfg.ple_layer.is_some() && self.may_defer() && std::env::var("LMX_NODEFER").is_err();
+        self.last_pipe = false;
         self.prologue_ex(toks, pos0, sess.h1, sess.h2, defer);
         self.defer_ple = defer;
         self.ple_req = (toks[0], sess.h1, sess.h2);
@@ -3794,6 +4027,7 @@ impl GpuModel {
     }
 
     fn forward_pipe(&mut self, sess: &mut GSession, toks: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>, String> {
+        self.last_pipe = true;
         let cpu = Arc::clone(&self.cpu);
         let nl = cpu.cfg.n_layer;
         let n = toks.len();

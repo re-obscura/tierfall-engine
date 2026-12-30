@@ -911,6 +911,7 @@ fn generate_cli(path: &str, msg: &str, max_new: usize, effort: &str) -> Result<(
             None => None,
         };
         let spec = std::env::var("LMX_SPEC").is_ok() && gm.as_ref().map(|g| g.mtp).unwrap_or(false);
+        let mtp_prime_on = std::env::var("LMX_MTP_PRIME").is_ok();
         let max_chunk = gm.as_ref().map(|g| g.prefill_chunk()).unwrap_or(gmodel::NB);
         let tb_on = gm.as_ref().map(|g| g.drafter.is_some()).unwrap_or(false);
         let tb_sel = std::env::var("LMX_NOSEL").is_err();
@@ -933,7 +934,11 @@ fn generate_cli(path: &str, msg: &str, max_new: usize, effort: &str) -> Result<(
                         lg.2 += t0.elapsed().as_secs_f64();
                     }
                     let r = g.forward_batch(gsess, ts, want)?;
-                    if g.mtp && ts.len() == 1 {
+                    if mtp_prime_on && g.mtp && swaps != 3 && !ts.is_empty() {
+                        let pos0 = gsess.pos - ts.len();
+                        g.mtp_fill_chunk(ts, pos0)?;
+                    }
+                    if g.mtp && ts.len() == 1 && !mtp_prime_on {
                         if let Some(lg) = r.as_ref() {
                             let actual = model::argmax(lg);
                             let (pending, mut tot, mut hit) = mtp_probe.get();
@@ -993,6 +998,7 @@ fn generate_cli(path: &str, msg: &str, max_new: usize, effort: &str) -> Result<(
         for (i, ch) in ids.chunks(chunk).enumerate() {
             logits = step(ch, i + 1 == n_chunks, swaps, None)?;
         }
+
         let pre = t_pre.elapsed().as_secs_f64();
         eprintln!("prompt: {} tokens in {:.2}s ({:.1} tok/s, {})", ids.len(), pre, ids.len() as f64 / pre, if batched { "batched" } else { "token by token" });
         if let Some(lg) = logits.as_ref() {
@@ -1010,7 +1016,7 @@ fn generate_cli(path: &str, msg: &str, max_new: usize, effort: &str) -> Result<(
         let pf0 = os::page_faults();
         let mut n = 0;
         let mut out = std::io::stdout();
-        let mut spec_stats = (0u64, 0u64);
+        let mut spec_stats = (0u64, 0u64, 0u64);
         let tspec = tb_on && std::env::var("LMX_TSPEC").is_ok();
         if tspec {
             drop(step);
@@ -1022,15 +1028,16 @@ fn generate_cli(path: &str, msg: &str, max_new: usize, effort: &str) -> Result<(
             let first = logits.take().ok_or("no logits")?;
             let (k, tries, acc) = turbo_decode(g, sess, &tok, &stops, first, max_new, tb_sel, &mut dec, &mut out)?;
             n = k;
-            spec_stats = (tries, acc);
+            spec_stats = (tries, acc, 0);
         } else if spec {
             drop(step);
             let (g, sess) = (gm.as_mut().unwrap(), gs.as_mut().unwrap());
             eprintln!("prompt: {}", g.take_stats(ids.len()));
+            let prime = mtp_prime_on;
             let first = logits.take().ok_or("no logits")?;
-            let (k, tries, acc) = spec_decode(g, sess, &tok, &stops, first, max_new, &mut dec, &mut out)?;
+            let (k, tries, acc, offered) = spec_decode(g, sess, &tok, &stops, first, max_new, prime, &mut dec, &mut out)?;
             n = k;
-            spec_stats = (tries, acc);
+            spec_stats = (tries, acc, offered);
         } else {
             while n < max_new {
                 let next = model::argmax(logits.as_ref().ok_or("no logits")?);
@@ -1068,7 +1075,8 @@ fn generate_cli(path: &str, msg: &str, max_new: usize, effort: &str) -> Result<(
             }
         }
         if spec_stats.0 > 0 {
-            eprintln!("\nspeculation: {}/{} drafts accepted ({:.0}%), {:.2} tokens per verify pass", spec_stats.1, spec_stats.0, 100.0 * spec_stats.1 as f64 / spec_stats.0 as f64, n as f64 / spec_stats.0 as f64);
+            let den = spec_stats.2.max(1);
+            eprintln!("\nspeculation: {}/{} drafts accepted ({:.0}%), {:.2} tokens per verify pass", spec_stats.1, spec_stats.2, 100.0 * spec_stats.1 as f64 / den as f64, n as f64 / spec_stats.0 as f64);
         }
         let gen = t_gen.elapsed().as_secs_f64();
         eprintln!("\ngenerated {n} tokens in {:.1}s ({:.2} tok/s, {})", gen, n as f64 / gen.max(1e-9), if gm.is_some() { "GPU + CPU experts" } else { "CPU" });
@@ -1194,11 +1202,12 @@ fn turbo_decode(g: &mut gmodel::GpuModel, sess: &mut gmodel::GSession, tok: &tok
     Ok((n, tries, acc_total))
 }
 
-fn spec_decode(g: &mut gmodel::GpuModel, sess: &mut gmodel::GSession, tok: &tokenizer::Tokenizer, stops: &[u32], first: Vec<f32>, max_new: usize, dec: &mut tokenizer::StreamDecoder, out: &mut std::io::Stdout) -> Result<(usize, u64, u64), String> {
+fn spec_decode(g: &mut gmodel::GpuModel, sess: &mut gmodel::GSession, tok: &tokenizer::Tokenizer, stops: &[u32], first: Vec<f32>, max_new: usize, prime: bool, dec: &mut tokenizer::StreamDecoder, out: &mut std::io::Stdout) -> Result<(usize, u64, u64, u64), String> {
     use std::io::Write;
-    let vocab = first.len();
     let mut n = 0usize;
-    let (mut tries, mut acc) = (0u64, 0u64);
+    let (mut tries, mut acc, mut offered) = (0u64, 0u64, 0u64);
+    let mut off_at = [0u64; 8];
+    let mut acc_at = [0u64; 8];
     let mut tm = [0f64; 4];
     let mut emit = |t: u32, n: &mut usize| {
         let _ = write!(out, "{}", dec.push(tok, t));
@@ -1207,50 +1216,93 @@ fn spec_decode(g: &mut gmodel::GpuModel, sess: &mut gmodel::GSession, tok: &toke
     };
     let cur = model::argmax(&first);
     if stops.contains(&cur) {
-        return Ok((0, 0, 0));
+        return Ok((0, 0, 0, 0));
     }
     emit(cur, &mut n);
+    // Prime the draft KV for `cur` at its target position using the last prompt hidden row.
+    if prime && sess.pos > 0 {
+        g.mtp_fill_prev(cur, sess.pos)?;
+    }
     let lg = g.forward_batch(sess, &[cur], true)?.ok_or("no logits")?;
     g.maintain_n(1, 3)?;
     let mut kq = 0usize;
     let mut a = model::argmax(&lg);
-    while n < max_new && !stops.contains(&a) {
+    let nmax = std::env::var("LMX_MTP_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 7);
+    'outer: while n < max_new && !stops.contains(&a) {
         emit(a, &mut n);
-        let q = sess.pos - 1;
+        let q = sess.pos; // target position where `a` will be consumed
+        let reach = (max_new - n).min(nmax).min(g.ck_cap);
+        if reach == 0 {
+            break;
+        }
         let t0 = std::time::Instant::now();
-        let d = model::argmax(&g.mtp_draft(Some(kq), a, q)?);
+        let mut drafts: Vec<u32> = Vec::with_capacity(reach);
+        let mut tok = a;
+        for i in 0..reach {
+            let lg = if i == 0 { g.mtp_draft(Some(kq), tok, q + i)? } else { g.mtp_draft_chain(tok, q + i)? };
+            let d = model::argmax(&lg);
+            drafts.push(d);
+            tok = d;
+            if stops.contains(&d) {
+                break;
+            }
+        }
         let t1 = std::time::Instant::now();
+        let mut toks = Vec::with_capacity(1 + drafts.len());
+        toks.push(a);
+        toks.extend_from_slice(&drafts);
         let before = sess.clone();
-        let l = g.forward_verify(sess, &[a, d], false)?;
-        g.maintain_n(2, 3)?;
+        let pred = g.forward_verify_argmax(sess, &toks)?;
+        g.maintain_n(toks.len(), 3)?;
         let t2 = std::time::Instant::now();
         tm[0] += (t1 - t0).as_secs_f64();
         tm[1] += (t2 - t1).as_secs_f64();
         tries += 1;
-        let s0 = model::argmax(&l[..vocab]);
-        if s0 == d {
-            acc += 1;
+        let mut acc_this = 0usize;
+        while acc_this < drafts.len() && pred[acc_this] == drafts[acc_this] {
+            acc_this += 1;
+        }
+        acc += acc_this as u64;
+        offered += drafts.len() as u64;
+        for i in 0..drafts.len() {
+            off_at[i] += 1;
+        }
+        for i in 0..acc_this {
+            acc_at[i] += 1;
+        }
+        if acc_this < drafts.len() {
+            let t4 = std::time::Instant::now();
+            g.rollback_to(sess, &before, &toks, acc_this)?;
+            tm[3] += t4.elapsed().as_secs_f64();
+        }
+        // Restore the MTP partial indexer state after position q, then re-key the
+        // accepted draft KV cells with target hidden rows (catch-up).
+        let t3 = std::time::Instant::now();
+        g.mtp_restore_ik();
+        if acc_this > 0 {
+            g.mtp_fill_catchup(&drafts[..acc_this], q + 1)?;
+        }
+        tm[2] += t3.elapsed().as_secs_f64();
+        for &d in &drafts[..acc_this] {
             if stops.contains(&d) || n >= max_new {
-                break;
+                break 'outer;
             }
             emit(d, &mut n);
-            let t3 = std::time::Instant::now();
-            g.mtp_fill(Some(0), d, q + 1)?;
-            tm[2] += t3.elapsed().as_secs_f64();
-            a = model::argmax(&l[vocab..2 * vocab]);
-            kq = 1;
-        } else {
-            let t3 = std::time::Instant::now();
-            g.rollback_to_first(sess, &before, a)?;
-            tm[3] += t3.elapsed().as_secs_f64();
-            a = s0;
-            kq = 0;
         }
+        if n >= max_new {
+            break;
+        }
+        a = pred[acc_this];
+        kq = acc_this;
     }
     let k = tries.max(1) as f64;
     eprintln!("
 per verify pass: draft {:.1} ms · verify {:.1} ms · MTP fill {:.1} ms · rollback {:.1} ms", tm[0] * 1e3 / k, tm[1] * 1e3 / k, tm[2] * 1e3 / k, tm[3] * 1e3 / k);
-    Ok((n, tries, acc))
+    if std::env::var("LMX_MTP_STATS").is_ok() {
+        let per: Vec<String> = (0..8).filter(|&i| off_at[i] > 0).map(|i| format!("d{}: {}/{} {:.0}%", i + 1, acc_at[i], off_at[i], 100.0 * acc_at[i] as f64 / off_at[i] as f64)).collect();
+        eprintln!("draft depth: {}", per.join(" · "));
+    }
+    Ok((n, tries, acc, offered))
 }
 
 fn main() {
