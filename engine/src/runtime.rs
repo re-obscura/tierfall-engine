@@ -194,6 +194,9 @@ pub(crate) struct Fit {
     nn: f32,
     nt: f32,
     steps: f32,
+    /// Consecutive confidence-gate refusals; every 64th of them runs anyway so
+    /// the low bin keeps being measured instead of frozen.
+    skip: u32,
 }
 
 impl Fit {
@@ -202,7 +205,7 @@ impl Fit {
         for (i, r) in right.iter_mut().enumerate() {
             *r = 4.0 * ((i as f32 + 0.5) / 12.0).powf(0.6);
         }
-        Fit { seen: [4.0; 12], right, n: 6.0, t: 0.08, nn: 0.0, nt: 0.0, steps: 0.0 }
+        Fit { seen: [4.0; 12], right, n: 6.0, t: 0.08, nn: 0.0, nt: 0.0, steps: 0.0, skip: 0 }
     }
 
     fn chance(&self, p: f32) -> f32 {
@@ -268,6 +271,14 @@ fn env_dconf() -> Option<f32> {
 fn env_dmax() -> Option<usize> {
     static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("LMX_DMAX").ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v.clamp(1, 7)))
+}
+
+fn envf(name: &str, dflt: f32, lo: f32, hi: f32) -> f32 {
+    std::env::var(name).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(dflt).clamp(lo, hi)
+}
+
+fn envi(name: &str, dflt: usize, hi: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(dflt).min(hi)
 }
 
 fn mix(h: u64, v: u64) -> u64 {
@@ -450,11 +461,11 @@ impl GpuState {
         }
     }
 
-    fn spec(&mut self, anchor: u32, k: usize, params: &GenParams, rng: &mut u64) -> Result<(Vec<u32>, u32), String> {
-        match self.spec_once(anchor, k, params, rng) {
+    fn spec(&mut self, anchor: u32, k: usize, params: &GenParams, rng: &mut u64, bans: &[u32], gate: f32) -> Result<Option<(Vec<u32>, u32)>, String> {
+        match self.spec_once(anchor, k, params, rng, bans, gate) {
             Err(e) if e == crate::gmodel::LATE => {
                 self.again()?;
-                self.spec_once(anchor, k, params, rng)
+                self.spec_once(anchor, k, params, rng, bans, gate)
             }
             r => r,
         }
@@ -481,13 +492,50 @@ impl GpuState {
         }
     }
 
-    fn spec_once(&mut self, anchor: u32, k: usize, params: &GenParams, rng: &mut u64) -> Result<(Vec<u32>, u32), String> {
+    fn spec_once(&mut self, anchor: u32, k: usize, params: &GenParams, rng: &mut u64, bans: &[u32], gate: f32) -> Result<Option<(Vec<u32>, u32)>, String> {
         let (s, c) = self.live.as_mut().ok_or("no active session")?;
         let greedy = params.temp <= 0.0;
         let td = Instant::now();
-        let (cands, hp) = self.model.draft_cands(anchor, s.pos)?;
+        let (mut cands, hp) = self.model.draft_cands(anchor, s.pos)?;
         let spent = td.elapsed().as_secs_f64();
         let dr = self.model.drafter.as_ref().ok_or("no drafter")?;
+        // The proposal has to live in the same restricted space the plain path
+        // samples from, or a banned token could win the verify. A position left
+        // without any candidate ends the draft; `hp` stays aligned because only
+        // a tail of `cands` is dropped.
+        if !bans.is_empty() {
+            let mut cut = cands.len();
+            for (i, cs) in cands.iter_mut().enumerate() {
+                cs.retain(|&(id, _)| !bans.contains(&id));
+                if cs.is_empty() {
+                    cut = i;
+                    break;
+                }
+            }
+            cands.truncate(cut);
+        }
+        if cands.is_empty() {
+            return Ok(None);
+        }
+        // A first token the drafter is unsure about buys nothing: the verify can
+        // accept it for one token at best. Take the exact plain step instead,
+        // but keep sampling that bin every 64th refusal so the estimate behind
+        // the gate cannot go stale. Probe on a copy of `rng` and before the
+        // ngram pool observes `anchor`, so a refused verify leaves both intact.
+        if gate > 0.0 {
+            let hp0: &[f32] = if dr.sel { hp.get(0..dr.cfg.rank).unwrap_or(&[]) } else { &[] };
+            let mut probe_rng = *rng;
+            let (mut tv, _) = dr.walk_sample(anchor, &cands[..1], hp0, if greedy { 0.0 } else { params.temp }, params.top_p, &mut probe_rng);
+            let t0 = tv.pop().unwrap_or(cands[0][0].0);
+            let s0 = dr.sure(anchor, &cands[..1], hp0, &[t0]).into_iter().next().unwrap_or(0.0);
+            if self.fit.chance(s0) < gate {
+                self.fit.skip += 1;
+                if self.fit.skip < 64 {
+                    return Ok(None);
+                }
+                self.fit.skip = 0;
+            }
+        }
         let pool_on = self.pool.enabled() && self.pool.w() > 0.0;
         let k_lim = k.min(cands.len());
         let g: Vec<u32> = if pool_on {
@@ -590,17 +638,17 @@ impl GpuState {
         let next = loop {
             let row = lg.row(acc);
             if acc == k {
-                break model::sample(row, params.temp, params.top_k, params.top_p, rng);
+                break draw_but(row, bans, params.temp, params.top_k, params.top_p, rng);
             }
             if greedy {
-                let t = model::argmax(row);
+                let t = draw_but(row, bans, params.temp, params.top_k, params.top_p, rng);
                 if t == d[acc] {
                     acc += 1;
                     continue;
                 }
                 break t;
             }
-            let p = model::sample_dist(row, params.temp, params.top_k, params.top_p);
+            let p = dist_but(row, bans, params.temp, params.top_k, params.top_p);
             let ng = ng_tok[acc];
             let we = ng_w[acc];
             match crate::ngpool::mix_accept(&p, &qs[acc], ng, we, d[acc], rng) {
@@ -626,10 +674,10 @@ impl GpuState {
         }
         self.fit.learn(&sure, k, acc);
         self.fit.time(k + 1, tv.elapsed().as_secs_f32());
-        Ok((d[..acc].to_vec(), next))
+        Ok(Some((d[..acc].to_vec(), next)))
     }
 
-    fn check(&mut self, anchor: u32, guess: &[u32], params: &GenParams, rng: &mut u64) -> Result<(Vec<u32>, u32), String> {
+    fn check(&mut self, anchor: u32, guess: &[u32], params: &GenParams, rng: &mut u64, bans: &[u32]) -> Result<(Vec<u32>, u32), String> {
         let (s, c) = self.live.as_mut().ok_or("no active session")?;
         let mut toks = Vec::with_capacity(guess.len() + 1);
         toks.push(anchor);
@@ -645,7 +693,7 @@ impl GpuState {
         let vocab = lg.len() / toks.len();
         let mut acc = 0;
         let next = loop {
-            let t = model::sample(&lg[acc * vocab..(acc + 1) * vocab], params.temp, params.top_k, params.top_p, rng);
+            let t = draw_but(&lg[acc * vocab..(acc + 1) * vocab], bans, params.temp, params.top_k, params.top_p, rng);
             if acc == guess.len() || t != guess[acc] {
                 break t;
             }
@@ -838,6 +886,31 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
 }
 
 pub const PREFILL_SWAPS_PER_TOKEN: usize = 4;
+/// Expert swaps allowed per prefill token. Default `4` keeps the existing
+/// traffic; `LMX_PREFILL_SWAPS=0.5` halves it (the old traffic mostly
+/// prefetched experts the chunk never used), `0` turns prefill swapping off
+/// (counts still decay, decode swapping is untouched — it goes through
+/// `swap_most`).
+fn prefill_swaps(tokens: usize) -> usize {
+    static PER: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    let per = *PER.get_or_init(|| envf("LMX_PREFILL_SWAPS", PREFILL_SWAPS_PER_TOKEN as f32, 0.0, 64.0));
+    (per * tokens as f32).round() as usize
+}
+
+/// Plain tokens the drafter is kept away from at the start of a turn. Default
+/// `3` preserves the existing cooldown; `LMX_COOL0=1` shortens it.
+fn cool0() -> usize {
+    static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *C.get_or_init(|| envi("LMX_COOL0", 3, 64))
+}
+
+/// `no_tools` bans tool tokens but can still use the drafter because the
+/// verify applies the same bans. Default off preserves the old gate;
+/// `LMX_TURBO_NOTOOLS=1` enables the drafter on tool-free turns.
+fn turbo_notools() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LMX_TURBO_NOTOOLS").map(|v| v != "0").unwrap_or(false))
+}
 const PIECES: u64 = 2000;
 const HOLES: usize = 16;
 const TOO_FAR: usize = 1200;
@@ -923,18 +996,60 @@ struct Turn {
     secs: f64,
 }
 
+/// Copy-check scan window in tokens. Default `0` scans the whole history;
+/// `LMX_COPY_WIN=8192` limits the scan to the recent tail (scanning a 100K
+/// prompt for every token of a tool call costs more than the copy saves).
+fn copy_win() -> usize {
+    static WIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WIN.get_or_init(|| std::env::var("LMX_COPY_WIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0))
+}
+
 fn seen_before(all: &[u32], most: usize) -> Vec<u32> {
+    seen_before_win(all, most, copy_win())
+}
+
+fn seen_before_win(all: &[u32], most: usize, win: usize) -> Vec<u32> {
     let n = all.len();
+    let lo = if win == 0 { 0 } else { n.saturating_sub(win) };
     for len in [4usize, 3, 2] {
         if n <= len {
             continue;
         }
         let tail = &all[n - len..];
-        if let Some(j) = (0..n - len).rev().find(|&j| &all[j..j + len] == tail) {
+        if let Some(j) = (lo..n - len).rev().find(|&j| &all[j..j + len] == tail) {
             return all[j + len..(j + len + most).min(n)].to_vec();
         }
     }
     Vec::new()
+}
+
+/// One exact draw from the model restricted to `bans` — what `pick` does on the
+/// plain path, so the speculative paths can never emit a token the plain path
+/// would refuse.
+fn draw_but(lg: &[f32], bans: &[u32], temp: f32, top_k: usize, top_p: f32, rng: &mut u64) -> u32 {
+    if bans.iter().all(|&b| b as usize >= lg.len()) {
+        model::sample(lg, temp, top_k, top_p, rng)
+    } else {
+        model::sample_but(lg, bans, temp, top_k, top_p, rng)
+    }
+}
+
+/// The distribution `draw_but` draws from, as a list of (token, probability).
+/// The rejection step in `spec_once` needs the probabilities themselves, not a
+/// single draw. Banned tokens are moved to `-inf` before the top-k cut, which
+/// selects exactly the same set in the same order as `sample_but`'s
+/// "top-k + bans, retain, truncate" and therefore the same distribution.
+fn dist_but(lg: &[f32], bans: &[u32], temp: f32, top_k: usize, top_p: f32) -> Vec<(u32, f32)> {
+    if bans.iter().all(|&b| b as usize >= lg.len()) {
+        return model::sample_dist(lg, temp, top_k, top_p);
+    }
+    let mut m = lg.to_vec();
+    for &b in bans {
+        if (b as usize) < m.len() {
+            m[b as usize] = f32::NEG_INFINITY;
+        }
+    }
+    model::sample_dist(&m, temp, top_k, top_p)
 }
 
 fn spare(limit: usize, params: &GenParams) -> usize {
@@ -1945,7 +2060,7 @@ fn think_of_name(engine: &Engine, messages: &[ChatMessage], effort: Effort, tool
                 if stop() {
                     return Ok(None);
                 }
-                st.feed(ch, false, PREFILL_SWAPS_PER_TOKEN * ch.len())?;
+                st.feed(ch, false, prefill_swaps(ch.len()))?;
             }
             if whole {
                 st.mark()?;
@@ -2069,7 +2184,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
                 cancelled = true;
                 break;
             }
-            run(&mut gpu_guard, cpu, &mut s, ch, false, PREFILL_SWAPS_PER_TOKEN * ch.len());
+            run(&mut gpu_guard, cpu, &mut s, ch, false, prefill_swaps(ch.len()));
             crate::telemetry::prefill_progress(done.min(ids.len()));
         }
         if a == reused && split > reused && !cancelled {
@@ -2100,9 +2215,18 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         out.said.extend(out.think_end);
     }
     let has_df = gpu_guard.as_ref().map(|st| st.model.drafter.is_some()).unwrap_or(false);
-    let (mut ema, mut cool) = (3.0f32, if has_df { 3usize } else { 0 });
+    let (mut ema, mut cool) = (3.0f32, if has_df { cool0() } else { 0 });
     let mut rest = 8usize;
     let (mut rate_s, mut rate_p, mut tries) = (0f64, 0f64, 0usize);
+    // One probe step halfway through a cooldown: if spec recovered while the
+    // plain steps were running, leave the cooldown instead of serving it out.
+    let mut probe = false;
+    let mut probe_in = 0usize;
+    let mut skip_n = 0u32;
+    let mut warm_n = 0u32;
+    let gate = envf("LMX_GATE", 0.0, 0.0, 1.0);
+    let margin = envf("LMX_RATE_MARGIN", 0.0, 0.0, 0.95) as f64;
+    let coolmax = envi("LMX_COOLMAX", 96, 96);
     if let Some(st) = gpu_guard.as_mut() {
         st.model.writing = true;
         st.trail = None;
@@ -2119,14 +2243,11 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     let early: Vec<u32> = bans.iter().chain(leads).copied().collect();
     let pick = |lg: &[f32], rng: &mut u64, first: bool| -> u32 {
         if first && !leads.is_empty() {
-            return model::sample_but(lg, &early, params.temp, params.top_k, params.top_p, rng);
+            return draw_but(lg, &early, params.temp, params.top_k, params.top_p, rng);
         }
-        if bans.iter().all(|&b| b as usize >= lg.len()) {
-            return model::sample(lg, params.temp, params.top_k, params.top_p, rng);
-        }
-        model::sample_but(lg, &bans, params.temp, params.top_k, params.top_p, rng)
+        draw_but(lg, &bans, params.temp, params.top_k, params.top_p, rng)
     };
-    let has_df = has_df && !params.no_tools;
+    let has_df = has_df && (!params.no_tools || turbo_notools());
     let think_limit = params.think_limit;
     let think_cut = if out.harmony.is_none() && think_limit > 0 { out.think_end } else { None };
     let mut heard: Vec<bool> = Vec::new();
@@ -2191,7 +2312,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
             written.push(t);
             let guess = if out.call.is_some() { seen_before(&written, left.min(gpu_guard.as_ref().map(|st| st.model.df_ck).unwrap_or(crate::gmodel::DF_CK_DEFAULT))) } else { Vec::new() };
             if guess.len() >= 2 {
-                match gpu_guard.as_mut().unwrap().check(t, &guess, params, &mut rng) {
+                match gpu_guard.as_mut().unwrap().check(t, &guess, params, &mut rng, &bans) {
                     Ok((acc, nt)) => {
                         copy_n += 1;
                         copy_tok += acc.len() as u32 + 1;
@@ -2212,24 +2333,36 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
                 continue;
             }
         }
-        if has_df && cool == 0 {
+        if has_df && (cool == 0 || probe) {
             let st = gpu_guard.as_mut().unwrap();
             static DFK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             let k = left.min(*DFK.get_or_init(|| std::env::var("LMX_DFK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(7).clamp(1, 7))).min(st.model.df_ck);
+            let was_probe = probe;
+            probe = false;
             let ts = Instant::now();
-            match st.spec(t, k, params, &mut rng) {
-                Ok((acc, nt)) => {
+            let done = st.spec(t, k, params, &mut rng, &bans, gate);
+            let dt = ts.elapsed().as_secs_f64();
+            match done {
+                Ok(Some((acc, nt))) => {
                     spec_n += 1;
                     spec_tok += acc.len() as u32 + 1;
                     crate::telemetry::spec_progress(spec_n, spec_tok);
-                    let dt = ts.elapsed().as_secs_f64();
                     ema = 0.7 * ema + 0.3 * acc.len() as f32;
                     let r = (acc.len() + 1) as f64 / dt.max(1e-6);
                     rate_s = if tries == 0 { 0.5 * r + 0.6 * rate_p } else { 0.8 * rate_s + 0.2 * r };
                     tries += 1;
-                    if tries >= 3 && rate_p > 0.0 && rate_s < rate_p {
+                    if was_probe {
+                        // Half a cooldown later spec is back to plain speed: stop
+                        // serving the rest of it. Otherwise finish it as planned.
+                        if rate_p == 0.0 || r >= rate_p * (1.0 - margin) {
+                            cool = 0;
+                            rest = 8;
+                            tries = 0;
+                        }
+                    } else if tries >= 3 && rate_p > 0.0 && rate_s < rate_p * (1.0 - margin) {
                         cool = rest;
-                        rest = (rest * 2).min(96);
+                        probe_in = rest / 2;
+                        rest = (rest * 2).min(coolmax);
                         tries = 0;
                     } else if tries >= 6 {
                         rest = 8;
@@ -2245,9 +2378,13 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
                     }
                     next = Some(nt);
                 }
+                // The confidence gate: no verify worth paying for, the plain
+                // step below produces the exact token instead.
+                Ok(None) => skip_n += 1,
                 Err(e) => {
                     ipc::log("error", format!("GPU forward failed: {e}"));
                     next = None;
+                    continue;
                 }
             }
             continue;
@@ -2263,8 +2400,16 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         next = lg.as_ref().map(|lg| pick(lg, &mut rng, out.raw.trim().is_empty()));
         if cool > 0 {
             cool -= 1;
+            warm_n += 1;
             if cool == 0 {
                 ema = ema.max(1.5);
+                probe = false;
+                probe_in = 0;
+            } else if probe_in > 0 {
+                probe_in -= 1;
+                if probe_in == 0 {
+                    probe = true;
+                }
             }
         }
     }
@@ -2303,7 +2448,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     let n = out.n;
     if std::env::var("LMX_SPEC_STATS").is_ok() {
         let per = |t: u32, k: u32| if k > 0 { t as f64 / k as f64 } else { 0.0 };
-        ipc::log("info", format!("spec stats: {spec_n} verifies, {spec_tok} tokens ({:.2}/verify); copy {copy_n} checks, {copy_tok} tokens ({:.2}/check); total {n} tokens; ng {}/{} pool={}", per(spec_tok, spec_n), per(copy_tok, copy_n), ng_stats.0, ng_stats.1, ng_stats.2));
+        ipc::log("info", format!("spec stats: {spec_n} verifies, {spec_tok} tokens ({:.2}/verify); copy {copy_n} checks, {copy_tok} tokens ({:.2}/check); gate skipped {skip_n}, warm plain {warm_n}; total {n} tokens; ng {}/{} pool={}", per(spec_tok, spec_n), per(copy_tok, copy_n), ng_stats.0, ng_stats.1, ng_stats.2));
     }
     Ok(Ok(Turn { text: out.raw, reasoning: out.reasoning, calls: out.calls, client, n, cancelled, full: !cancelled && n >= max_tokens && max_tokens < params.max_tokens, prompt: ids.len(), reused, ttft_ms, secs: first.elapsed().as_secs_f64() }))
 }
@@ -2418,7 +2563,7 @@ pub fn prime(engine: &Engine, effort: Effort, video: bool) -> Result<bool, Strin
         if PRIME_STOP.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        st.feed(ch, false, PREFILL_SWAPS_PER_TOKEN * ch.len())?;
+        st.feed(ch, false, prefill_swaps(ch.len()))?;
     }
     st.mark_base()?;
     if let Err(e) = st.save_start(&file, key) {
@@ -2765,7 +2910,7 @@ pub fn pc_prime(engine: &Engine, key: &str, notes: Vec<ChatMessage>, effort: Eff
                 return Ok((at - start, n));
             }
             let to = (at + chunk).min(end);
-            st.feed(&ids[at..to], false, PREFILL_SWAPS_PER_TOKEN * (to - at))?;
+            st.feed(&ids[at..to], false, prefill_swaps(to - at))?;
             at = to;
         }
         if is_base && start < end {
@@ -4698,5 +4843,54 @@ pub mod client_tests {
             assert!(out.end().is_none() && out.blocks.is_empty());
             assert_eq!(shown(&out.calls), calls);
         }
+    }
+}
+
+#[cfg(test)]
+mod spec_tests {
+    use super::*;
+
+    /// The copy scan must not walk the whole prompt when a window is set, but a
+    /// repeat close enough to the tail still has to be found.
+    #[test]
+    fn seen_before_stays_inside_the_window() {
+        let mut near: Vec<u32> = vec![1, 2, 3, 4];
+        near.extend(std::iter::repeat(0u32).take(100));
+        near.extend([1, 2, 3, 4]);
+        assert_eq!(seen_before_win(&near, 6, 8192), vec![0, 0, 0, 0, 0, 0]);
+
+        let mut far: Vec<u32> = vec![1, 2, 3, 4];
+        far.extend(std::iter::repeat(0u32).take(9000));
+        far.extend([1, 2, 3, 4]);
+        assert!(seen_before_win(&far, 6, 8192).is_empty(), "an old repeat is out of the window");
+        assert_eq!(seen_before_win(&far, 6, 0), vec![0, 0, 0, 0, 0, 0], "window 0 scans the whole history");
+        assert!(seen_before_win(&[], 4, 8192).is_empty());
+    }
+
+    /// Both speculative paths draw from the model restricted to `bans`, which is
+    /// what the plain path does: a banned token can never come out of either.
+    #[test]
+    fn bans_hold_in_the_speculative_paths() {
+        let mut lg: Vec<f32> = (0..64).map(|i| -(i as f32) * 0.1).collect();
+        lg[3] = 10.0; // the best token, but banned
+        let bans = [3u32];
+        let p = dist_but(&lg, &bans, 1.0, 8, 1.0);
+        assert!(p.iter().all(|&(t, _)| t != 3), "{p:?}");
+        let sum: f32 = p.iter().map(|x| x.1).sum();
+        assert!((sum - 1.0).abs() < 1e-4, "{sum}");
+        assert_eq!(p[0].0, 0, "the best allowed token still leads: {p:?}");
+
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        for _ in 0..200 {
+            assert_ne!(draw_but(&lg, &bans, 1.0, 8, 1.0, &mut rng), 3);
+        }
+        // Without bans the plain draw is used, byte for byte.
+        let (mut a, mut b) = (42u64, 42u64);
+        for _ in 0..200 {
+            assert_eq!(draw_but(&lg, &[], 1.0, 8, 1.0, &mut a), model::sample(&lg, 1.0, 8, 1.0, &mut b));
+        }
+        assert_eq!(dist_but(&lg, &[], 1.0, 8, 1.0), model::sample_dist(&lg, 1.0, 8, 1.0));
+        // An out-of-range ban is ignored, exactly as the plain path ignores it.
+        assert_eq!(dist_but(&lg, &[9999u32], 1.0, 8, 1.0), model::sample_dist(&lg, 1.0, 8, 1.0));
     }
 }
