@@ -1,0 +1,70 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    U32 hist;
+    U32 state;
+    uint pos0;
+    uint nsel;
+    uint pcount;
+    uint shift;
+    uint bits;
+    uint round;
+} p;
+
+shared uint csum[256];
+
+void main() {
+    uint tk = gl_WorkGroupID.x;
+    uint cb = (p.pos0 + tk) >> 2;
+    if (cb <= p.nsel) return;
+    uint lid = gl_LocalInvocationID.x;
+    uint nbins = 1u << p.bits;
+    uint chunk = nbins >> 8;
+    uint lo = lid * chunk;
+    uint hi = lo + chunk;
+    uint acc = 0u;
+    for (uint bin = lo; bin < hi; bin++) {
+        uint t = 0u;
+        for (uint s = 0u; s < p.pcount; s++) t += p.hist.v[(tk * p.pcount + s) * 4096u + bin];
+        acc += t;
+    }
+    csum[lid] = acc;
+    barrier();
+    if (lid == 0u) {
+        uint want = p.round == 0u ? p.nsel : p.state.v[tk * 8u + 2u];
+        uint old_pref = p.round == 0u ? 0u : p.state.v[tk * 8u + 0u];
+        uint old_mask = p.round == 0u ? 0u : p.state.v[tk * 8u + 1u];
+        uint cum = 0u;
+        uint chosen = 0u;
+        uint new_want = 0u;
+        for (int c = 255; c >= 0; c--) {
+            uint cs = csum[c];
+            if (cum + cs >= want) {
+                uint cbase = uint(c) * chunk;
+                for (int j = int(chunk) - 1; j >= 0; j--) {
+                    uint bin = cbase + uint(j);
+                    uint t = 0u;
+                    for (uint s = 0u; s < p.pcount; s++) t += p.hist.v[(tk * p.pcount + s) * 4096u + bin];
+                    if (cum + t >= want) {
+                        chosen = bin;
+                        new_want = want - cum;
+                        break;
+                    }
+                    cum += t;
+                }
+                break;
+            }
+            cum += cs;
+        }
+        uint bmask = nbins - 1u;
+        p.state.v[tk * 8u + 0u] = old_pref | (chosen << p.shift);
+        p.state.v[tk * 8u + 1u] = old_mask | (bmask << p.shift);
+        p.state.v[tk * 8u + 2u] = new_want;
+        p.state.v[tk * 8u + 3u] = 1u;
+    }
+}
