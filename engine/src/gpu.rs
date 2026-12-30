@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+// Vulkan backend; some transfer-queue hooks are kept for future streaming paths.
 use crate::hw::gpu::Vk;
 use ash::vk;
 use std::collections::HashMap;
@@ -70,7 +72,6 @@ pub struct Gpu {
     mvi_cache: Option<(u64, usize, usize, usize, u64, u64, u64)>,
     mm8_cache: Option<(u64, usize, usize, usize)>,
     tag: Option<&'static str>,
-    wave: u32,
     porter: Option<Porter>,
     relay: Option<Relay>,
     share: Vec<u32>,
@@ -158,10 +159,10 @@ fn find_type(mem: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk::Memo
 
 impl Gpu {
     pub fn new(index: usize) -> Result<Gpu, String> {
-        Gpu::open(index, false)
+        Gpu::open(index)
     }
 
-    pub fn open(index: usize, deep: bool) -> Result<Gpu, String> {
+    pub fn open(index: usize) -> Result<Gpu, String> {
         let vkc = Vk::new()?;
         let pd = *vkc.devices().get(index).ok_or("no such GPU")?;
         let inst = &vkc.instance;
@@ -174,12 +175,7 @@ impl Gpu {
             .or_else(|| fams.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE)))
             .ok_or("no compute queue")? as u32;
         let prio = [1.0f32];
-        let tfam = fams
-            .iter()
-            .position(|f| f.queue_flags.contains(vk::QueueFlags::TRANSFER) && !f.queue_flags.intersects(vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS))
-            .map(|i| i as u32)
-            .filter(|_| deep);
-        let qci: Vec<vk::DeviceQueueCreateInfo> = std::iter::once(qfam).chain(tfam).map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio)).collect();
+        let qci: Vec<vk::DeviceQueueCreateInfo> = std::iter::once(qfam).map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio)).collect();
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
         let core = vk::PhysicalDeviceFeatures::default();
@@ -187,38 +183,20 @@ impl Gpu {
         let has_ext = |n: &std::ffi::CStr| exts.iter().any(|e| e.extension_name_as_c_str().map(|c| c == n).unwrap_or(false));
         let coherent_amd = has_ext(vk::AMD_DEVICE_COHERENT_MEMORY_NAME);
         let mut fcoh = vk::PhysicalDeviceCoherentMemoryFeaturesAMD::default().device_coherent_memory(true);
-        let (dot8, sizes, loose) = {
+        let dot8 = {
             let mut q12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut q13 = vk::PhysicalDeviceVulkan13Features::default();
             let mut qf = vk::PhysicalDeviceFeatures2::default().push_next(&mut q12).push_next(&mut q13);
             unsafe { inst.get_physical_device_features2(pd, &mut qf) };
             let _ = qf;
             let new = props.api_version >= vk::make_api_version(0, 1, 3, 0);
-            (
-                new && q13.shader_integer_dot_product == vk::TRUE && !cfg!(target_os = "macos") && std::env::var("LMX_NODOT8").is_err(),
-                new && q13.subgroup_size_control == vk::TRUE && q13.compute_full_subgroups == vk::TRUE,
-                q12.subgroup_broadcast_dynamic_id == vk::TRUE,
-            )
+            new && q13.shader_integer_dot_product == vk::TRUE && !cfg!(target_os = "macos") && std::env::var("LMX_NODOT8").is_err()
         };
-        if deep && !dot8 {
-            return Err("DeepSeek needs a newer graphics driver with Vulkan 1.3. Update the driver of your graphics card, then try again.".into());
-        }
-        let wave = if deep && sizes && loose {
-            let mut q = vk::PhysicalDeviceVulkan13Properties::default();
-            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut q);
-            unsafe { inst.get_physical_device_properties2(pd, &mut p2) };
-            let _ = p2;
-            let fits = q.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE) && q.min_subgroup_size <= 64 && q.max_subgroup_size >= 32;
-            if fits { q.max_subgroup_size.min(64).max(q.min_subgroup_size) } else { 0 }
-        } else {
-            0
-        };
-        f12 = f12.subgroup_broadcast_dynamic_id(wave > 0);
-        let relays = cfg!(target_os = "macos") && !deep;
+        let relays = cfg!(target_os = "macos");
         if relays {
             f12 = f12.timeline_semaphore(true);
         }
-        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().shader_integer_dot_product(true).subgroup_size_control(wave > 0).compute_full_subgroups(wave > 0);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().shader_integer_dot_product(true);
         let mut f2 = vk::PhysicalDeviceFeatures2::default().features(core).push_next(&mut f11).push_next(&mut f12);
         if dot8 {
             f2 = f2.push_next(&mut f13);
@@ -246,18 +224,7 @@ impl Gpu {
         let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| e.to_string())?;
         let fence2 = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| e.to_string())?;
         let alt = (cbs[1], fence2, false);
-        let porter = match tfam {
-            Some(f) => unsafe {
-                let pool = dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(f).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| e.to_string())?;
-                let cmds = dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SHIPS)).map_err(|e| e.to_string())?;
-                let mut ships = Vec::new();
-                for c in cmds {
-                    ships.push((c, dev.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?, false));
-                }
-                Some(Porter { queue: dev.get_device_queue(f, 0), pool, ships, turn: 0 })
-            },
-            None => None,
-        };
+        let porter: Option<Porter> = None;
         let relay = if relays {
             let line = || {
                 let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
@@ -268,10 +235,10 @@ impl Gpu {
         } else {
             None
         };
-        let share = std::iter::once(qfam).chain(tfam).collect();
+        let share = vec![qfam];
         let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 128 }];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }.map_err(|e| e.to_string())?;
-        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), forms: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, vram_used: 0, chunk: ARENA_CHUNK, held: None, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, mm8_q: 0, mm8_d: 0, mm8_q2: 0, mm8_d2: 0, mm8_cap: 0, mm8_s: 0, mm8_s_cap: 0, mm8_s_valid: false, mvi_cache: None, mm8_cache: None, tag: None, wave, porter, relay, share, _vkc: vkc };
+        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), forms: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, vram_used: 0, chunk: ARENA_CHUNK, held: None, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, mm8_q: 0, mm8_d: 0, mm8_q2: 0, mm8_d2: 0, mm8_cap: 0, mm8_s: 0, mm8_s_cap: 0, mm8_s_valid: false, mvi_cache: None, mm8_cache: None, tag: None, porter, relay, share, _vkc: vkc };
         g.staging = Some(g.alloc_raw(STAGING, Mem::Upload)?);
         g.mm_part = g.buffer(MM_PART)?.0;
         if std::env::var("LMX_PROF").is_ok() && fams[qfam as usize].timestamp_valid_bits > 0 {
@@ -465,9 +432,6 @@ impl Gpu {
             g.mvi_d = g.buffer(MVI_RING * MVI_YSLOT)?.0;
             g.mvi_s = g.buffer(MVI_RING * MVI_YSLOT)?.0;
         }
-        if deep {
-            g.add_deepseek()?;
-        }
         Ok(g)
     }
 
@@ -485,9 +449,8 @@ impl Gpu {
         unsafe {
             let sm = self.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None).map_err(|e| e.to_string())?;
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
+            let _ = full;
             let stage = if with.is_empty() { stage } else { stage.specialization_info(&info) };
-            let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(self.wave.max(1));
-            let stage = if full && self.wave > 0 { stage.push_next(&mut size).flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS) } else { stage };
             let ci = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout)];
             let res = self.dev.create_compute_pipelines(vk::PipelineCache::null(), &ci, None);
             self.dev.destroy_shader_module(sm, None);
@@ -585,27 +548,6 @@ impl Gpu {
             self.mm8_s = self.buffer((dn * 4) as u64)?.0;
             self.mm8_s_cap = self.mm8_cap;
             self.mm8_s_valid = false;
-        }
-        Ok(())
-    }
-
-    fn add_deepseek(&mut self) -> Result<(), String> {
-        for (n, spv) in DEEP.iter().copied() {
-            let second: &[u32] = match n {
-                "v4" => &[0, 1],
-                "v4gu" | "v8" | "ds_hcm" => &[0],
-                "e_gu" | "e_dn" => &[4, 15],
-                _ => {
-                    self.add_pipeline(n, spv)?;
-                    continue;
-                }
-            };
-            for a in 1..=MANY as u32 {
-                for b in second {
-                    let p = self.pipeline(n, spv, &[(0, a), (1, *b), (8, self.wave), (9, 1)], n != "ds_hcm")?;
-                    self.forms.insert((n, a, *b), p);
-                }
-            }
         }
         Ok(())
     }
@@ -1412,28 +1354,6 @@ pub fn mv(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, first_row: usize, rows: us
 
 pub fn small(cols: usize) -> usize {
     cols / 32 * 10
-}
-
-pub fn q8(g: &mut Gpu, x: u64, to: u64, cols: usize, n: usize) {
-    let p = Push::new().addr(x).addr(to).u32(cols as u32).u32(n as u32);
-    g.dispatch("q8", &p, (n * cols / 32).div_ceil(64) as u32);
-}
-
-pub struct Out {
-    pub at: u64,
-    pub step: usize,
-    pub pack: bool,
-    pub add: bool,
-}
-
-pub fn v4(g: &mut Gpu, w: &GpuWeight, x: u64, x_step: usize, split: (usize, usize), rows: usize, n: usize, o: Out) {
-    for t in (0..n).step_by(MANY) {
-        let k = (n - t).min(MANY);
-        let to = o.at + (t * if o.pack { small(o.step) } else { o.step } * 4) as u64;
-        let p = Push::new().addr(w.qs).addr(w.sc).addr(x + (t * x_step * 4) as u64).addr(to).u32(w.cols as u32).u32(0).u32(split.0 as u32).u32(split.1 as u32 / 4).u32(x_step as u32 / 4).u32(o.step as u32).u32(o.add as u32);
-        g.tag_shape("v4", w.rows, w.cols);
-        g.form("v4", k, o.pack as u32, &p, rows.div_ceil(64) as u32, 1);
-    }
 }
 
 const MM_PART: u64 = 8 << 20;

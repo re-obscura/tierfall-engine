@@ -1,9 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SHARED: [&str; 5] = ["mm", "moe1_gux", "moe1_dnx", "moen_gu", "moen_down"];
 const IQ1: [&str; 8] = ["moe1_down", "moe1_dnx", "moe1_gu", "moe1_gux", "moe_down", "moe_gu", "moen_down", "moen_gu"];
-const DEEP: [&str; 7] = ["e_dn", "e_gu", "pre8", "q8", "v4", "v4gu", "v8"];
 const SPEC_GU: [u32; 6] = [4, 5, 6, 7, 8, 17];
 const SPEC_DOWN: [u32; 5] = [4, 5, 6, 7, 8];
 
@@ -11,38 +9,39 @@ fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let shaders = manifest.join("shaders");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let glslang = std::env::var("LMX_GLSLANG").map(PathBuf::from).unwrap_or_else(|_| manifest.join("..").join("toolchain").join("glslang-16.6.0").join("bin").join("glslang.exe"));
+    let glslang = std::env::var("LMX_GLSLANG").map(PathBuf::from).unwrap_or_else(|_| {
+        let local = manifest.join("..").join("toolchain").join("glslang").join("bin").join("glslang");
+        if local.is_file() {
+            local
+        } else if cfg!(windows) {
+            PathBuf::from("glslang.exe")
+        } else {
+            PathBuf::from("glslang")
+        }
+    });
     println!("cargo:rerun-if-changed=shaders");
     println!("cargo:rerun-if-env-changed=LMX_GLSLANG");
     let apple = std::env::var("CARGO_CFG_TARGET_OS").map(|v| v == "macos").unwrap_or(false);
     let mut list = String::new();
-    let mut deep = String::new();
     let mut iq1 = String::new();
     let mut spec = String::new();
     let mut entries: Vec<PathBuf> = std::fs::read_dir(&shaders).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().map(|e| e == "comp").unwrap_or(false)).collect()).unwrap_or_default();
     entries.sort();
-    let mut add = |src: &Path, name: &str, with: &str, only: bool| {
+    let mut add = |src: &Path, name: &str, with: &str| {
         let dst = out.join(format!("{name}.spv"));
         let own = shaders.join("apple").join(format!("{}.comp", src.file_stem().unwrap().to_string_lossy()));
-        let src = if apple && with != "DS" && own.exists() { own.as_path() } else { src };
+        let src = if apple && own.exists() { own.as_path() } else { src };
         compile(&glslang, src, &shaders, &dst, with);
         list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", name.to_uppercase(), dst.display()));
         if with == "IQ1" {
             iq1.push_str(&format!("(\"{name}\", {}), ", name.to_uppercase()));
         }
-        if only {
-            deep.push_str(&format!("(\"{name}\", {}), ", name.to_uppercase()));
-        }
     };
     for src in entries {
         let name = src.file_stem().unwrap().to_string_lossy().to_string();
-        let only = name.starts_with("ds_") || name.starts_with("at_") || DEEP.contains(&name.as_str());
-        add(&src, &name, "", only);
-        if SHARED.contains(&name.as_str()) {
-            add(&src, &format!("ds_{name}"), "DS", true);
-        }
+        add(&src, &name, "");
         if IQ1.contains(&name.as_str()) {
-            add(&src, &format!("iq1_{name}"), "IQ1", false);
+            add(&src, &format!("iq1_{name}"), "IQ1");
         }
     }
     {
@@ -202,7 +201,6 @@ fn main() {
             }
         }
     }
-    list.push_str(&format!("pub const DEEP: &[(&str, &[u8])] = &[{deep}];\n"));
     list.push_str(&format!("pub const IQ1: &[(&str, &[u8])] = &[{iq1}];\n"));
     list.push_str(&format!("pub const SPEC: &[(&str, &[u8])] = &[{spec}];\n"));
     std::fs::write(out.join("shaders.rs"), list).unwrap();

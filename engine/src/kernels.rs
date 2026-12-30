@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+// Low-level kernels kept for future quant formats and alternate targets.
 use crate::quant;
 use crate::simd::*;
 use std::sync::OnceLock;

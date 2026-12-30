@@ -412,7 +412,7 @@ pub fn snapshot_json(default_context: usize) -> String {
     let context = if s.context > 0 { s.context } else { default_context };
     let mut root = Json::obj()
         .set("ok", true)
-        .set("server", "lmx-engine")
+        .set("server", "tierfall-engine")
         .set("version", crate::VERSION)
         .set("loaded", s.loaded)
         .set("model", s.model.as_str())

@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+// Quant/dequant utilities kept for future KQ paths.
 // Native Q5_K (13) / IQ4_XS (23) unpacking helpers shared with the GLSL kernels.
 // Each 256-weight GGUF block is split into eight 32-weight sub-blocks; within a
 // sub-block every weight is w = scale * q + offset, with q packed as int8 for DP4A.

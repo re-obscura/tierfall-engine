@@ -1,10 +1,10 @@
 [package]
-name = "lmx-engine"
-version = "0.3.0"
+name = "tierfall-engine"
+version = "0.4.0"
 edition = "2021"
 publish = false
-authors = ["LocalMaxxer contributors"]
-description = "LocalMaxxer inference engine"
+authors = ["Tierfall contributors"]
+description = "Tierfall inference engine for Qwen models on Vulkan"
 
 [dependencies]
 ash = { version = "=0.38.0", default-features = false, features = ["std"] }

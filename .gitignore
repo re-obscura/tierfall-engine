@@ -1,11 +1,20 @@
-node_modules/
-app/dist/
+# Build outputs
 engine/target/
+target/
 release/
-*.part
-*.gguf
-*.log
-app/ui/js/
+
+# Local toolchain and vendored dependencies
+toolchain/
 engine/vendor/
 engine/.cargo/
+
+# Models and downloads
 models/
+*.gguf
+*.part
+*.aria2
+*.log
+
+# Local notes / editors
+.DS_Store
+*.swp

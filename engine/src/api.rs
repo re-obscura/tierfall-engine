@@ -1,4 +1,4 @@
-// OpenAI-compatible HTTP api (`lmx-engine api`), hand-rolled HTTP/1.1 on std::net.
+// OpenAI-compatible HTTP api (`tierfall-engine api`), hand-rolled HTTP/1.1 on std::net.
 use crate::json::Json;
 use crate::runtime;
 use crate::tokenizer::{self, ChatMessage};
@@ -55,7 +55,7 @@ pub fn run(port: u16, model: Option<&str>, context: usize, idle_secs: u64, varia
         eprintln!("cannot bind 127.0.0.1:{port}: {e}");
         std::process::exit(1);
     });
-    log(format!("lmx-engine {} api listening on http://127.0.0.1:{port}/v1", crate::VERSION));
+    log(format!("tierfall-engine {} api listening on http://127.0.0.1:{port}/v1", crate::VERSION));
     for stream in listener.incoming() {
         let api = Arc::clone(&api);
         if let Err(e) = stream.and_then(|s| std::thread::Builder::new().spawn(move || handle_conn(s, &api))) {
@@ -277,7 +277,7 @@ fn models_json() -> String {
                 .set("id", m.id)
                 .set("object", "model")
                 .set("created", 0u64)
-                .set("owned_by", "localmaxxer")
+                .set("owned_by", "tierfall")
                 .set("downloaded", runtime::find_model_file(m.id).is_some())
                 .set("max_context", m.max_context)
         })
@@ -804,7 +804,7 @@ impl Drop for Cancel {
 }
 
 /// What the engine gets, and the reply that reads its events.
-fn begin(id: &str, model: &str, max_tokens: usize, deep: bool, effort: tokenizer::Effort, (temp, top_p): (Option<f64>, Option<f64>), tools: Option<Tools>) -> (runtime::GenParams, Reply) {
+fn begin(id: &str, model: &str, max_tokens: usize, effort: tokenizer::Effort, (temp, top_p): (Option<f64>, Option<f64>), tools: Option<Tools>) -> (runtime::GenParams, Reply) {
     let mut params = runtime::GenParams::for_effort(effort, max_tokens);
     if let Some(t) = temp {
         params.temp = t.clamp(0.0, 2.0) as f32;
@@ -813,8 +813,7 @@ fn begin(id: &str, model: &str, max_tokens: usize, deep: bool, effort: tokenizer
         params.top_p = p.clamp(0.0, 1.0) as f32;
     }
     params.no_tools = true;
-    // DeepSeek may rewrite any part of its answer until the end.
-    let mut reply = Reply::new(id, model, max_tokens, if deep { usize::MAX } else { HOLD });
+    let mut reply = Reply::new(id, model, max_tokens, HOLD);
     if let Some(t) = tools {
         params.client_tools = Some(t.lines);
         reply.schemas = t.schemas;
@@ -908,7 +907,7 @@ fn chat(stream: &mut TcpStream, body: &[u8], api: &Arc<Api>) -> Result<(), Fail>
     };
     let running = Running { id: id.clone(), slot };
     let max_tokens = ask.max_tokens.min(api.context);
-    let (params, reply) = begin(&id, &model, max_tokens, engine.deep.is_some(), ask.effort, (ask.temp, ask.top_p), ask.tools);
+    let (params, reply) = begin(&id, &model, max_tokens, ask.effort, (ask.temp, ask.top_p), ask.tools);
     let rx = crate::ipc::subscribe(&id);
     let (messages, flag) = (ask.messages, Arc::clone(&cancel.0));
     let run = move || {
@@ -1670,14 +1669,13 @@ mod tool_tests {
         use tokenizer::ChatStyle::*;
         let ask = ask(&format!(r#","temperature":0.5,"top_p":0.25,{TOOLS}"#)).unwrap();
         let tools = ask.tools.as_ref().unwrap().lines.to_string();
-        let (params, _) = begin("id", "m", 100, false, tokenizer::Effort::Off, (None, None), None);
+        let (params, _) = begin("id", "m", 100, tokenizer::Effort::Off, (None, None), None);
         assert!(params.no_tools && params.client_tools.is_none());
         for (family, good, bad) in [
             ((Qwen4, false), "<tool_call>\n<function=read>\n<parameter=path>\n5\n</parameter>\n<parameter=limit>\n5\n</parameter>\n</function>\n</tool_call>", "<tool_call>\n{\"name\": \"read\"}\n</tool_call>"),
             ((QwenPlain, true), "<|tool_call_start|>[read('5', 5)]<|tool_call_end|>", "<|tool_call_start|>[read('it's')]<|tool_call_end|>"),
-            ((DeepSeek, false), "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">5</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"limit\" string=\"false\">5</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>", "<｜DSML｜ calls>\n</｜DSML｜ calls>"),
         ] {
-            let begun = || begin("id", "m", 100, family.0 == DeepSeek, tokenizer::Effort::Off, (ask.temp, ask.top_p), super::tool_tests::ask(&format!(",{TOOLS}")).unwrap().tools);
+            let begun = || begin("id", "m", 100, tokenizer::Effort::Off, (ask.temp, ask.top_p), super::tool_tests::ask(&format!(",{TOOLS}")).unwrap().tools);
             let (params, mut r) = begun();
             assert_eq!((params.temp, params.top_p, params.client_tools.as_deref()), (0.5, 0.25, Some(&tools[..])));
             r.take(&done_of(family, &tools, &format!("Hi {good}"))).unwrap();

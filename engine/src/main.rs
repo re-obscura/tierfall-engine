@@ -5,9 +5,7 @@ mod turbo;
 mod turbodata;
 mod trainer;
 mod tools;
-mod deepseek;
 mod fetch;
-mod form;
 mod gguf;
 mod gmodel;
 mod gpu;
@@ -120,7 +118,7 @@ fn lock(s: &Shared) -> std::sync::MutexGuard<'_, State> {
 fn hello() -> Json {
     Json::obj()
         .set("type", "hello")
-        .set("engine", "lmx-engine")
+        .set("engine", "tierfall-engine")
         .set("version", VERSION)
         .set("protocol", PROTOCOL)
         .set("phase", 1)
@@ -148,7 +146,7 @@ fn model_state(s: &State, reason: &str) -> Json {
         .set("loaded_secs", s.model.as_ref().map(|m| m.since.elapsed().as_secs()))
         .set("context", s.model.as_ref().map(|m| m.context))
         .set("variant", s.model.as_ref().and_then(|m| m.variant.clone()))
-        .set("turbo", s.model.as_ref().map(|m| if m.engine.deep.is_some() { m.turbo } else { m.engine.turbo }))
+        .set("turbo", s.model.as_ref().map(|m| m.engine.turbo))
         .set("gpu_off", s.model.as_ref().and_then(|m| m.engine.slow.clone()))
         .set("idle_unload_secs", s.idle_unload_secs)
         .set("image", image::ACTIVE.load(Ordering::SeqCst))
@@ -178,26 +176,15 @@ fn context_of(msg: &Json) -> usize {
 }
 
 fn load(state: &Shared, id: &str, context: usize, variant: Option<&str>, turbo: bool) -> Result<(), String> {
-    let context = match catalog::MODELS.iter().find(|m| m.id == id && m.arch == deepseek::ARCH) {
-        Some(_) => context.min(deepseek::most_context(ensure_hw(state).primary_gpu().map(|g| g.usable_vram_bytes()).unwrap_or(0))),
-        None => context,
-    };
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(m) = lock(state).model.as_mut().filter(|m| m.engine.deep.is_some()) {
-        m.turbo = turbo;
-    }
     if lock(state).model.as_ref().map(|m| m.id == id && m.context == context && m.turbo == turbo && variant.map(|v| runtime::variant_for(id, v) == m.variant).unwrap_or(true)).unwrap_or(false) {
         return Ok(());
     }
     if image::BUSY.load(Ordering::SeqCst) {
         return Err("An image is being made right now. Wait for it to finish, or stop it in the Image tab.".into());
     }
-    let old = lock(state).model.as_ref().filter(|m| m.engine.deep.is_some()).map(|m| Arc::downgrade(&m.engine));
     unload(&mut lock(state));
-    if let Some(old) = old {
-        runtime::let_go(old);
-    }
     image::ACTIVE.store(false, Ordering::SeqCst);
     let prefer = {
         let h = ensure_hw(state);
@@ -596,8 +583,7 @@ fn handle(msg: Json, state: &Shared) {
             let asked = &messages[..messages.len() - (params.summary as usize).min(messages.len())];
             let wanted = tools::wants_tools(asked);
             let always = tokenizer::supports_tools(&engine.tok) && !engine.tok.lfm_tools;
-            let request = if engine.deep.is_some() { messages.iter().filter(|m| m.role == "user").map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n") } else { String::new() };
-            let agent = agent.filter(|c| always || wanted || c.used || c.video || c.pc || !c.skills.is_empty()).map(|c| tools::AgentCfg { used: c.used || wanted, asked: request, ..c });
+            let agent = agent.filter(|c| always || wanted || c.used || c.video || c.pc || !c.skills.is_empty()).map(|c| tools::AgentCfg { used: c.used || wanted, asked: String::new(), ..c });
             match agent {
                 Some(cfg) => {
                     let (tx, rx) = std::sync::mpsc::channel();
@@ -663,7 +649,7 @@ fn handle(msg: Json, state: &Shared) {
 fn default_workspace() -> std::path::PathBuf {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("."));
     let docs = home.join("Documents");
-    let ws = if docs.is_dir() { docs.join("LocalMaxxer") } else { home.join("LocalMaxxer") };
+    let ws = if docs.is_dir() { docs.join("Tierfall") } else { home.join("Tierfall") };
     let _ = std::fs::create_dir_all(&ws);
     ws
 }
@@ -689,7 +675,7 @@ fn spawn_parent_watch(pid: u32) {
 }
 
 fn serve(parent_pid: Option<u32>) {
-    ipc::log("info", format!("lmx-engine {VERSION} serving with {} compute threads", compute_threads()));
+    ipc::log("info", format!("tierfall-engine {VERSION} serving with {} compute threads", compute_threads()));
     desktop::restore_cursor();
     if let Some(pid) = parent_pid {
         spawn_parent_watch(pid);
@@ -1332,7 +1318,7 @@ fn main() {
                     "--context" => context = it.next().and_then(|v| v.parse().ok()).unwrap_or(context).clamp(2048, 1 << 20),
                     "--idle-mins" => idle = it.next().and_then(|v| v.parse().ok()).unwrap_or(idle),
                     other => {
-                        eprintln!("usage: lmx-engine api [--port 8787] [--model <id>] [--variant <dir>] [--context N] [--idle-mins 15] (unknown '{other}')");
+                        eprintln!("usage: tierfall-engine api [--port 8787] [--model <id>] [--variant <dir>] [--context N] [--idle-mins 15] (unknown '{other}')");
                         std::process::exit(2);
                     }
                 }
@@ -1375,7 +1361,7 @@ fn main() {
         }
         Some("tts") => {
             let (Some(voice), Some(out), Some(text)) = (args.get(1), args.get(2), args.get(3)) else {
-                eprintln!("usage: lmx-engine tts <voice> <out.wav> <text> [check|phonemes]");
+                eprintln!("usage: tierfall-engine tts <voice> <out.wav> <text> [check|phonemes]");
                 std::process::exit(2);
             };
             let mode = args.get(4).map(String::as_str).unwrap_or("");
@@ -1414,7 +1400,7 @@ fn main() {
         }
         Some("image") => {
             let (Some(prompt), Some(out)) = (args.get(1), args.get(2)) else {
-                eprintln!("usage: lmx-engine image <prompt> <out.png> [width] [height] [seed]");
+                eprintln!("usage: tierfall-engine image <prompt> <out.png> [width] [height] [seed]");
                 std::process::exit(2);
             };
             let env_path = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
@@ -1457,7 +1443,7 @@ fn main() {
         Some("simulate") => match (arg_f(1), arg_f(2), arg_f(3), arg_f(4)) {
             (Some(v), Some(r), Some(g), Some(rb)) => print!("{}", tuner::simulate(v, r, g, rb, arg_f(5).unwrap_or(12.0))),
             _ => {
-                eprintln!("usage: lmx-engine simulate <usable_vram_gib> <ram_gib> <gpu_bw_gbs> <ram_bw_gbs> [pcie_gbs]");
+                eprintln!("usage: tierfall-engine simulate <usable_vram_gib> <ram_gib> <gpu_bw_gbs> <ram_bw_gbs> [pcie_gbs]");
                 std::process::exit(2);
             }
         },
@@ -1470,7 +1456,7 @@ fn main() {
                 }
             },
             None => {
-                eprintln!("usage: lmx-engine inspect <model.gguf | any shard>");
+                eprintln!("usage: tierfall-engine inspect <model.gguf | any shard>");
                 std::process::exit(2);
             }
         },
@@ -1490,13 +1476,13 @@ fn main() {
                 }
             },
             _ => {
-                eprintln!("usage: lmx-engine meta <file.gguf> <key>");
+                eprintln!("usage: tierfall-engine meta <file.gguf> <key>");
                 std::process::exit(2);
             }
         },
         Some(cmd @ ("tokenize" | "chat-ids")) => {
             let (Some(p), Some(text)) = (args.get(1), args.get(if cmd == "tokenize" { 2 } else { 3 })) else {
-                eprintln!("usage: lmx-engine tokenize <file.gguf> <text> | chat-ids <file.gguf> <effort> <message>");
+                eprintln!("usage: tierfall-engine tokenize <file.gguf> <text> | chat-ids <file.gguf> <effort> <message>");
                 std::process::exit(2);
             };
             let t0 = std::time::Instant::now();
@@ -1528,7 +1514,7 @@ fn main() {
         }
         Some("tensor-stats") => {
             let Some(p) = args.get(1) else {
-                eprintln!("usage: lmx-engine tensor-stats <shard.gguf> [name filter]");
+                eprintln!("usage: tierfall-engine tensor-stats <shard.gguf> [name filter]");
                 std::process::exit(2);
             };
             let filter = args.get(2).map(String::as_str).unwrap_or("");
@@ -1572,7 +1558,7 @@ fn main() {
         }
         Some("download") => {
             let Some(p) = args.get(1) else {
-                eprintln!("usage: lmx-engine download <job.json>");
+                eprintln!("usage: tierfall-engine download <job.json>");
                 std::process::exit(2);
             };
             if args.get(2).map(String::as_str) != Some("--own") && os::start_alone(&["download", p, "--own"]) {
@@ -1580,20 +1566,9 @@ fn main() {
             }
             std::process::exit(fetch::run(std::path::Path::new(p)));
         }
-        Some("deepseek-starts") => {
-            let Some(out) = args.get(1) else {
-                eprintln!("usage: lmx-engine deepseek-starts <file>");
-                std::process::exit(2);
-            };
-            let r = runtime::load("deepseek-v4.1-flash", 4, 16384, Some("ud_iq1_s"), false).and_then(|(e, _)| runtime::make_starts(&e, std::path::Path::new(out)));
-            if let Err(e) = r {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
-        }
         Some("generate") => {
             let (Some(p), Some(msg)) = (args.get(1), args.get(2)) else {
-                eprintln!("usage: lmx-engine generate <first-shard.gguf> <message> [max_new_tokens] [xhigh|high|low|off]");
+                eprintln!("usage: tierfall-engine generate <first-shard.gguf> <message> [max_new_tokens] [xhigh|high|low|off]");
                 std::process::exit(2);
             };
             if let Err(e) = generate_cli(p, msg, args.get(3).and_then(|s| s.parse().ok()).unwrap_or(48), args.get(4).map(String::as_str).unwrap_or("off")) {
@@ -1611,7 +1586,7 @@ fn main() {
                 }
             }
             Some(Err(e)) => eprintln!("error: {e}"),
-            None => eprintln!("usage: lmx-engine template <gguf>"),
+            None => eprintln!("usage: tierfall-engine template <gguf>"),
         },
         Some("agent-prompt") => match args.get(1).map(gguf::Gguf::open) {
             Some(Ok(g)) => {
@@ -1623,7 +1598,7 @@ fn main() {
                 let full = tokenizer::chat_prompt_with(&t, &msgs, tokenizer::Effort::Off, Some(&tools::schema(false))).map(|v| v.len()).unwrap_or(0);
                 println!("plain chat prompt: {plain} tokens · tools prompt: {full} tokens, of which {base} are cached once per model load");
             }
-            _ => eprintln!("usage: lmx-engine agent-prompt <gguf>"),
+            _ => eprintln!("usage: tierfall-engine agent-prompt <gguf>"),
         },
         Some("turbo-train") => {
             if let Err(e) = trainer::run(&args[1..]) {
@@ -1639,7 +1614,7 @@ fn main() {
         }
         Some("bench-experts") => {
             let Some(p) = args.get(1) else {
-                eprintln!("usage: lmx-engine bench-experts <gguf>");
+                eprintln!("usage: tierfall-engine bench-experts <gguf>");
                 std::process::exit(2);
             };
             if let Err(e) = bench_experts(p) {
@@ -1649,7 +1624,7 @@ fn main() {
         }
         Some("dq-cmp") => {
             let (Some(a), Some(b), Some(name)) = (args.get(1), args.get(2), args.get(3)) else {
-                eprintln!("usage: lmx-engine dq-cmp <a.gguf> <b.gguf> <tensor name> [rows]");
+                eprintln!("usage: tierfall-engine dq-cmp <a.gguf> <b.gguf> <tensor name> [rows]");
                 std::process::exit(2);
             };
             if let Err(e) = dq_cmp_cli(a, b, name, args.get(4).and_then(|s| s.parse().ok()).unwrap_or(64)) {
@@ -1659,7 +1634,7 @@ fn main() {
         }
         Some("gpu-mv") => {
             let (Some(p), Some(name)) = (args.get(1), args.get(2)) else {
-                eprintln!("usage: lmx-engine gpu-mv <shard.gguf> <tensor name>");
+                eprintln!("usage: tierfall-engine gpu-mv <shard.gguf> <tensor name>");
                 std::process::exit(2);
             };
             if let Err(e) = gpu_mv_cli(p, name, args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1)) {
@@ -1668,7 +1643,7 @@ fn main() {
             }
         }
 
-        Some("--version") => println!("lmx-engine {VERSION} (protocol {PROTOCOL})"),
+        Some("--version") => println!("tierfall-engine {VERSION} (protocol {PROTOCOL})"),
         Some(other) => {
             eprintln!("unknown command '{other}'. Use: serve | probe | bench | simulate | --version");
             std::process::exit(2);

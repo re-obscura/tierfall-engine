@@ -77,7 +77,7 @@ fn count_records(path: &Path, ntap: usize, h: usize) -> usize {
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let (Some(path), Some(corpus), Some(out_dir)) = (args.first(), args.get(1), args.get(2)) else {
-        return Err("usage: lmx-engine turbo-data <first-shard.gguf> <corpus.jsonl> <out-dir> [max-conversations] [max-tokens]".into());
+        return Err("usage: tierfall-engine turbo-data <first-shard.gguf> <corpus.jsonl> <out-dir> [max-conversations] [max-tokens]".into());
     };
     let max_convs: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
     let max_len: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(2048);

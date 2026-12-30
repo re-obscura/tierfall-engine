@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use crate::gpu::{self, Gpu, GpuWeight, Push};
 use crate::model::Model;
 use ash::vk;
@@ -121,6 +122,7 @@ struct Dims {
 }
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 struct Host {
     emb: usize,
     rope: usize,
@@ -2492,7 +2494,6 @@ impl GpuModel {
 
     fn experts_gpu(&mut self, l: usize, hits: &[(usize, f32)], m: u64, yh: B) {
         let (h, ff) = (self.dm.h, self.dm.ff);
-        let ho = self.ho;
         let (hh, meta) = (self.s("hh"), self.s("meta"));
         let [gs, us, _] = self.exp_sizes[l];
         let [kg, kd] = self.exp_kind[l];

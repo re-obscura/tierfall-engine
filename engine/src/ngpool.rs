@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+// N-gram pool utilities.
 // Prompt-ngram pool: an independent, lossless draft source for spec decoding.
 //
 // The pool keeps its own copy of the confirmed token sequence and a fixed-size

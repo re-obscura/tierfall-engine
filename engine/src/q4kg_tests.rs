@@ -147,7 +147,8 @@ fn q4k_quantizer_roundtrip_synthetic() {
 
 #[test]
 fn q4k_quantizer_roundtrip_real_tensor() {
-    let path = std::path::PathBuf::from("/home/reobscura/.local/share/LocalMaxxer/models/qwen4-35b-a3b/turbo-universal/model.safetensors");
+    let models = std::env::var("LMX_MODELS").map(std::path::PathBuf::from).unwrap_or_else(|_| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share/tierfall/models"));
+    let path = models.join("qwen4-35b-a3b/turbo-universal/model.safetensors");
     let Ok(bytes) = std::fs::read(&path) else { return };
     if bytes.len() < 8 { return }
     let hlen = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;

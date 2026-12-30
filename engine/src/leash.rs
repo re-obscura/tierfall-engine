@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+// Text heuristics kept from the original engine; kept for future output-quality passes.
 const TURNS: [&str; 12] = ["no,", "no.", "no ", "wait", "actually", "hmm", "or ", "let me ", "maybe ", "i recall", "not sure", "better "];
 const LOUD: [&str; 6] = ["wait", "actually", "hmm", "let me ", "i recall", "better "];
 const ASKS: [&str; 34] = ["is", "are", "was", "were", "do", "does", "did", "can", "could", "should", "would", "will", "has", "have", "had", "may", "what", "why", "how", "when", "where", "who", "which", "whose", "and", "but", "so", "want", "need", "ready", "looking", "ever", "still", "worried"];

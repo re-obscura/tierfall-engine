@@ -544,7 +544,7 @@ fn save(t: &mut Trainer, out: &Path, taps: &[usize]) -> Result<(), String> {
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let (Some(path), Some(data), Some(out)) = (args.first(), args.get(1), args.get(2)) else {
-        return Err("usage: lmx-engine turbo-train <first-shard.gguf> <data-dir> <out-dir> [steps]".into());
+        return Err("usage: tierfall-engine turbo-train <first-shard.gguf> <data-dir> <out-dir> [steps]".into());
     };
     let steps: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(3000);
     let duty: f64 = std::env::var("LMX_DUTY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.6f64).clamp(0.1, 1.0);

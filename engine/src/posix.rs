@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+// Low-level OS helpers.
 #![allow(non_camel_case_types)]
 
 use std::ffi::c_void;
@@ -209,7 +211,7 @@ pub fn perf_hold() -> PerfHold {
         return PerfHold(None);
     }
     let child = Command::new("powerprofilesctl")
-        .args(["launch", "--profile", "performance", "--reason", "Generating a reply", "--appid", "LocalMaxxer", "cat"])
+        .args(["launch", "--profile", "performance", "--reason", "Generating a reply", "--appid", "Tierfall", "cat"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

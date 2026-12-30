@@ -418,7 +418,7 @@ impl Frame {
 }
 
 fn skip_app(app: &str) -> bool {
-    matches!(app.to_ascii_lowercase().as_str(), "localmaxxer" | "electron" | "gnome-shell" | "plasmashell" | "xfce4-panel" | "xfdesktop" | "mutter-x11-frames")
+    matches!(app.to_ascii_lowercase().as_str(), "tierfall" | "electron" | "gnome-shell" | "plasmashell" | "xfce4-panel" | "xfdesktop" | "mutter-x11-frames")
 }
 
 fn permission_prompt(app: &str, win: &str) -> bool {
@@ -583,7 +583,7 @@ pub fn input_ready(kind: &str) -> Result<(), String> {
         return Ok(());
     }
     if asking_permission() {
-        return Err("GNOME is asking the user whether LocalMaxxer may press keys (a Remote Desktop window with Share and Cancel). Never click it yourself. Ask the user to click Share there, then try again.".into());
+        return Err("GNOME is asking the user whether Tierfall may press keys (a Remote Desktop window with Share and Cancel). Never click it yourself. Ask the user to click Share there, then try again.".into());
     }
     if front_is_target() {
         return Ok(());
@@ -607,7 +607,7 @@ pub fn input_note() -> Option<String> {
     for _ in 0..6 {
         std::thread::sleep(Duration::from_millis(100));
         if asking_permission() {
-            return Some("GNOME is asking the user whether LocalMaxxer may press keys (a Remote Desktop window). Never click that window yourself. Do not say the task is done: ask the user to click Share; the keys go through after that.".into());
+            return Some("GNOME is asking the user whether Tierfall may press keys (a Remote Desktop window). Never click that window yourself. Do not say the task is done: ask the user to click Share; the keys go through after that.".into());
         }
     }
     None
@@ -680,7 +680,7 @@ pub fn observe() -> Result<View, String> {
             if !note.is_empty() {
                 note.push(' ');
             }
-            note.push_str("This window is behind LocalMaxxer, so keys do not reach it: use click and type with ids.");
+            note.push_str("This window is behind Tierfall, so keys do not reach it: use click and type with ids.");
         }
         if pick.is_none() && frames.is_empty() {
             return Err("No apps are sharing their controls. Make sure accessibility is on (it is on by default in GNOME and KDE), then open the app again.".into());

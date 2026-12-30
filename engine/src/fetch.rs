@@ -1,4 +1,4 @@
-use crate::deepseek::Aligned;
+use std::alloc::{alloc, dealloc, Layout};
 use crate::json::{self, Json};
 use crate::os;
 use std::collections::VecDeque;
@@ -9,6 +9,35 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub struct Aligned {
+    ptr: *mut u8,
+    pub cap: usize,
+}
+
+unsafe impl Send for Aligned {}
+unsafe impl Sync for Aligned {}
+
+impl Aligned {
+    pub fn new(cap: usize) -> Aligned {
+        let cap = cap.div_ceil(PAGE).max(1) * PAGE;
+        let ptr = unsafe { alloc(Layout::from_size_align(cap, PAGE).unwrap()) };
+        assert!(!ptr.is_null(), "out of memory");
+        Aligned { ptr, cap }
+    }
+    pub fn slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.cap) }
+    }
+    pub fn slice_mut(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.cap) }
+    }
+}
+
+impl Drop for Aligned {
+    fn drop(&mut self) {
+        unsafe { dealloc(self.ptr, Layout::from_size_align(self.cap, PAGE).unwrap()) };
+    }
+}
 
 const BLOCK: usize = 4 << 20;
 const PAGE: usize = 4096;
@@ -109,6 +138,7 @@ struct Part {
     sha: String,
 }
 
+#[allow(dead_code)]
 struct Job {
     file: PathBuf,
     dir: PathBuf,
@@ -261,7 +291,7 @@ fn quiet(mut c: Command) -> Command {
 
 fn open_url(url: &str, range: Option<(u64, u64)>) -> Result<Child, String> {
     let mut c = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
-    c.args(["-L", "-s", "--fail", "-A", "LocalMaxxer", "--speed-limit", "2000", "--speed-time", "30", "--connect-timeout", "20"]);
+    c.args(["-L", "-s", "--fail", "-A", "Tierfall", "--speed-limit", "2000", "--speed-time", "30", "--connect-timeout", "20"]);
     if let Some((a, b)) = range {
         c.args(["-r", &format!("{a}-{b}")]);
     }
@@ -270,7 +300,7 @@ fn open_url(url: &str, range: Option<(u64, u64)>) -> Result<Child, String> {
         return Ok(c);
     }
     let mut c = Command::new("wget");
-    c.args(["-q", "-O", "-", "-U", "LocalMaxxer", "--tries=1", "--timeout=30"]);
+    c.args(["-q", "-O", "-", "-U", "Tierfall", "--tries=1", "--timeout=30"]);
     if let Some((a, b)) = range {
         c.arg(format!("--header=Range: bytes={a}-{b}"));
     }
@@ -584,7 +614,7 @@ fn fetch(p: &Part, dir: &Path, board: &Board) -> Result<(), String> {
 }
 
 fn work(job: &Job, board: &Board) -> Result<(), String> {
-    fs::create_dir_all(&job.dir).map_err(|e| format!("LocalMaxxer could not write to {}: {e}", job.dir.display()))?;
+    fs::create_dir_all(&job.dir).map_err(|e| format!("Tierfall could not write to {}: {e}", job.dir.display()))?;
     let list = job.dir.join("manifest.json");
     let known: Vec<(String, u64, String)> = read_json(&list)
         .and_then(|j| Some(j.get("files")?.as_arr()?.iter().filter_map(|f| Some((f.str_of("file")?.to_string(), f.num_of("bytes")? as u64, f.str_of("sha256")?.to_string()))).collect()))
@@ -602,11 +632,6 @@ fn work(job: &Job, board: &Board) -> Result<(), String> {
             let j = Json::obj().set("repo", job.repo.as_str()).set("revision", job.revision.as_str()).set("files", good.clone());
             swap_in(&list, j.to_string().as_bytes()).map_err(|e| disk_word(&e))?;
         }
-    }
-    if job.after == "deepseek" {
-        board.stage("preparing");
-        board.done.store(board.total, Ordering::Relaxed);
-        crate::deepseek::pack(&job.dir, &mut |_, _| {})?;
     }
     Ok(())
 }
