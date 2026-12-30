@@ -2263,7 +2263,6 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     }
     let has_df = gpu_guard.as_ref().map(|st| st.model.drafter.is_some()).unwrap_or(false);
     let (mut ema, mut cool) = (3.0f32, if has_df { cool0() } else { 0 });
-    let mut rest = 8usize;
     let (mut rate_s, mut rate_p, mut tries) = (0f64, 0f64, 0usize);
     // One probe step halfway through a cooldown: if spec recovered while the
     // plain steps were running, leave the cooldown instead of serving it out.
@@ -2274,6 +2273,11 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     let gate = envf("LMX_GATE", 0.0, 0.0, 1.0);
     let margin = envf("LMX_RATE_MARGIN", 0.0, 0.0, 0.95) as f64;
     let coolmax = envi("LMX_COOLMAX", 96, 96);
+    // LMX_COOL=0 disables the spec->plain cooldown entirely; LMX_COOL_REST
+    // changes the first cooldown length (default 8).
+    let cool_on = std::env::var("LMX_COOL").map(|v| !matches!(v.as_str(), "0" | "false" | "off")).unwrap_or(true);
+    let cool_rest = envi("LMX_COOL_REST", 8, 1);
+    let mut rest = cool_rest;
     if let Some(st) = gpu_guard.as_mut() {
         st.model.writing = true;
         st.trail = None;
@@ -2403,16 +2407,16 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
                         // serving the rest of it. Otherwise finish it as planned.
                         if rate_p == 0.0 || r >= rate_p * (1.0 - margin) {
                             cool = 0;
-                            rest = 8;
+                            rest = cool_rest;
                             tries = 0;
                         }
-                    } else if tries >= 3 && rate_p > 0.0 && rate_s < rate_p * (1.0 - margin) {
+                    } else if cool_on && tries >= 3 && rate_p > 0.0 && rate_s < rate_p * (1.0 - margin) {
                         cool = rest;
                         probe_in = rest / 2;
                         rest = (rest * 2).min(coolmax);
                         tries = 0;
                     } else if tries >= 6 {
-                        rest = 8;
+                        rest = cool_rest;
                     }
                     for &a in &acc {
                         if stops.contains(&a) {
