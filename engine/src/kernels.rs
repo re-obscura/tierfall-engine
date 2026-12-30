@@ -301,6 +301,7 @@ macro_rules! iq_dot {
             let p = row.as_ptr();
             for sb in 0..nsb {
                 let $b = p.add(sb * $bsz);
+                _mm_prefetch($b.add(512) as *const i8, _MM_HINT_T0);
                 let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(rd16p($b) as i32))) * $dmul;
                 let mut sumi = [_mm256_setzero_si256(); N];
                 for $ib in 0..8usize {
@@ -359,6 +360,7 @@ macro_rules! iq1_dot {
             let one = _mm_set1_epi16(1);
             for sb in 0..row.len() / 50 {
                 let $b = row.as_ptr().add(sb * 50);
+                _mm_prefetch($b.add(512) as *const i8, _MM_HINT_T0);
                 let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(rd16p($b) as i32)));
                 let qh = _mm_loadu_si128($b.add(34) as *const __m128i);
                 let s = _mm_and_si128(_mm_srli_epi16(qh, 12), seven);
@@ -475,6 +477,7 @@ unsafe fn dot_iq1m_n<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
     let xd: [*const f32; N] = std::array::from_fn(|t| qx[t].d.as_ptr());
     let mut acc = [_mm256_setzero_ps(); N];
     for (sb, b) in row.chunks_exact(56).enumerate() {
+        _mm_prefetch(b.as_ptr().add(512) as *const i8, _MM_HINT_T0);
         let hs = (0..4).fold(0u32, |v, i| v | ((b[49 + 2 * i] >> 4) as u32) << (4 * i));
         let d = 0.125 * _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(hs as i32)));
         let mut sumi = [_mm256_setzero_si256(); N];
@@ -613,6 +616,7 @@ unsafe fn dot_q5k_q8k_n<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
     let mut sarr = [0i16; 8];
     for sb in 0..nsb {
         let b = p.add(sb * 176);
+        _mm_prefetch(b.add(512) as *const i8, _MM_HINT_T0);
         let dd = _mm_cvtph_ps(_mm_cvtsi32_si128(rd32(b) as i32));
         let d = _mm_cvtss_f32(dd);
         let dmin = _mm_cvtss_f32(_mm_shuffle_ps(dd, dd, 1));
@@ -670,6 +674,7 @@ unsafe fn dot_q6k_q8k_n<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
     let p = row.as_ptr();
     for sb in 0..nsb {
         let b = p.add(sb * 210);
+        _mm_prefetch(b.add(512) as *const i8, _MM_HINT_T0);
         let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(rd16p(b.add(208)) as i32)));
         let sc = b.add(192) as *const i8;
         let mut sumi = [_mm256_setzero_si256(); N];
@@ -716,6 +721,7 @@ unsafe fn dot_q4k_q8k_n<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
     let mut sarr = [0i16; 8];
     for sb in 0..nsb {
         let b = p.add(sb * 144);
+        _mm_prefetch(b.add(512) as *const i8, _MM_HINT_T0);
         let dd = _mm_cvtph_ps(_mm_cvtsi32_si128(rd32(b) as i32));
         let d = _mm_cvtss_f32(dd);
         let dmin = _mm_cvtss_f32(_mm_shuffle_ps(dd, dd, 1));
