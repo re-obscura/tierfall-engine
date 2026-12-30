@@ -21,6 +21,7 @@ mod iqgrid;
 mod json;
 mod kernels;
 mod model;
+mod ngpool;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 mod pool;
