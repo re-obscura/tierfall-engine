@@ -1,0 +1,202 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+#include "kvpage.glsl"
+
+// Reference to a K/V row already gathered into the VRAM scratch buffer.
+KVP kv_scr(U32 buf, uint row, uint hw) {
+    uvec2 a = uvec2(buf);
+    uint boff = row * hw * 4u;
+    uint lo = a.x + boff;
+    a.y += lo < a.x ? 1u : 0u;
+    a.x = lo;
+    return KVP(a);
+}
+
+layout(push_constant) uniform P {
+    F32 q;
+    F32 gate;
+    U32 kg;
+    U32 vg;
+    F32 o;
+    F32 sinks;
+    uint t_len;
+    uint n_kv;
+    uint hd;
+    uint group;
+    uint nsel;
+    float scale;
+    uint n_head;
+    uint kvq;
+    uint window;
+    uint has_sink;
+    uint nkmax;
+    U32 remap;
+    uint dedup;
+} p;
+
+const uint G = 8u;
+const uint TK = 256u;
+const uint QSP = 257u;          // padded head stride: bank(h + 8*q + 2*i4) is conflict-free
+shared float qs[G * QSP];
+shared float ps[2][G * TK];     // double-buffered: value reads ps[cur] while next chunk writes ps[cur^1]
+shared float mrun[G];
+shared float lrun[G];
+shared float alpha[G];
+
+void main() {
+    uint tk = gl_WorkGroupID.x / p.n_kv;
+    uint kvh = gl_WorkGroupID.x % p.n_kv;
+    uint tid = gl_LocalInvocationID.x;
+    uint pos = p.t_len - 1u + tk;
+    uint cb = pos >> 2;
+    bool sparse = cb > p.nsel;
+    uint wk0 = (!sparse && p.window > 0u && pos + 1u > p.window) ? pos + 1u - p.window : 0u;
+    uint nk = sparse ? p.nsel * 4u + (pos & 3u) + 1u : pos + 1u - wk0;
+    uint hw = kv_words(p.hd, p.kvq);
+    uint h0 = kvh * p.group;
+    for (uint i = tid; i < G * p.hd; i += 256u) {
+        uint h = i / p.hd;
+        uint d = i % p.hd;
+        qs[h * QSP + d] = h < p.group ? p.q.v[(tk * p.n_head + h0 + h) * p.hd + d] : 0.0;
+    }
+    if (tid < G) {
+        mrun[tid] = -3.0e38;
+        lrun[tid] = 0.0;
+    }
+    barrier();
+
+    uint warp = tid >> 5;       // 0..7
+    uint lane = tid & 31u;      // 0..31: 8 heads x 4 d-partitions for scores, 32 k-slices for softmax
+    uint h = lane >> 2;
+    uint q = lane & 3u;
+
+    // Value phase output mapping: hd=128 -> 2 threads per d, 4 heads each (all 256 active);
+    // hd=256 -> 1 thread per d, 8 heads each.
+    uint d = p.hd == 128u ? (tid & 127u) : tid;
+    uint hbase = p.hd == 128u ? ((tid >> 7) << 2u) : 0u;
+    uint hcnt = p.hd == 128u ? 4u : 8u;
+    float acc[8];
+    for (uint i = 0u; i < 8u; i++) acc[i] = 0.0;
+    uint cur = 0u;
+    for (uint j0 = 0u; j0 < nk; j0 += TK) {
+        uint cnt = min(TK, nk - j0);
+        // Score phase: 8 warps x (TK/8) rounds; one key per warp per round,
+        // 32 lanes = 8 heads x 4 d-partitions, K row word loaded once (8-way broadcast).
+        for (uint r = 0u; r < TK / 8u; r++) {
+            uint jj = r * 8u + warp;
+            float s = 0.0;
+            if (jj < cnt) {
+                uint jx = j0 + jj;
+                uint krw;
+                if (p.dedup != 0u) {
+                    uint rb = tk * (p.nsel + 1u);
+                    uint slot = jx < p.nsel * 4u ? p.remap.v[rb + (jx >> 2)] : p.remap.v[rb + p.nsel];
+                    uint rv = jx < p.nsel * 4u ? (jx & 3u) : (jx - p.nsel * 4u);
+                    krw = (slot * 4u + rv) * p.n_kv + kvh;
+                } else {
+                    krw = (tk * p.nkmax + jx) * p.n_kv + kvh;
+                }
+                KVP kr = kv_scr(p.kg, krw, hw);
+                if (p.kvq == 0u) {
+                    for (uint blk = 0u; blk < p.hd / 32u; blk++) {
+                        for (uint i4 = 0u; i4 < 4u; i4++) {
+                            uint w = blk * 16u + 4u * q + i4;
+                            vec2 kk = unpackHalf2x16(kr.v[w]);
+                            uint dd = 2u * w;
+                            s = qs[h * QSP + dd] * kk.x + qs[h * QSP + dd + 1u] * kk.y + s;
+                        }
+                    }
+                } else {
+                    for (uint blk = 0u; blk < p.hd / 32u; blk++) {
+                        float b = 0.0;
+                        for (uint i2 = 0u; i2 < 2u; i2++) {
+                            uint w = blk * 8u + 2u * q + i2;
+                            vec4 kq = kv_q4(kr.v[w]);
+                            uint dd = 4u * w;
+                            b += dot(kq, vec4(qs[h * QSP + dd], qs[h * QSP + dd + 1u], qs[h * QSP + dd + 2u], qs[h * QSP + dd + 3u]));
+                        }
+                        s += kv_scale(kr, 0u, p.hd, blk) * b;
+                    }
+                }
+                s *= p.scale;
+            } else {
+                s = -3.0e38;
+            }
+            s = subgroupClusteredAdd(s, 4u);   // reduce across q=0..3 within head h
+            if (q == 0u) ps[cur][h * TK + jj] = s;
+        }
+        barrier();                              // 1/2: scores ready
+
+        // Softmax: 32 lanes per head (warp = head), 8 keys per lane at TK=256.
+        float mr = mrun[warp];
+        float mx = -3.0e38;
+        for (uint k = lane; k < cnt; k += 32u) mx = max(mx, ps[cur][warp * TK + k]);
+        mx = subgroupClusteredMax(mx, 32u);
+        float al = exp(mr - mx);
+        float ssum = 0.0;
+        for (uint k = lane; k < cnt; k += 32u) {
+            float e = exp(ps[cur][warp * TK + k] - mx);
+            ps[cur][warp * TK + k] = e;
+            ssum += e;
+        }
+        ssum = subgroupClusteredAdd(ssum, 32u);
+        if (lane == 0u) {
+            mrun[warp] = mx;
+            alpha[warp] = al;
+            lrun[warp] = lrun[warp] * al + ssum;
+        }
+        barrier();                              // 2/2: normalized ps + alpha ready
+
+        for (uint i = 0u; i < hcnt; i++) acc[i] *= alpha[hbase + i];
+        if (d < p.hd) {
+            for (uint k = 0u; k < cnt; k++) {
+                uint jx = j0 + k;
+                uint vrw;
+                if (p.dedup != 0u) {
+                    uint rb = tk * (p.nsel + 1u);
+                    uint slot = jx < p.nsel * 4u ? p.remap.v[rb + (jx >> 2)] : p.remap.v[rb + p.nsel];
+                    uint rv = jx < p.nsel * 4u ? (jx & 3u) : (jx - p.nsel * 4u);
+                    vrw = (slot * 4u + rv) * p.n_kv + kvh;
+                } else {
+                    vrw = (tk * p.nkmax + jx) * p.n_kv + kvh;
+                }
+                KVP vr = kv_scr(p.vg, vrw, hw);
+                float v = kv_val(vr, 0u, d, p.hd, p.kvq);
+                for (uint i = 0u; i < hcnt; i++) {
+                    uint hh = hbase + i;
+                    if (hh >= p.group) break;
+                    acc[i] += ps[cur][hh * TK + k] * v;
+                }
+            }
+        }
+        cur ^= 1u;
+    }
+    if (d < p.hd) {
+        for (uint i = 0u; i < hcnt; i++) {
+            uint hh = hbase + i;
+            if (hh >= p.group) break;
+            uint ob = (tk * p.n_head + h0 + hh) * p.hd;
+            float a = acc[i];
+            float l = lrun[hh];
+            if (p.has_sink != 0u) {
+                float sk = p.sinks.v[h0 + hh];
+                float m2 = max(mrun[hh], sk);
+                float f = exp(mrun[hh] - m2);
+                a *= f;
+                l = l * f + exp(sk - m2);
+            }
+            p.o.v[ob + d] = a / l / (1.0 + exp(-p.gate.v[ob + d]));
+        }
+    }
+}
