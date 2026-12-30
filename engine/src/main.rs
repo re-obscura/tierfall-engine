@@ -20,6 +20,7 @@ mod iq1_tests;
 #[cfg(test)]
 mod q4kg_tests;
 mod iqgrid;
+mod kq;
 mod json;
 mod kernels;
 mod model;
@@ -767,7 +768,7 @@ fn gpu_mv_cli(path: &str, name: &str, nb: usize) -> Result<(), String> {
     let bytes = match w.kind {
         "mv_q8" => rows * cols + rows * (cols / 32) * 4,
         "mv_bf16" => rows * cols * 2,
-        "mv_q4k" => rows * row_bytes,
+        "mv_q4k" | "mv_q5k" | "mv_iq4xs" => rows * row_bytes,
         _ => rows * cols * 4,
     } as f64;
     eprintln!("{} per matvec ({:.1} MB) -> {:.0} GB/s effective", format!("{:.3} ms", secs * 1000.0 / reps as f64), bytes / 1e6, bytes * reps as f64 / secs / 1e9);
