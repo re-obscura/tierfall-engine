@@ -391,6 +391,9 @@ impl Gpu {
             for (n, spv) in [("mvi_l8", MVI_L8), ("mvi_l16", MVI_L16), ("mvi_l32", MVI_L32), ("mvi_l64", MVI_L64), ("mvi_l128", MVI_L128), ("mvi_l256", MVI_L256)] {
                 g.add_pipeline(n, spv)?;
             }
+            for (n, spv) in MVI_PIPES {
+                g.add_pipeline(n, spv)?;
+            }
             g.mvi_q = g.buffer(MVI_RING * MVI_SLOT)?.0;
             g.mvi_d = g.buffer(MVI_RING * 8 * 256 * 4)?.0;
             g.mvi_s = g.buffer(MVI_RING * 8 * 256 * 4)?.0;
@@ -1285,17 +1288,76 @@ fn kind_id(kind: &str) -> u32 {
     }
 }
 
-pub fn mm_int8(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize) -> bool {
-    let pipe = match w.cols {
-        256 => "mvi_l8",
-        512 => "mvi_l16",
-        1024 => "mvi_l32",
-        2048 => "mvi_l64",
-        4096 => "mvi_l128",
-        8192 => "mvi_l256",
-        _ => return false,
+const MVI_PIPES: [(&str, &[u8]); 48] = [
+    ("mvi_l8_n1", MVI_L8_N1),
+    ("mvi_l8_n2", MVI_L8_N2),
+    ("mvi_l8_n3", MVI_L8_N3),
+    ("mvi_l8_n4", MVI_L8_N4),
+    ("mvi_l8_n5", MVI_L8_N5),
+    ("mvi_l8_n6", MVI_L8_N6),
+    ("mvi_l8_n7", MVI_L8_N7),
+    ("mvi_l8_n8", MVI_L8_N8),
+    ("mvi_l16_n1", MVI_L16_N1),
+    ("mvi_l16_n2", MVI_L16_N2),
+    ("mvi_l16_n3", MVI_L16_N3),
+    ("mvi_l16_n4", MVI_L16_N4),
+    ("mvi_l16_n5", MVI_L16_N5),
+    ("mvi_l16_n6", MVI_L16_N6),
+    ("mvi_l16_n7", MVI_L16_N7),
+    ("mvi_l16_n8", MVI_L16_N8),
+    ("mvi_l32_n1", MVI_L32_N1),
+    ("mvi_l32_n2", MVI_L32_N2),
+    ("mvi_l32_n3", MVI_L32_N3),
+    ("mvi_l32_n4", MVI_L32_N4),
+    ("mvi_l32_n5", MVI_L32_N5),
+    ("mvi_l32_n6", MVI_L32_N6),
+    ("mvi_l32_n7", MVI_L32_N7),
+    ("mvi_l32_n8", MVI_L32_N8),
+    ("mvi_l64_n1", MVI_L64_N1),
+    ("mvi_l64_n2", MVI_L64_N2),
+    ("mvi_l64_n3", MVI_L64_N3),
+    ("mvi_l64_n4", MVI_L64_N4),
+    ("mvi_l64_n5", MVI_L64_N5),
+    ("mvi_l64_n6", MVI_L64_N6),
+    ("mvi_l64_n7", MVI_L64_N7),
+    ("mvi_l64_n8", MVI_L64_N8),
+    ("mvi_l128_n1", MVI_L128_N1),
+    ("mvi_l128_n2", MVI_L128_N2),
+    ("mvi_l128_n3", MVI_L128_N3),
+    ("mvi_l128_n4", MVI_L128_N4),
+    ("mvi_l128_n5", MVI_L128_N5),
+    ("mvi_l128_n6", MVI_L128_N6),
+    ("mvi_l128_n7", MVI_L128_N7),
+    ("mvi_l128_n8", MVI_L128_N8),
+    ("mvi_l256_n1", MVI_L256_N1),
+    ("mvi_l256_n2", MVI_L256_N2),
+    ("mvi_l256_n3", MVI_L256_N3),
+    ("mvi_l256_n4", MVI_L256_N4),
+    ("mvi_l256_n5", MVI_L256_N5),
+    ("mvi_l256_n6", MVI_L256_N6),
+    ("mvi_l256_n7", MVI_L256_N7),
+    ("mvi_l256_n8", MVI_L256_N8),
+];
+
+fn mvi_pipe(cols: usize, n: usize) -> Option<&'static str> {
+    let li = match cols {
+        256 => 0,
+        512 => 1,
+        1024 => 2,
+        2048 => 3,
+        4096 => 4,
+        8192 => 5,
+        _ => return None,
     };
-    if g.mvi_q == 0 || w.kind != "mv_q8" || n > 8 || x_stride % 4 != 0 {
+    MVI_PIPES.get(li * 8 + n.checked_sub(1)?).map(|(name, _)| *name)
+}
+
+pub fn mm_int8(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize) -> bool {
+    let pipe = match mvi_pipe(w.cols, n) {
+        Some(p) => p,
+        None => return false,
+    };
+    if g.mvi_q == 0 || w.kind != "mv_q8" || x_stride % 4 != 0 {
         return false;
     }
     let nb = w.cols / 32;

@@ -23,7 +23,11 @@ layout(push_constant) uniform P {
     uint y_stride;
 } p;
 
-const uint NT = 8u;
+#ifndef NT_TOK
+#define NT_TOK 8u
+#endif
+
+const uint NT = NT_TOK;
 const uint RPS = 256u / LPR;
 const uint CL = LPR < 32u ? LPR : 32u;
 const uint CPR = LPR / CL;
