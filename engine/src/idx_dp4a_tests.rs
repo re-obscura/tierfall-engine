@@ -105,7 +105,7 @@ fn ref_score(q8: &[u32], kblk: &[u32], heads: usize, hd: usize, tok: usize, nblk
 #[test]
 #[ignore = "Vulkan shader test; run under flock /tmp/opencode/gpu.lock"]
 fn idx_dp4a_prep_and_score_match_cpu_reference() {
-    let Ok(mut g) = Gpu::new(0) else {
+    let Ok(mut g) = Gpu::new(crate::gpu::test_gpu_index()) else {
         eprintln!("no Vulkan device, skipped");
         return;
     };

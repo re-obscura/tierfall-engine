@@ -84,7 +84,7 @@ fn check_case(g: &mut Gpu, name: &str, sc: &[f32], cb: usize, stride: usize) {
 #[test]
 #[ignore = "Vulkan shader test; run under flock /tmp/opencode/gpu.lock"]
 fn topk_compact_matches_legacy_on_gpu() {
-    let Ok(mut g) = Gpu::new(0) else {
+    let Ok(mut g) = Gpu::new(crate::gpu::test_gpu_index()) else {
         eprintln!("no Vulkan device, skipped");
         return;
     };

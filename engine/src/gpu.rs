@@ -157,6 +157,11 @@ fn find_type(mem: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk::Memo
     pick(avoid).or_else(|| pick(vk::MemoryPropertyFlags::empty()))
 }
 
+/// Device index tests should use: the same discrete/compute GPU the engine selects.
+pub fn test_gpu_index() -> usize {
+    crate::hw::probe().compute_gpu().map(|g| g.index).unwrap_or(0)
+}
+
 impl Gpu {
     pub fn new(index: usize) -> Result<Gpu, String> {
         Gpu::open(index)

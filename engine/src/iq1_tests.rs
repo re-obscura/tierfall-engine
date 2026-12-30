@@ -125,7 +125,7 @@ fn mat(w: &[f32], x: &[f32]) -> Vec<f32> {
 // Every expert shader against the plain decode: two experts, three input rows. IQ2_S goes through the shared shaders as a control.
 #[test]
 fn iq1_gpu_shaders_match_the_plain_decode() {
-    let Ok(g) = Gpu::new(0) else {
+    let Ok(g) = Gpu::new(crate::gpu::test_gpu_index()) else {
         eprintln!("no Vulkan device, skipped");
         return;
     };

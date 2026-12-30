@@ -42,7 +42,7 @@ fn transpose(aos: &[u32], nblk: usize, nw: usize) -> Vec<u32> {
 #[test]
 #[ignore = "Vulkan shader test; run under flock /tmp/opencode/gpu.lock"]
 fn idx_blk_soa_layout_matches_aos() {
-    let Ok(mut g) = Gpu::new(0) else {
+    let Ok(mut g) = Gpu::new(crate::gpu::test_gpu_index()) else {
         eprintln!("no Vulkan device, skipped");
         return;
     };
@@ -115,7 +115,7 @@ fn idx_blk_soa_layout_matches_aos() {
 #[test]
 #[ignore = "Vulkan shader test; run under flock /tmp/opencode/gpu.lock"]
 fn idx_score_soa_matches_aos_bit_exact() {
-    let Ok(mut g) = Gpu::new(0) else {
+    let Ok(mut g) = Gpu::new(crate::gpu::test_gpu_index()) else {
         eprintln!("no Vulkan device, skipped");
         return;
     };
@@ -223,7 +223,7 @@ fn idx_score_soa_matches_aos_bit_exact() {
 #[test]
 #[ignore = "Vulkan microbench; run under flock /tmp/opencode/gpu.lock -- --nocapture"]
 fn bench_idx_score_soa_500k() {
-    let Ok(mut g) = Gpu::new(0) else {
+    let Ok(mut g) = Gpu::new(crate::gpu::test_gpu_index()) else {
         eprintln!("no Vulkan device, skipped");
         return;
     };
