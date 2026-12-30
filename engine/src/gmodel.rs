@@ -611,7 +611,7 @@ impl GpuModel {
         sc.insert("out", B { a, b });
         let first_attn = (0..c.n_layer).find(|&l| c.full_attn[l]).unwrap_or(0);
         let idx = match (w.get(&format!("blk.{first_attn}.indexer.q_proj.weight")), w.get(&format!("blk.{first_attn}.indexer.k_proj.weight"))) {
-            (Some(q), Some(k)) if k.rows > 0 && q.rows % k.rows == 0 => Some((q.rows / k.rows, k.rows)),
+            (Some(q), Some(k)) if k.rows > 0 && q.rows % k.rows == 0 && q.rows <= 512 => Some((q.rows / k.rows, k.rows)),
             _ => None,
         };
         let max_t = if idx.is_some() || c.mla.is_some() || (dm.nh / dm.nkv.max(1) <= 8 && dm.hd <= 512) { max_t } else { max_t.min(MAX_KEYS) };
@@ -1231,7 +1231,7 @@ impl GpuModel {
             // Testing aid: preallocate the host KV pages up to N tokens (LMX_KV_PREALLOC).
             if let Ok(v) = std::env::var("LMX_KV_PREALLOC") {
                 if let Ok(n) = v.parse::<usize>() {
-                    self.ensure_kv(n.min(self.max_t).min(self.idx_nblk * 4))?;
+                    self.ensure_kv(n.min(self.max_t).min((self.idx_nblk - 1) * 4))?;
                     self.g.barrier();
                     self.g.submit_wait()?;
                 }
@@ -3217,7 +3217,7 @@ impl GpuModel {
             return Err(format!("batch of {n} tokens is out of range"));
         }
         let pos0 = sess.pos;
-        let lim = self.max_t.min(self.idx_nblk * 4);
+        let lim = self.max_t.min((self.idx_nblk - 1) * 4);
         if pos0 + n > lim {
             return Err(format!("context limit of {} tokens reached", lim));
         }
