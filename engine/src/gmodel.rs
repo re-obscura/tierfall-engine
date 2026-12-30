@@ -111,6 +111,9 @@ pub struct GpuModel {
     kblk: Vec<Option<B>>,
     ikpart: Vec<Option<B>>,
     idx: Option<(usize, usize)>,
+    itopk_hist: Option<B>,
+    itopk_state: Option<B>,
+    topk_split: bool,
     ple_hist: B,
     state_bytes: Vec<(vk::Buffer, u64)>,
     snap_bufs: Vec<vk::Buffer>,
@@ -603,6 +606,14 @@ impl GpuModel {
         // At 100K (131072 cap) this saves ~277 MB VRAM vs 512K -> ~+216 expert slots on IQ3_S.
         let idx_max_t = std::env::var("LMX_IDX_CTX").ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v.max(4096)).unwrap_or(max_t).min(max_t);
         let nblk = idx_max_t / 4 + 1;
+        let topk_split = std::env::var("LMX_TOPK_SPLIT").map(|v| !matches!(v.as_str(), "0" | "false" | "off")).unwrap_or(true);
+        let (itopk_hist, itopk_state) = if idx.is_some() && topk_split {
+            let (ha, hb) = g.buffer((64 * 4096 * 4) as u64)?;
+            let (sa, sb) = g.buffer((NBI * 8 * 4) as u64)?;
+            (Some(B { a: ha, b: hb }), Some(B { a: sa, b: sb }))
+        } else {
+            (None, None)
+        };
         let part_n = dm.nh * (if idx.is_some() { ZT * MAX_KEYS.div_ceil(ATTN_SPLIT) } else { max_t.div_ceil(ATTN_SPLIT) }) * (dm.hd + 2);
         for (name, n) in [
             ("hh", dm.nu * dm.ff),
@@ -861,6 +872,9 @@ impl GpuModel {
             kblk,
             ikpart,
             idx,
+            itopk_hist,
+            itopk_state,
+            topk_split,
             ple_hist: B { a: pa, b: pb },
             state_bytes,
             snap_bufs,
@@ -1583,6 +1597,39 @@ impl GpuModel {
         self.ew(sh.a, sh.a, sh.a, y.a, n * self.dm.h, 6, 1, 1.0);
     }
 
+    fn idx_topk_run(&mut self, sc: u64, sel: u64, pos0: usize, m_n: usize, stride: usize, nblk: usize) {
+        debug_assert_eq!(stride, nblk);
+        let _ = nblk;
+        let split = if self.topk_split && m_n <= 8 {
+            match (self.itopk_hist, self.itopk_state) {
+                (Some(h), Some(s)) => Some((h.a, s.a)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some((hist_a, state_a)) = split {
+            let pcount = if m_n <= 2 { 32usize } else if m_n <= 4 { 16 } else { 8 };
+            debug_assert!(m_n * pcount <= 64);
+            let (pos, ns, st, pc) = (pos0 as u32, NSEL as u32, stride as u32, pcount as u32);
+            for &(round, shift, bits) in &[(0u32, 20u32, 12u32), (1, 8, 12), (2, 0, 8)] {
+                let p = Push::new().addr(sc).addr(hist_a).addr(state_a).u32(pos).u32(ns).u32(st).u32(pc).u32(shift).u32(bits).u32(round);
+                self.g.dispatch2("itopk_hist", &p, pc, m_n as u32);
+                self.g.barrier();
+                let p = Push::new().addr(hist_a).addr(state_a).u32(pos).u32(ns).u32(pc).u32(shift).u32(bits).u32(round);
+                self.g.dispatch("itopk_merge", &p, m_n as u32);
+                self.g.barrier();
+            }
+            let p = Push::new().addr(sc).addr(sel).addr(state_a).u32(pos).u32(ns).u32(st);
+            self.g.dispatch("itopk_select", &p, m_n as u32);
+            self.g.barrier();
+        } else {
+            let p = Push::new().addr(sc).addr(sel).u32(pos0 as u32).u32(NSEL as u32).u32(stride as u32);
+            self.g.dispatch("idx_topk", &p, m_n as u32);
+            self.g.barrier();
+        }
+    }
+
     fn attention(&mut self, l: usize, pos0: usize, n: usize) {
         let mut dm = self.dm;
         let eps = self.cpu.cfg.eps;
@@ -1644,9 +1691,8 @@ impl GpuModel {
                         self.g.dispatch2(pipe, &p, gx, ((m_n + tok - 1) / tok) as u32);
                     }
                     self.g.barrier();
-                    let p = Push::new().addr(isc.a).addr(sel.at(t0 * NSEL)).u32((pos0 + t0) as u32).u32(NSEL as u32).u32(stride as u32);
-                    self.g.dispatch("idx_topk", &p, m_n as u32);
-                    self.g.barrier();
+                    let nb = self.idx_nblk;
+                    self.idx_topk_run(isc.a, sel.at(t0 * NSEL), pos0 + t0, m_n, stride, nb);
                     t0 += m_n;
                 }
             }
@@ -4078,5 +4124,133 @@ mod expert_cache_tests {
         let cnt = expert_density(&counts, &sz, NE, 4 * NE + 1);
         let (times, plus) = (1.5, 0.5);
         assert_eq!(vc * times + plus / mib >= cnt, counts[4 * NE] * times + plus >= counts[4 * NE + 1]);
+    }
+}
+
+#[cfg(test)]
+mod topk_tests {
+    use super::*;
+
+    const OLD_PASSES: [(u32, u32); 4] = [(24, 8), (16, 8), (8, 8), (0, 8)];
+    const NEW_PASSES: [(u32, u32); 3] = [(20, 12), (8, 12), (0, 8)];
+
+    fn radix_select(keys: &[u32], nsel: usize, passes: &[(u32, u32)]) -> (u32, u32) {
+        let mut prefix = 0u32;
+        let mut mask = 0u32;
+        let mut want = nsel as u32;
+        for &(shift, bits) in passes {
+            let nbins = 1usize << bits;
+            let bmask = nbins as u32 - 1;
+            let mut hist = vec![0u32; nbins];
+            for &u in keys {
+                if (u & mask) == prefix {
+                    hist[((u >> shift) & bmask) as usize] += 1;
+                }
+            }
+            let mut cum = 0u32;
+            let mut found = false;
+            for bin in (0..nbins).rev() {
+                let c = hist[bin];
+                if cum + c >= want {
+                    want -= cum;
+                    prefix |= (bin as u32) << shift;
+                    mask |= bmask << shift;
+                    found = true;
+                    break;
+                }
+                cum += c;
+            }
+            assert!(found, "no bin chosen");
+        }
+        (prefix, want)
+    }
+
+    fn select_seq(keys: &[u32], nsel: usize, thr: u32, keep_eq: u32) -> Vec<u32> {
+        let gt_total = nsel - keep_eq as usize;
+        let mut sel = vec![0u32; nsel];
+        let (mut ngt, mut neq) = (0u32, 0u32);
+        for (b, &u) in keys.iter().enumerate() {
+            if u > thr {
+                sel[ngt as usize] = b as u32;
+                ngt += 1;
+            } else if u == thr {
+                let e = neq;
+                neq += 1;
+                if e < keep_eq {
+                    sel[gt_total + e as usize] = b as u32;
+                }
+            }
+        }
+        assert_eq!(ngt as usize, gt_total);
+        assert!(neq >= keep_eq);
+        sel
+    }
+
+    fn check(name: &str, scores: &[f32]) {
+        let keys: Vec<u32> = scores.iter().map(|&s| s.max(0.0).to_bits()).collect();
+        let (ot, ok) = radix_select(&keys, NSEL, &OLD_PASSES);
+        let (nt, nk) = radix_select(&keys, NSEL, &NEW_PASSES);
+        assert_eq!((ot, ok), (nt, nk), "{name}: thr/keep_eq mismatch");
+        let os = select_seq(&keys, NSEL, ot, ok);
+        let ns = select_seq(&keys, NSEL, nt, nk);
+        assert_eq!(os, ns, "{name}: selected indices/order mismatch");
+        // Selected set must be the top-NSEL keys (count of strictly greater == NSEL - keep_eq).
+        let sel_keys: Vec<u32> = os.iter().map(|&i| keys[i as usize]).collect();
+        let mut sorted = sel_keys.clone();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        let mut all = keys.clone();
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(sorted, all[..NSEL], "{name}: not top-NSEL");
+        assert_eq!(sorted.iter().filter(|&&u| u > ot).count(), NSEL - ok as usize);
+    }
+
+    fn lcg(state: &mut u64) -> u32 {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*state >> 32) as u32
+    }
+
+    #[test]
+    fn split_radix_matches_old_4x8() {
+        assert_eq!(NSEL, 512);
+        // Early-exit condition: pos>>2 <= NSEL leaves sel untouched in both variants.
+        for pos in 0..=(NSEL * 4 + 3) {
+            assert_eq!((pos >> 2) <= NSEL, (pos / 4) <= NSEL);
+        }
+        // Basic varying lengths, including ties, zeros and negative scores.
+        for &cb in &[NSEL + 1, NSEL + 2, 700, 1000, 4096, 12500] {
+            let mut s = 0x1234_5678_9abc_def0u64 ^ cb as u64;
+            let scores: Vec<f32> = (0..cb).map(|_| {
+                let r = lcg(&mut s);
+                match r % 7 {
+                    0 => 0.0,
+                    1 => -((r % 1000) as f32) * 0.01,
+                    2 => (r % 5) as f32 * 0.25,
+                    _ => f32::from_bits(0x3f00_0000 | (r & 0x007f_ffff)),
+                }
+            }).collect();
+            check(&format!("mixed cb={cb}"), &scores);
+        }
+        // All equal / all zero / all negative (clamped to zero).
+        for &(name, val) in &[("all_zero", 0.0f32), ("all_neg", -1.5f32), ("all_pos", 0.125f32)] {
+            let scores = vec![val; 3000];
+            check(name, &scores);
+        }
+        // Tie-heavy: values from a tiny set so many ties straddle threshold.
+        for &v in &[0.0f32, 0.5, 1.0, 2.0, 4.0] {
+            let mut s = 0xdead_beef_0000_0000u64 ^ v.to_bits() as u64;
+            let scores: Vec<f32> = (0..2500).map(|_| {
+                let r = lcg(&mut s);
+                v * ((r % 8) as f32) / 8.0
+            }).collect();
+            check(&format!("ties v={v}"), &scores);
+        }
+        // Higher-bit patterns exercising both 12-bit rounds.
+        let mut s = 0x0123_4567_89ab_cdefu64;
+        let scores: Vec<f32> = (0..50000).map(|_| {
+            let r = lcg(&mut s);
+            let exp = 100 + (r % 40);
+            f32::from_bits((exp << 23) | (lcg(&mut s) & 0x007f_ffff))
+        }).collect();
+        check("wide exponents 50000", &scores);
     }
 }

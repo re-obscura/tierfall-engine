@@ -1,0 +1,53 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    F32 sc;
+    U32 hist;
+    U32 state;
+    uint pos0;
+    uint nsel;
+    uint stride;
+    uint pcount;
+    uint shift;
+    uint bits;
+    uint round;
+} p;
+
+shared uint h[4096];
+
+void main() {
+    uint tk = gl_WorkGroupID.y;
+    uint s = gl_WorkGroupID.x;
+    uint cb = (p.pos0 + tk) >> 2;
+    if (cb <= p.nsel) return;
+    uint lid = gl_LocalInvocationID.x;
+    uint nbins = 1u << p.bits;
+    if (lid < nbins) h[lid] = 0u;
+    if (nbins > 256u) {
+        for (uint i = lid + 256u; i < nbins; i += 256u) h[i] = 0u;
+    }
+    uint mask = 0u;
+    uint prefix = 0u;
+    if (p.round != 0u) {
+        prefix = p.state.v[tk * 8u + 0u];
+        mask = p.state.v[tk * 8u + 1u];
+    }
+    barrier();
+    uint begin = (cb * s) / p.pcount;
+    uint end = (cb * (s + 1u)) / p.pcount;
+    uint base = tk * p.stride;
+    uint bmask = nbins - 1u;
+    for (uint b = begin + lid; b < end; b += 256u) {
+        uint u = floatBitsToUint(max(p.sc.v[base + b], 0.0));
+        if ((u & mask) == prefix) atomicAdd(h[(u >> p.shift) & bmask], 1u);
+    }
+    barrier();
+    uint row = (tk * p.pcount + s) * 4096u;
+    for (uint i = lid; i < nbins; i += 256u) p.hist.v[row + i] = h[i];
+}

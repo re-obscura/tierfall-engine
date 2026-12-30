@@ -1,0 +1,45 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    F32 sc;
+    U32 sel;
+    U32 state;
+    uint pos0;
+    uint nsel;
+    uint stride;
+} p;
+
+shared uint ngt;
+shared uint neq;
+
+void main() {
+    uint tk = gl_WorkGroupID.x;
+    uint cb = (p.pos0 + tk) >> 2;
+    if (cb <= p.nsel) return;
+    uint lid = gl_LocalInvocationID.x;
+    uint base = tk * p.stride;
+    uint thr = p.state.v[tk * 8u + 0u];
+    uint keep_eq = p.state.v[tk * 8u + 2u];
+    uint gt_total = p.nsel - keep_eq;
+    if (lid == 0u) {
+        ngt = 0u;
+        neq = 0u;
+    }
+    barrier();
+    for (uint b = lid; b < cb; b += 256u) {
+        uint u = floatBitsToUint(max(p.sc.v[base + b], 0.0));
+        if (u > thr) {
+            uint k = atomicAdd(ngt, 1u);
+            p.sel.v[tk * p.nsel + k] = b;
+        } else if (u == thr) {
+            uint e = atomicAdd(neq, 1u);
+            if (e < keep_eq) p.sel.v[tk * p.nsel + gt_total + e] = b;
+        }
+    }
+}
