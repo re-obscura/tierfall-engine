@@ -1227,7 +1227,7 @@ fn spec_decode(g: &mut gmodel::GpuModel, sess: &mut gmodel::GSession, tok: &toke
     g.maintain_n(1, 3)?;
     let mut kq = 0usize;
     let mut a = model::argmax(&lg);
-    let nmax = std::env::var("LMX_MTP_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 7);
+    let nmax = std::env::var("LMX_MTP_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).clamp(1, 7);
     'outer: while n < max_new && !stops.contains(&a) {
         emit(a, &mut n);
         let q = sess.pos; // target position where `a` will be consumed

@@ -172,6 +172,9 @@ pub struct GpuModel {
     pub last_pipe: bool,
     mtp_ik: Option<B>,
     mtp_ik_bytes: u64,
+    snap_hprev: Option<vk::Buffer>,
+    base_hprev: Option<vk::Buffer>,
+    trail_hprev: Option<vk::Buffer>,
     dnb: DnbMode,
     idx_nblk: usize,
     pub t_gpu: f64,
@@ -1140,6 +1143,12 @@ impl GpuModel {
                 trail_bufs.push(g.buffer(n)?.1);
             }
         }
+        let (snap_hprev, base_hprev, trail_hprev) = if mtp {
+            let hb = (dm.r * 4) as u64;
+            (Some(g.buffer(hb)?.1), Some(g.buffer(hb)?.1), if cfg!(windows) { Some(g.buffer(hb)?.1) } else { None })
+        } else {
+            (None, None, None)
+        };
         let hin = g.host_buffer(((ho.brope + (NB / 4 + 2) * dm.rd) * 4) as u64)?;
         let bank_host = if bank_sc.is_empty() { None } else { Some((g.host_buffer(((ho.brope + (NB / 4 + 2) * dm.rd) * 4) as u64)?, g.readback_buffer(((NB * (dm.h + dm.ne) + c.vocab) * 4) as u64)?)) };
         let hout = g.readback_buffer(((NB * (dm.h + dm.ne) + c.vocab) * 4) as u64)?;
@@ -1179,13 +1188,14 @@ impl GpuModel {
         let ck_cap = if draft {
             df_ck
         } else if mtp {
-            std::env::var("LMX_MTP_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, df_ck)
+            std::env::var("LMX_MTP_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).clamp(1, df_ck)
         } else {
             df_ck
         };
         let mtp_plan = mtp || dfl_plan;
         let ck_slots = if mtp_plan { ck_cap as u64 } else { 1 };
-        let mtp_extra = if mtp_plan { state_bytes.iter().map(|s| s.1).sum::<u64>() * ck_slots + (8 * c.vocab * 4) as u64 } else { 0 } + if dfl_plan { 420u64 << 20 } else { 0 };
+        let hprev_bufs = (2 + usize::from(cfg!(windows))) as u64 * (dm.r as u64 * 4);
+        let mtp_extra = if mtp_plan { state_bytes.iter().map(|s| s.1).sum::<u64>() * ck_slots + (8 * c.vocab * 4) as u64 + hprev_bufs } else { 0 } + if dfl_plan { 420u64 << 20 } else { 0 };
         let free = vram_budget.saturating_sub(g.vram_used + margin + mtp_extra);
         let cap = std::env::var("LMX_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
         let n_attn = kc.iter().filter(|k| k.is_some()).count();
@@ -1254,6 +1264,9 @@ impl GpuModel {
             last_pipe: false,
             mtp_ik,
             mtp_ik_bytes,
+            snap_hprev,
+            base_hprev,
+            trail_hprev,
             dnb,
             idx_nblk: nblk,
             t_gpu: 0.0,
@@ -1490,12 +1503,19 @@ impl GpuModel {
             let n = (pos.min(crate::turbo::RING) * d.cfg.nkv * d.cfg.hd * 4) as u64;
             v.extend(d.ring_b.iter().map(|&b| (b, 0, n)));
         }
+        if self.mtp {
+            let hp = self.s("hprev");
+            v.push((hp.b, 0, (self.dm.r * 4) as u64));
+        }
         v
     }
 
     pub fn shape(&self, pos: usize) -> Vec<u64> {
         let mut v = vec![self.kv_pt as u64, self.kv_row as u64, self.kv_q8 as u64, self.drafter.is_some() as u64, self.tap_mode as u64, pos as u64];
         v.extend(self.state_bytes.iter().map(|s| s.1));
+        if self.mtp {
+            v.push(0x4d54_5041);
+        }
         v
     }
 
@@ -1560,6 +1580,10 @@ impl GpuModel {
         for (b, n) in list {
             self.g.fill_zero(b, n);
         }
+        if self.mtp {
+            let hp = self.s("hprev");
+            self.g.fill_zero(hp.b, (self.dm.r * 4) as u64);
+        }
         self.g.submit_wait()?;
         if self.kv_host {
             // Testing aid: preallocate the host KV pages up to N tokens (LMX_KV_PREALLOC).
@@ -1579,6 +1603,10 @@ impl GpuModel {
         for i in 0..self.state_bytes.len() {
             let (src, n) = self.state_bytes[i];
             self.g.copy(src, 0, self.snap_bufs[i], 0, n);
+        }
+        if let Some(s) = self.snap_hprev {
+            let hp = self.s("hprev");
+            self.g.copy(hp.b, 0, s, 0, (self.dm.r * 4) as u64);
         }
         self.g.submit_wait()
     }
@@ -1626,18 +1654,30 @@ impl GpuModel {
     pub fn snapshot_base(&mut self) -> Result<(), String> {
         self.g.barrier();
         self.copy_states(4, 0)?;
+        if let Some(s) = self.base_hprev {
+            let hp = self.s("hprev");
+            self.g.copy(hp.b, 0, s, 0, (self.dm.r * 4) as u64);
+        }
         self.g.submit_wait()
     }
 
     pub fn restore_base(&mut self) -> Result<(), String> {
         self.g.barrier();
         self.copy_states(5, 0)?;
+        if let Some(s) = self.base_hprev {
+            let hp = self.s("hprev");
+            self.g.copy(s, 0, hp.b, 0, (self.dm.r * 4) as u64);
+        }
         self.g.submit_wait()
     }
 
     pub fn restore(&mut self) -> Result<(), String> {
         self.g.barrier();
         self.copy_states(3, 0)?;
+        if let Some(s) = self.snap_hprev {
+            let hp = self.s("hprev");
+            self.g.copy(s, 0, hp.b, 0, (self.dm.r * 4) as u64);
+        }
         self.g.submit_wait()
     }
 
@@ -1647,6 +1687,10 @@ impl GpuModel {
         }
         self.g.barrier();
         let _ = self.copy_states(6, 0);
+        if let Some(s) = self.trail_hprev {
+            let hp = self.s("hprev");
+            self.g.copy(hp.b, 0, s, 0, (self.dm.r * 4) as u64);
+        }
         self.g.barrier();
         true
     }
@@ -1654,6 +1698,10 @@ impl GpuModel {
     pub fn follow_trail(&mut self) -> Result<(), String> {
         self.g.barrier();
         self.copy_states(7, 0)?;
+        if let Some(s) = self.trail_hprev {
+            let hp = self.s("hprev");
+            self.g.copy(s, 0, hp.b, 0, (self.dm.r * 4) as u64);
+        }
         self.g.submit_wait()
     }
 
@@ -2281,12 +2329,40 @@ impl GpuModel {
         self.mtp_step(src_tok, tok, pos, false).map(|_| ())
     }
 
-    pub fn mtp_draft(&mut self, src_tok: Option<usize>, tok: u32, pos: usize) -> Result<Vec<f32>, String> {
-        let r = self.mtp_step(src_tok, tok, pos, true)?;
+    fn mtp_save_ik(&mut self) {
         if let (Some(ck), Some(part)) = (self.mtp_ik, self.ikpart.get(self.cpu.cfg.n_layer).copied().flatten()) {
             self.g.copy(part.b, 0, ck.b, 0, self.mtp_ik_bytes);
         }
+    }
+
+    pub fn mtp_draft(&mut self, src_tok: Option<usize>, tok: u32, pos: usize) -> Result<Vec<f32>, String> {
+        let r = self.mtp_step(src_tok, tok, pos, true)?;
+        self.mtp_save_ik();
         Ok(r)
+    }
+
+    /// Draft from the last processed token's hidden row (hprev), saving MTP ik state.
+    pub fn mtp_draft_prev(&mut self, tok: u32, pos: usize) -> Result<Vec<f32>, String> {
+        let a = self.s("hprev").a;
+        let r = self.mtp_step_src(MtpSrc::Addr(a), tok, pos, true)?;
+        self.mtp_save_ik();
+        Ok(r)
+    }
+
+    pub fn mtp_save_hprev_from_x(&mut self, row: usize) {
+        let r4 = (self.dm.r * 4) as u64;
+        let x = self.s("x");
+        let hp = self.s("hprev");
+        self.g.copy(x.b, row as u64 * r4, hp.b, 0, r4);
+    }
+
+    /// Keep MTP layer-KV in sync after a plain single-token target forward:
+    /// fill KV at pos0 from old hprev, then remember this token's target hidden row.
+    pub fn mtp_sync_plain(&mut self, tok: u32, pos0: usize) -> Result<(), String> {
+        self.mtp_fill_prev(tok, pos0)?;
+        self.mtp_save_hprev_from_x(0);
+        self.g.barrier();
+        Ok(())
     }
 
     /// Restore layer-KV/MTP partial indexer block state saved after the first draft step.

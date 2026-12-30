@@ -312,6 +312,15 @@ fn env_dgrate() -> bool {
     *V.get_or_init(|| std::env::var("LMX_DGRATE").ok().map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off")).unwrap_or(false))
 }
 
+/// Native MTP speculative decoding in the API path (env-gated, default off).
+fn mtp_api_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("LMX_MTP_API").ok().as_deref() {
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"),
+        None => false,
+    })
+}
+
 /// Greedy verify can read argmax tokens from the GPU instead of copying full
 /// logits. Default on; "0"/"false"/"off" restores the old verify+sample path.
 fn env_verify_argmax() -> bool {
@@ -350,6 +359,7 @@ pub struct GpuState {
     base: Option<(GSession, Vec<u32>)>,
     trail: Option<(GSession, Vec<u32>)>,
     stop: Option<Arc<AtomicBool>>,
+    mtp_broken: bool,
 }
 
 const TRAIL: usize = 32;
@@ -523,24 +533,40 @@ impl GpuState {
     }
 
     fn feed_once(&mut self, toks: &[u32], want: bool, swaps: usize) -> Result<Option<Vec<f32>>, String> {
-        let (s, c) = self.live.as_mut().ok_or("no active session")?;
-        match self.model.forward_batch(s, toks, want) {
-            Ok(r) => {
-                c.extend_from_slice(toks);
-                let pool_on = self.pool.enabled() && self.pool.w() > 0.0;
-                if pool_on {
-                    self.pool.observe_many(toks);
+        let pos0 = self.live.as_ref().ok_or("no active session")?.0.pos;
+        let r = {
+            let (s, _) = self.live.as_mut().ok_or("no active session")?;
+            match self.model.forward_batch(s, toks, want) {
+                Ok(r) => r,
+                Err(e) => {
+                    if e != crate::gmodel::LATE {
+                        self.live = None;
+                    }
+                    return Err(e);
                 }
-                self.model.maintain_n(toks.len(), swaps)?;
-                Ok(r)
             }
-            Err(e) => {
+        };
+        // Keep the native MTP layer-KV and last target hidden row aligned with
+        // every target forward (prefill chunks, plain steps, replay, helpers).
+        if self.model.mtp && !self.mtp_broken {
+            if let Err(e) = self.model.mtp_fill_chunk(toks, pos0) {
                 if e != crate::gmodel::LATE {
                     self.live = None;
                 }
-                Err(e)
+                return Err(e);
             }
         }
+        let (_, c) = self.live.as_mut().ok_or("no active session")?;
+        c.extend_from_slice(toks);
+        let pool_on = self.pool.enabled() && self.pool.w() > 0.0;
+        if pool_on {
+            self.pool.observe_many(toks);
+        }
+        if let Err(e) = self.model.maintain_n(toks.len(), swaps) {
+            self.live = None;
+            return Err(e);
+        }
+        Ok(r)
     }
 
     fn spec_once(&mut self, anchor: u32, k: usize, params: &GenParams, rng: &mut u64, bans: &[u32], gate: f32) -> Result<Option<(Vec<u32>, u32)>, String> {
@@ -780,6 +806,95 @@ impl GpuState {
         Ok(Some((d[..acc].to_vec(), next)))
     }
 
+    /// Native MTP draft + target verify for the greedy path, retrying once on LATE.
+    fn spec_mtp(&mut self, anchor: u32, k: usize, params: &GenParams, stops: &[u32], bans: &[u32], rng: &mut u64) -> Result<Option<(Vec<u32>, u32)>, String> {
+        match self.spec_mtp_once(anchor, k, params, stops, bans, rng) {
+            Err(e) if e == crate::gmodel::LATE => {
+                self.again()?;
+                self.spec_mtp_once(anchor, k, params, stops, bans, rng)
+            }
+            r => r,
+        }
+    }
+
+    fn spec_mtp_once(&mut self, anchor: u32, k: usize, params: &GenParams, stops: &[u32], bans: &[u32], rng: &mut u64) -> Result<Option<(Vec<u32>, u32)>, String> {
+        let (s, c) = self.live.as_mut().ok_or("no active session")?;
+        let nmax = envi("LMX_MTP_N", 2, 7).max(1);
+        let reach = k.min(nmax).min(self.model.ck_cap);
+        if reach == 0 {
+            return Ok(None);
+        }
+        let q = s.pos;
+        let mut drafts: Vec<u32> = Vec::with_capacity(reach);
+        let mut tok = anchor;
+        for i in 0..reach {
+            let r = if i == 0 { self.model.mtp_draft_prev(tok, q) } else { self.model.mtp_draft_chain(tok, q + i) };
+            let lg = match r {
+                Ok(lg) => lg,
+                Err(e) => {
+                    // Target state is still untouched at this point: stop MTP,
+                    // mark it broken, and let the plain step below serve the turn.
+                    ipc::log("error", format!("MTP draft failed: {e}"));
+                    self.mtp_broken = true;
+                    return Ok(None);
+                }
+            };
+            let Some(d) = argmax_but(&lg, bans) else { break };
+            drafts.push(d);
+            tok = d;
+            if stops.contains(&d) {
+                break;
+            }
+        }
+        if drafts.is_empty() {
+            return Ok(None);
+        }
+        let mut toks = Vec::with_capacity(1 + drafts.len());
+        toks.push(anchor);
+        toks.extend_from_slice(&drafts);
+        let before = s.clone();
+        let lg = match self.model.forward_verify(s, &toks, false) {
+            Ok(v) => v,
+            Err(e) => {
+                if e != crate::gmodel::LATE {
+                    self.live = None;
+                }
+                return Err(e);
+            }
+        };
+        let vocab = self.model.cpu.cfg.vocab;
+        let mut acc = 0usize;
+        let next = loop {
+            let row = &lg[acc * vocab..(acc + 1) * vocab];
+            let t = draw_but(row, bans, params.temp, params.top_k, params.top_p, rng);
+            if acc < drafts.len() && t == drafts[acc] {
+                acc += 1;
+                continue;
+            }
+            break t;
+        };
+        if acc < drafts.len() {
+            if let Err(e) = self.model.rollback_to(s, &before, &toks, acc) {
+                self.live = None;
+                return Err(e);
+            }
+        }
+        self.model.mtp_restore_ik();
+        if acc > 0 {
+            if let Err(e) = self.model.mtp_fill_catchup(&drafts[..acc], q + 1) {
+                self.live = None;
+                return Err(e);
+            }
+        }
+        self.model.mtp_save_hprev_from_x(acc);
+        if let Err(e) = self.model.maintain_n(acc + 1, 3) {
+            self.live = None;
+            return Err(e);
+        }
+        c.extend_from_slice(&toks[..=acc]);
+        Ok(Some((drafts[..acc].to_vec(), next)))
+    }
+
     fn check(&mut self, anchor: u32, guess: &[u32], params: &GenParams, rng: &mut u64, bans: &[u32]) -> Result<(Vec<u32>, u32), String> {
         let (s, c) = self.live.as_mut().ok_or("no active session")?;
         let mut toks = Vec::with_capacity(guess.len() + 1);
@@ -804,6 +919,12 @@ impl GpuState {
         };
         if acc < guess.len() {
             self.model.rollback_to(s, &before, &toks, acc)?;
+        }
+        if self.model.mtp && !self.mtp_broken {
+            if let Err(e) = self.model.mtp_fill_chunk(&toks[..=acc], before.pos) {
+                self.live = None;
+                return Err(e);
+            }
         }
         c.extend_from_slice(&toks[..=acc]);
         self.model.maintain_n(acc + 1, 3)?;
@@ -912,7 +1033,9 @@ pub fn variant_for(id: &str, prefer: &str) -> Option<String> {
 }
 
 pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turbo: bool) -> Result<(Engine, Option<String>), String> {
-    let tdir = if turbo { drafter_dir(id) } else { None };
+    let mtp_api = mtp_api_on();
+    let mtp_path = if mtp_api { std::env::var("LMX_MTP").ok().filter(|p| !p.is_empty()) } else { None };
+    let tdir = if turbo && mtp_path.is_none() { drafter_dir(id) } else { None };
     let mut active = false;
     let path = find_variant(id, prefer).ok_or(format!("{id} is not downloaded yet"))?;
     let used = variant_at(id, &path);
@@ -926,7 +1049,14 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
         let deep = Deep::open(&path, index, vram, context, read_usage(&usage_path, deepseek::LAYERS, deepseek::NEXP), &tok, true)?;
         return Ok((Engine { model: None, gpu: std::sync::Mutex::new(None), deep: Some(Mutex::new(deep)), tok, usage_path, turbo, slow: None }, used));
     }
-    let model = Arc::new(model::Model::load(Path::new(&path), threads)?);
+    let mut base_model = model::Model::load(Path::new(&path), threads)?;
+    if let Some(p) = &mtp_path {
+        let n = base_model.attach(Path::new(p))?;
+        ipc::log("info", format!("MTP head attached: {n} tensors from {p}"));
+    } else if mtp_api {
+        ipc::log("info", "LMX_MTP_API=1 but LMX_MTP is not set; MTP disabled");
+    }
+    let model = Arc::new(base_model);
     let mut slow = None;
     let gpu = if std::env::var("LMX_CPU").is_ok() {
         None
@@ -965,7 +1095,7 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
                             let (slots_used, slots_total) = g.cached_experts();
                             crate::telemetry::set_engine(id, used.as_deref(), context, active, &g.g.name, g.g.vram_used, budget, slots_used, slots_total);
                             model.mark_random();
-                            break Some(GpuState { fit: Fit::new(), pool: crate::ngpool::NgramPool::from_env(), model: g, live: None, snap: None, base: None, trail: None, stop: None });
+                            break Some(GpuState { fit: Fit::new(), pool: crate::ngpool::NgramPool::from_env(), model: g, live: None, snap: None, base: None, trail: None, stop: None, mtp_broken: false });
                         }
                         Err(e) if retry && e.contains("allocat") => {
                             ipc::log("info", format!("GPU load did not fit ({e}), retrying with a smaller expert cache"));
@@ -1135,6 +1265,18 @@ fn greedy_accept(t: &[u32], d: &[u32], k: usize) -> (usize, u32) {
         acc += 1;
     }
     (acc, t[acc])
+}
+
+fn argmax_but(lg: &[f32], bans: &[u32]) -> Option<u32> {
+    let mut best = f32::NEG_INFINITY;
+    let mut bi = None;
+    for (i, &v) in lg.iter().enumerate() {
+        if v > best && !bans.contains(&(i as u32)) {
+            best = v;
+            bi = Some(i as u32);
+        }
+    }
+    bi
 }
 
 /// One exact draw from the model restricted to `bans` — what `pick` does on the
@@ -2263,10 +2405,13 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     }
     let mut s = cpu.session();
     let reused = match gpu_guard.as_mut() {
-        Some(st) => st.prepare(ids).unwrap_or_else(|e| {
-            ipc::log("error", format!("GPU session failed: {e}"));
-            0
-        }),
+        Some(st) => {
+            st.mtp_broken = false;
+            st.prepare(ids).unwrap_or_else(|e| {
+                ipc::log("error", format!("GPU session failed: {e}"));
+                0
+            })
+        }
         None => 0,
     };
     ipc::send(&Json::obj().set("type", "gen_start").set("id", id).set("prompt_tokens", ids.len()).set("prefilled_tokens", reused));
@@ -2313,7 +2458,8 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         if !near {
             save(&mut gpu_guard);
         }
-        logits = run(&mut gpu_guard, cpu, &mut s, &ids[hold..], true, 3);
+        let hold_ch = &ids[hold..];
+        logits = run(&mut gpu_guard, cpu, &mut s, hold_ch, true, 3);
         crate::telemetry::prefill_progress(ids.len());
     }
     let ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -2337,6 +2483,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         out.said.extend(out.think_end);
     }
     let has_df = gpu_guard.as_ref().map(|st| st.model.drafter.is_some()).unwrap_or(false);
+    let has_mtp = gpu_guard.as_ref().map(|st| st.model.mtp).unwrap_or(false);
     let (mut ema, mut cool) = (3.0f32, if has_df { cool0() } else { 0 });
     let (mut rate_s, mut rate_p, mut tries) = (0f64, 0f64, 0usize);
     // One probe step halfway through a cooldown: if spec recovered while the
@@ -2460,6 +2607,36 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
                 continue;
             }
         }
+        if has_mtp && params.temp <= 0.0 && written.is_empty() {
+            let st = gpu_guard.as_mut().unwrap();
+            if !st.mtp_broken {
+                let k = left.min(st.model.ck_cap);
+                let ts = Instant::now();
+                match st.spec_mtp(t, k, params, &stops, &bans, &mut rng) {
+                    Ok(Some((acc, nt))) => {
+                        spec_n += 1;
+                        spec_tok += acc.len() as u32 + 1;
+                        crate::telemetry::spec_progress(spec_n, spec_tok);
+                        let _ = ts.elapsed();
+                        for &a in &acc {
+                            if stops.contains(&a) {
+                                break 'gen;
+                            }
+                            out.push(a);
+                        }
+                        next = Some(nt);
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        ipc::log("error", format!("MTP spec failed: {e}"));
+                        st.mtp_broken = true;
+                        next = None;
+                        continue;
+                    }
+                }
+            }
+        }
         if has_df && (cool == 0 || probe) {
             let st = gpu_guard.as_mut().unwrap();
             static DFK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -2560,6 +2737,9 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         st.model.writing = false;
         st.trail = None;
         st.stop = None;
+        if st.model.mtp && st.mtp_broken {
+            st.live = None;
+        }
         let (su, stt) = st.model.cached_experts();
         crate::telemetry::cache_end(st.model.hits, st.model.misses, st.model.swaps, su, stt);
         if let Some(r) = st.model.g.prof_report() {
@@ -5115,5 +5295,15 @@ mod spec_tests {
         fit.prev_chance = 0.9;
         assert!(!fit.pre_gate(0.7, 2), "recovered confidence resets skipping");
         assert!(!fit.pre_gate(0.7, 2));
+    }
+
+    #[test]
+    fn argmax_but_respects_bans_and_empty_candidates() {
+        let lg = [-2.0f32, 0.5, 0.5, 3.0];
+        assert_eq!(argmax_but(&lg, &[]), Some(3));
+        assert_eq!(argmax_but(&lg, &[3]), Some(1), "ties prefer the lowest index");
+        assert_eq!(argmax_but(&lg, &[1, 2, 3]), Some(0));
+        assert_eq!(argmax_but(&lg, &[0, 1, 2, 3]), None);
+        assert_eq!(argmax_but(&[f32::NEG_INFINITY; 4], &[]), None);
     }
 }
