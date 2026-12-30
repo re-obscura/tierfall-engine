@@ -1,5 +1,6 @@
 mod api;
 mod catalog;
+mod config;
 mod turbo;
 mod fetch;
 mod gguf;
@@ -766,23 +767,50 @@ fn main() {
             os::install_oom_guard();
             let mut port: u16 = std::env::var("LMX_API_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(8787);
             let mut model = std::env::var("LMX_API_MODEL").ok().filter(|s| !s.is_empty());
-            let mut context = DEFAULT_CONTEXT;
+            let mut context: Option<usize> = None;
             let mut idle: u64 = std::env::var("LMX_API_IDLE_MINS").ok().and_then(|v| v.parse().ok()).unwrap_or(15);
             let mut variant: Option<String> = std::env::var("LMX_API_VARIANT").ok().filter(|s| !s.is_empty());
+            let mut profile: Option<config::Profile> = match std::env::var("TIERFALL_PROFILE").or_else(|_| std::env::var("PROFILE")) {
+                Ok(v) if !v.trim().is_empty() => match config::Profile::parse(&v) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        std::process::exit(2);
+                    }
+                },
+                _ => None,
+            };
             let mut it = args.iter().skip(1);
             while let Some(a) = it.next() {
                 match a.as_str() {
                     "--port" => port = it.next().and_then(|v| v.parse().ok()).unwrap_or(port),
                     "--model" => model = it.next().cloned().filter(|s| !s.is_empty()),
                     "--variant" => variant = it.next().cloned().filter(|s| !s.is_empty()),
-                    "--context" => context = it.next().and_then(|v| v.parse().ok()).unwrap_or(context).clamp(2048, 1 << 20),
+                    "--context" => context = it.next().and_then(|v| v.parse().ok()).map(|c: usize| c.clamp(2048, 1 << 20)),
                     "--idle-mins" => idle = it.next().and_then(|v| v.parse().ok()).unwrap_or(idle),
+                    "--profile" => {
+                        let Some(val) = it.next() else {
+                            eprintln!("error: --profile requires a value (512k | 256k | 256k-zs)");
+                            std::process::exit(2);
+                        };
+                        match config::Profile::parse(val) {
+                            Ok(p) => profile = Some(p),
+                            Err(e) => {
+                                eprintln!("error: {e}");
+                                std::process::exit(2);
+                            }
+                        }
+                    }
                     other => {
-                        eprintln!("usage: tierfall-engine api [--port 8787] [--model <id>] [--variant <dir>] [--context N] [--idle-mins 15] (unknown '{other}')");
+                        eprintln!("usage: tierfall-engine api [--port 8789] [--model <id>] [--variant <dir>] [--context N] [--idle-mins 15] [--profile 512k|256k|256k-zs] (unknown '{other}')");
                         std::process::exit(2);
                     }
                 }
             }
+            if let Some(p) = profile {
+                p.apply_env_defaults();
+            }
+            let context = context.or_else(|| profile.map(|p| p.default_context())).unwrap_or(DEFAULT_CONTEXT);
             api::run(port, model.as_deref(), context, idle.saturating_mul(60), variant.as_deref());
         }
         Some("probe") => {            let h = hw::probe();

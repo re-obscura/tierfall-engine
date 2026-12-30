@@ -45,21 +45,30 @@ if [ -z "${LMX_MODELS:-}" ]; then
     export LMX_MODELS="$HOME/.local/share/tierfall/models"
   fi
 fi
-export LMX_KV_HOST="${LMX_KV_HOST:-1}"
-export LMX_MARGIN_MB="${LMX_MARGIN_MB:-200}"
-export LMX_STREAM="${LMX_STREAM:-0}"
-export LMX_IDX_CTX="${LMX_IDX_CTX:-524288}"
-export LMX_DFCK="${LMX_DFCK:-4}"
-export LMX_ATTN_BATCH="${LMX_ATTN_BATCH:-1}"
-export LMX_KBLK_Q8="${LMX_KBLK_Q8:-1}"
-export LMX_NOZS="${LMX_NOZS:-1}"
-export LMX_MOE_M4="${LMX_MOE_M4:-1}"
-export LMX_MOE_CB8="${LMX_MOE_CB8:-1}"
-export LMX_MOE_CBK="${LMX_MOE_CBK:-1}"
-export LMX_DNB="${LMX_DNB:-auto}"
-export LMX_KQ_NATIVE="${LMX_KQ_NATIVE:-1}"
-export LMX_KQ5_NATIVE="${LMX_KQ5_NATIVE:-1}"
-export LMX_KVC_BLOCKS="${LMX_KVC_BLOCKS:-32768}"
+# If --profile / PROFILE is provided, let tierfall-engine apply preset defaults
+# instead of overriding them with legacy 512K script defaults.
+HAS_PROFILE=0
+if [ -n "${TIERFALL_PROFILE:-}" ] || [ -n "${PROFILE:-}" ]; then HAS_PROFILE=1; fi
+for _a in "$@"; do
+  if [ "$_a" = "--profile" ]; then HAS_PROFILE=1; fi
+done
+if [ "$HAS_PROFILE" = "0" ]; then
+  export LMX_KV_HOST="${LMX_KV_HOST:-1}"
+  export LMX_MARGIN_MB="${LMX_MARGIN_MB:-200}"
+  export LMX_STREAM="${LMX_STREAM:-0}"
+  export LMX_IDX_CTX="${LMX_IDX_CTX:-524288}"
+  export LMX_DFCK="${LMX_DFCK:-4}"
+  export LMX_ATTN_BATCH="${LMX_ATTN_BATCH:-1}"
+  export LMX_KBLK_Q8="${LMX_KBLK_Q8:-1}"
+  export LMX_NOZS="${LMX_NOZS:-1}"
+  export LMX_MOE_M4="${LMX_MOE_M4:-1}"
+  export LMX_MOE_CB8="${LMX_MOE_CB8:-1}"
+  export LMX_MOE_CBK="${LMX_MOE_CBK:-1}"
+  export LMX_DNB="${LMX_DNB:-auto}"
+  export LMX_KQ_NATIVE="${LMX_KQ_NATIVE:-1}"
+  export LMX_KQ5_NATIVE="${LMX_KQ5_NATIVE:-1}"
+  export LMX_KVC_BLOCKS="${LMX_KVC_BLOCKS:-32768}"
+fi
 PORT="${PORT:-8789}"
 CTX="${CTX:-524288}"
 MODEL="${MODEL:-qwen4-35b-a3b}"

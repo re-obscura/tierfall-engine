@@ -1573,7 +1573,7 @@ pub fn mm_q6k(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: us
     }
     let nb = w.cols / 32;
     let rps = 256 / nb;
-    let use_cache = std::env::var("LMX_NOQ8C").is_err();
+    let use_cache = !crate::config::no_q8c();
     let hit = if use_cache { g.mvi_cache.filter(|c| c.0 == x && c.1 == x_stride && c.2 == w.cols && c.3 == n) } else { None };
     let (q, d) = if let Some(c) = hit {
         (c.4, c.5)
@@ -1609,7 +1609,7 @@ pub fn mm_int8(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: u
         return false;
     }
     let nb = w.cols / 32;
-    let use_cache = std::env::var("LMX_NOQ8C").is_err();
+    let use_cache = !crate::config::no_q8c();
     let hit = if use_cache { g.mvi_cache.filter(|c| c.0 == x && c.1 == x_stride && c.2 == w.cols && c.3 == n) } else { None };
     let (q, d) = if let Some(c) = hit {
         (c.4, c.5)
@@ -1643,7 +1643,7 @@ pub fn mm_q4k(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: us
     }
     let nb = w.cols / 32;
     let rps = 256 / lpr;
-    let use_cache = std::env::var("LMX_NOQ8C").is_err();
+    let use_cache = !crate::config::no_q8c();
     let hit = if use_cache { g.mvi_cache.filter(|c| c.0 == x && c.1 == x_stride && c.2 == w.cols && c.3 == n) } else { None };
     let (q, d, s) = if let Some(c) = hit {
         (c.4, c.5, c.6)
@@ -1680,7 +1680,7 @@ pub fn mm_kq(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usi
     let li = match lpr { 64 => 0usize, 128 => 1, _ => 2 };
     let fi = if w.kind == "mv_q5k" { 0usize } else { 1 };
     let pipe = KQV[(fi * 3 + li) * 8 + (n - 1)].0;
-    let use_cache = std::env::var("LMX_NOQ8C").is_err();
+    let use_cache = !crate::config::no_q8c();
     let hit = if use_cache { g.mvi_cache.filter(|c| c.0 == x && c.1 == x_stride && c.2 == w.cols && c.3 == n) } else { None };
     let (q, d, s) = if let Some(c) = hit {
         (c.4, c.5, c.6)
@@ -1728,7 +1728,7 @@ pub fn mm_kq_tiled(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_strid
     }
     let nb = w.cols / 32;
     let (q1, d1, s) = (g.mm8_q, g.mm8_d, g.mm8_s);
-    let use_cache = std::env::var("LMX_NOQ8C").is_err();
+    let use_cache = !crate::config::no_q8c();
     const KQ8_TAG: u64 = 1 << 63;
     let key = (x ^ KQ8_TAG, x_stride, w.cols, n);
     let hit = use_cache && g.mm8_s_valid && g.mm8_cache == Some(key);
@@ -1860,7 +1860,7 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
         if g.ensure_mm8(words, false).is_ok() {
             let nb = w.cols / 32;
             let (q1, d1, q2, d2) = (g.mm8_q, g.mm8_d, g.mm8_q2, g.mm8_d2);
-            let use_cache = std::env::var("LMX_NOQ8C").is_err();
+            let use_cache = !crate::config::no_q8c();
             let hit = if use_cache { g.mm8_cache == Some((x, x_stride, w.cols, n)) } else { false };
             if !hit {
                 let p = Push::new().addr(x).addr(q1).addr(d1).addr(q2).addr(d2).u32(w.cols as u32).u32((n * nb) as u32).u32(x_stride as u32);

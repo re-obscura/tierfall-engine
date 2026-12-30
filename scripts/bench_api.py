@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Quick OpenAI-compatible API check/bench for the Tierfall fork."""
 
-import json, sys, time, urllib.request
+import json, os, sys, time, urllib.request
 
-BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8787/v1"
+BASE = sys.argv[1] if len(sys.argv) > 1 else f"http://127.0.0.1:{os.environ.get('PORT', '8789')}/v1"
 MODE = sys.argv[2] if len(sys.argv) > 2 else "chat"
 MODEL = sys.argv[3] if len(sys.argv) > 3 else "qwen4-35b-a3b"
 

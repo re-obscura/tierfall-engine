@@ -22,8 +22,9 @@ import urllib.request
 
 BASE = "http://127.0.0.1:%s" % os.environ.get("PORT", "8789")
 MODEL = os.environ.get("MODEL", "qwen4-35b-a3b")
-DEFAULT_REQUEST = "/tmp/opencode/dummy_req.jsonl"
-DEFAULT_PAD = "/tmp/opencode/p100k.txt"
+_REPO_PADS = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "bench", "pads"))
+DEFAULT_REQUEST = os.path.join(_REPO_PADS, "dummy_req.jsonl") if os.path.isfile(os.path.join(_REPO_PADS, "dummy_req.jsonl")) else "/tmp/opencode/dummy_req.jsonl"
+DEFAULT_PAD = os.path.join(_REPO_PADS, "p32.txt") if os.path.isfile(os.path.join(_REPO_PADS, "p32.txt")) else "/tmp/opencode/p100k.txt"
 
 # Scenarios copied verbatim from /tmp/opencode/prof_api.py (name, prompt, max_tokens).
 TOOLS = [

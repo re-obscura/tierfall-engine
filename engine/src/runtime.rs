@@ -282,16 +282,13 @@ fn mtp_api_on() -> bool {
 /// Greedy verify can read argmax tokens from the GPU instead of copying full
 /// logits. Default on; "0"/"false"/"off" restores the old verify+sample path.
 fn env_verify_argmax() -> bool {
-    match std::env::var("LMX_VERIFY_ARGMAX").ok().as_deref() {
-        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"),
-        None => true,
-    }
+    crate::config::verify_argmax()
 }
 
 /// Native MTP phase timing (env-gated `LMX_MTP_STATS=1`, default off).
 fn mtp_stats_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("LMX_MTP_STATS").is_ok())
+    *V.get_or_init(|| crate::config::env_bool("LMX_MTP_STATS", false))
 }
 
 /// Accumulated nanoseconds/counts for `spec_mtp_once`, read as a per-request
@@ -801,7 +798,7 @@ impl GpuState {
 
     fn spec_mtp_once(&mut self, anchor: u32, k: usize, params: &GenParams, stops: &[u32], bans: &[u32], rng: &mut u64) -> Result<Option<(Vec<u32>, u32)>, String> {
         let (s, c) = self.live.as_mut().ok_or("no active session")?;
-        let nmax = envi("LMX_MTP_N", 2, 7).max(1);
+        let nmax = crate::config::mtp_n();
         let reach = k.min(nmax).min(self.model.ck_cap);
         if reach == 0 {
             return Ok(None);
@@ -1142,21 +1139,27 @@ pub fn variant_for(id: &str, prefer: &str) -> Option<String> {
 
 pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turbo: bool) -> Result<(Engine, Option<String>), String> {
     let mtp_api = mtp_api_on();
-    let mtp_path = if mtp_api { std::env::var("LMX_MTP").ok().filter(|p| !p.is_empty()) } else { None };
-    let tdir = if turbo && mtp_path.is_none() { drafter_dir(id) } else { None };
-    let mut active = false;
+    let explicit_mtp = if mtp_api { std::env::var("LMX_MTP").ok().filter(|p| !p.is_empty()) } else { None };
     let path = find_variant(id, prefer).ok_or(format!("{id} is not downloaded yet"))?;
     let used = variant_at(id, &path);
+    // Auto-attach the loaded main GGUF for native MTP if LMX_MTP is unset.
+    let mtp_path = if mtp_api {
+        explicit_mtp.or_else(|| Some(path.to_string_lossy().into_owned()))
+    } else {
+        None
+    };
+    let tdir = if turbo && mtp_path.is_none() { drafter_dir(id) } else { None };
+    let mut active = false;
     ipc::log("info", format!("loading {}", path.display()));
     let usage_path = path.parent().map(|p| p.join("expert-usage.bin")).unwrap_or_else(|| PathBuf::from("expert-usage.bin"));
     let head = gguf::Gguf::open(&path)?;
     let tok = tokenizer::Tokenizer::from_gguf(&head)?;
     let mut base_model = model::Model::load(Path::new(&path), threads)?;
     if let Some(p) = &mtp_path {
-        let n = base_model.attach(Path::new(p))?;
-        ipc::log("info", format!("MTP head attached: {n} tensors from {p}"));
-    } else if mtp_api {
-        ipc::log("info", "LMX_MTP_API=1 but LMX_MTP is not set; MTP disabled");
+        match base_model.attach(Path::new(p)) {
+            Ok(n) => ipc::log("info", format!("MTP head attached: {n} tensors from {p}")),
+            Err(e) => ipc::log("info", format!("MTP head unavailable from {p}: {e}")),
+        }
     }
     let model = Arc::new(base_model);
     let mut slow = None;
