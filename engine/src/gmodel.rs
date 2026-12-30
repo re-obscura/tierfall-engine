@@ -334,6 +334,7 @@ struct Bank {
 
 struct Zs {
     mail: (u64, vk::Buffer, *mut u8),
+    zsm: (u64, vk::Buffer, *mut u8),
     slot_dev: B,
     tab: B,
     host_slot: Vec<u32>,
@@ -1707,9 +1708,10 @@ impl GpuModel {
             let late_n = c.n_layer * (LATE_HEAD + ZT * dm.h) * 4;
             let late = gm.g.mailbox_buffer(late_n as u64)?;
             unsafe { std::ptr::write_bytes(late.2, 0, late_n) };
+            let zsm = gm.g.host_buffer((c.n_layer * ZT * dm.h * 4) as u64)?;
             let (ka, kb) = gm.g.buffer((c.n_layer * ZT * dm.s * 4) as u64)?;
             let (ba, bb) = gm.g.buffer(704 * 4)?;
-            gm.zs = Some(Zs { late, keep: B { a: ka, b: kb }, both: B { a: ba, b: bb }, mail, slot_dev: B { a: sa, b: sb }, tab: B { a: ta, b: tb }, host_slot: vec![u32::MAX; c.n_layer * dm.ne], dirty: false, seq: 0, stride, iters, total, cool: 0, redo: 0, guard });
+            gm.zs = Some(Zs { late, zsm, keep: B { a: ka, b: kb }, both: B { a: ba, b: bb }, mail, slot_dev: B { a: sa, b: sb }, tab: B { a: ta, b: tb }, host_slot: vec![u32::MAX; c.n_layer * dm.ne], dirty: false, seq: 0, stride, iters, total, cool: 0, redo: 0, guard });
             gm.pick_turbo()?;
         }
         let dfl = draft;
@@ -3328,6 +3330,7 @@ impl GpuModel {
         let z = self.zs.as_ref().unwrap();
         let ts = 8 + 8 * dm.nu;
         let (mail_l, slot_dev, tab, seq, stride, iters, total, doom) = (z.mail.0 + (l * ZT * z.stride * 4) as u64, z.slot_dev, z.tab, z.seq, z.stride, z.iters, z.total, z.mail.0 + (ZS_DOOM * 4) as u64);
+        let zsm_l = z.zsm.0 + (l * ZT * dm.h * 4) as u64;
         let p = Push::new()
             .addr(lg.a)
             .addr(m.a)
@@ -3350,7 +3353,8 @@ impl GpuModel {
             .u32(self.route_mode)
             .f32(self.cpu.cfg.expert_scale)
             .f32(if self.late_ok(l) { self.late_share } else { 0.0 })
-            .f32(self.late_cap);
+            .f32(self.late_cap)
+            .addr(zsm_l);
         self.g.dispatch("route1", &p, n as u32);
         self.g.barrier();
         let both = if self.share > 0 && n >= self.share && dm.nu <= 8 && self.uq < self.share_max { self.zs.as_ref().map(|z| z.both) } else { None };
@@ -3418,13 +3422,7 @@ impl GpuModel {
             let bytes: Vec<&[u8]> = groups.iter().flat_map(|g| cpu.expert_bytes(l, g.0)).collect();
             crate::os::prefetch(&bytes);
         }
-        let y = if n == 1 {
-            let idx: Vec<usize> = groups.iter().map(|g| g.0).collect();
-            let wts: Vec<f32> = groups.iter().map(|g| g.1[0].1).collect();
-            cpu.experts_weighted(l, ms, &idx, &wts)
-        } else {
-            cpu.experts_batch(l, ms, n, groups)
-        };
+        let y = cpu.experts_batch(l, ms, n, groups);
         let dt = t.elapsed().as_secs_f64();
         self.t_experts += dt;
         self.mark_cold(dt, groups.len());
@@ -3443,9 +3441,9 @@ impl GpuModel {
     fn serve_zs(&mut self, n: usize) -> Result<(), String> {
         let cpu = Arc::clone(&self.cpu);
         let (h, ne, nl, nu) = (self.dm.h, self.dm.ne, cpu.cfg.n_layer, self.dm.nu);
-        let (base, stride, seq, land) = {
+        let (base, stride, seq, land, zsm_ptr) = {
             let z = self.zs.as_ref().unwrap();
-            (z.mail.2 as *mut u32, z.stride, z.seq, z.late.2 as *mut u32)
+            (z.mail.2 as *mut u32, z.stride, z.seq, z.late.2 as *mut u32, z.zsm.2 as *mut f32)
         };
         if self.defer_ple {
             self.defer_ple = false;
@@ -3472,6 +3470,8 @@ impl GpuModel {
             Self::host_release();
         };
         let mut later: std::collections::VecDeque<Later> = std::collections::VecDeque::new();
+        let dbg = std::env::var("LMX_ZS_DEBUG").is_ok();
+        let (dbg_t0, mut dbg_wait, mut dbg_parse, mut dbg_ms, mut dbg_y, mut dbg_work, mut dbg_flags) = (Instant::now(), 0f64, 0f64, 0f64, 0f64, 0f64, 0u32);
         let mut l = 0;
         let mut idle = Instant::now();
         let mut spins = 0u32;
@@ -3511,7 +3511,10 @@ impl GpuModel {
                 continue;
             }
             std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-            self.t_gpu += idle.elapsed().as_secs_f64();
+            let wait_d = idle.elapsed().as_secs_f64();
+            if dbg { dbg_wait += wait_d; }
+            self.t_gpu += wait_d;
+            let ts0 = Instant::now();
             let lp = unsafe { base.add(l * ZT * stride) };
             let rd = |t: usize, i: usize| unsafe { std::ptr::read_volatile(lp.add(t * stride + i)) };
             let mut kinds: [Vec<(usize, Vec<(usize, f32)>)>; 2] = [Vec::new(), Vec::new()];
@@ -3555,15 +3558,23 @@ impl GpuModel {
             if n > 1 && all > 0 {
                 self.uq += 0.02 * (picked.len() as f32 / all as f32 - self.uq);
             }
+            if dbg { dbg_parse += ts0.elapsed().as_secs_f64(); }
             let [mut now, mut slow] = kinds;
             let mut ms = Vec::new();
             if !now.is_empty() || !slow.is_empty() {
+                let tm0 = Instant::now();
                 ms = vec![0f32; n * h];
+                let use_zsm = std::env::var("LMX_ZS_ZSM").map(|v| v != "0").unwrap_or(true);
                 for t in 0..n {
                     unsafe {
-                        std::ptr::copy_nonoverlapping(lp.add(t * stride + 128) as *const f32, ms.as_mut_ptr().add(t * h), h);
+                        if use_zsm {
+                            std::ptr::copy_nonoverlapping(zsm_ptr.add((l * ZT + t) * h), ms.as_mut_ptr().add(t * h), h);
+                        } else {
+                            std::ptr::copy_nonoverlapping(lp.add(t * stride + 128) as *const f32, ms.as_mut_ptr().add(t * h), h);
+                        }
                     }
                 }
+                if dbg { dbg_ms += tm0.elapsed().as_secs_f64(); }
             }
             if slow.is_empty() {
                 if self.late_ok(l) {
@@ -3578,10 +3589,14 @@ impl GpuModel {
             }
             if !now.is_empty() {
                 now.sort_by_key(|g| g.0);
+                let tw0 = Instant::now();
                 let y = self.work_out(l, &ms, n, &now);
+                if dbg { dbg_work += tw0.elapsed().as_secs_f64(); }
+                let ty0 = Instant::now();
                 for t in 0..n {
                     unsafe { std::ptr::copy_nonoverlapping(y[t * h..].as_ptr() as *const u32, lp.add(t * stride + 128 + h), h) };
                 }
+                if dbg { dbg_y += ty0.elapsed().as_secs_f64(); dbg_flags += 1; }
                 Self::host_release();
                 unsafe { std::ptr::write_volatile(lp.add(64), seq) };
                 Self::host_release();
@@ -3595,6 +3610,9 @@ impl GpuModel {
             l += 1;
             spins = 0;
             idle = Instant::now();
+        }
+        if dbg {
+            crate::ipc::log("info", format!("zsdbg serve_ms={:.2} wait={:.2} parse={:.2} ms={:.2} work={:.2} y={:.2} flags={} seq={}", dbg_t0.elapsed().as_secs_f64()*1e3, dbg_wait*1e3, dbg_parse*1e3, dbg_ms*1e3, dbg_work*1e3, dbg_y*1e3, dbg_flags, seq));
         }
         Ok(())
     }

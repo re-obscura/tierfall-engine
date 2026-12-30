@@ -32,6 +32,7 @@ layout(push_constant) uniform P {
     float scale;
     float share;
     float cap;
+    U32 zsm;
 } p;
 
 shared float pr[256];
@@ -99,7 +100,11 @@ void main() {
         }
         barrier();
     }
-    for (uint i = t; i < p.h; i += 256u) p.mail.v[mb + 128u + i] = floatBitsToUint(p.m.v[tk * p.h + i]);
+    for (uint i = t; i < p.h; i += 256u) {
+        uint mv = floatBitsToUint(p.m.v[tk * p.h + i]);
+        p.mail.v[mb + 128u + i] = mv;
+        p.zsm.v[tk * p.h + i] = mv;
+    }
     if (t == 0u) {
         float s = 0.0;
         for (uint k = 0u; k < p.nu; k++) s += selw[k];
