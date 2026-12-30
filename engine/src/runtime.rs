@@ -273,6 +273,15 @@ fn env_dmax() -> Option<usize> {
     *V.get_or_init(|| std::env::var("LMX_DMAX").ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v.clamp(1, 7)))
 }
 
+/// Greedy verify can read argmax tokens from the GPU instead of copying full
+/// logits. Default on; "0"/"false"/"off" restores the old verify+sample path.
+fn env_verify_argmax() -> bool {
+    match std::env::var("LMX_VERIFY_ARGMAX").ok().as_deref() {
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"),
+        None => true,
+    }
+}
+
 fn envf(name: &str, dflt: f32, lo: f32, hi: f32) -> f32 {
     std::env::var(name).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(dflt).clamp(lo, hi)
 }
@@ -623,41 +632,60 @@ impl GpuState {
             self.model.prots = (0..8).map(|t| (if t < k && self.fit.chance(sure[t]) >= 0.92 { easy } else { plain } as u32) << (4 * t)).sum();
         }
         let tv = Instant::now();
-        let r = self.model.verify(s, &toks);
-        self.model.prots = self.model.prots_all(plain);
-        let lg = match r {
-            Ok(v) => v,
-            Err(e) => {
-                if e != crate::gmodel::LATE {
-                    self.live = None;
+        // In the greedy path with no bans, the verify only needs the argmax of
+        // each row: dmax.comp on the GPU returns k+1 u32 instead of copying
+        // (k+1)*vocab floats to the CPU. LMX_VERIFY_ARGMAX=0 keeps the old path.
+        let (acc, next) = if greedy && bans.is_empty() && env_verify_argmax() {
+            let r = self.model.forward_verify_argmax(s, &toks);
+            self.model.prots = self.model.prots_all(plain);
+            let t = match r {
+                Ok(v) => v,
+                Err(e) => {
+                    if e != crate::gmodel::LATE {
+                        self.live = None;
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
-        };
-        let mut acc = 0;
-        let next = loop {
-            let row = lg.row(acc);
-            if acc == k {
-                break draw_but(row, bans, params.temp, params.top_k, params.top_p, rng);
-            }
-            if greedy {
-                let t = draw_but(row, bans, params.temp, params.top_k, params.top_p, rng);
-                if t == d[acc] {
-                    acc += 1;
-                    continue;
+            };
+            greedy_accept(&t, &d, k)
+        } else {
+            let r = self.model.verify(s, &toks);
+            self.model.prots = self.model.prots_all(plain);
+            let lg = match r {
+                Ok(v) => v,
+                Err(e) => {
+                    if e != crate::gmodel::LATE {
+                        self.live = None;
+                    }
+                    return Err(e);
                 }
-                break t;
-            }
-            let p = dist_but(row, bans, params.temp, params.top_k, params.top_p);
-            let ng = ng_tok[acc];
-            let we = ng_w[acc];
-            match crate::ngpool::mix_accept(&p, &qs[acc], ng, we, d[acc], rng) {
-                None => {
-                    acc += 1;
-                    continue;
+            };
+            let mut acc = 0;
+            let next = loop {
+                let row = lg.row(acc);
+                if acc == k {
+                    break draw_but(row, bans, params.temp, params.top_k, params.top_p, rng);
                 }
-                Some(t) => break t,
-            }
+                if greedy {
+                    let t = draw_but(row, bans, params.temp, params.top_k, params.top_p, rng);
+                    if t == d[acc] {
+                        acc += 1;
+                        continue;
+                    }
+                    break t;
+                }
+                let p = dist_but(row, bans, params.temp, params.top_k, params.top_p);
+                let ng = ng_tok[acc];
+                let we = ng_w[acc];
+                match crate::ngpool::mix_accept(&p, &qs[acc], ng, we, d[acc], rng) {
+                    None => {
+                        acc += 1;
+                        continue;
+                    }
+                    Some(t) => break t,
+                }
+            };
+            (acc, next)
         };
         if acc < k {
             self.model.rollback_to(s, &before, &toks, acc)?;
@@ -1021,6 +1049,17 @@ fn seen_before_win(all: &[u32], most: usize, win: usize) -> Vec<u32> {
         }
     }
     Vec::new()
+}
+
+/// Acceptance on argmax-only verify output: `t` holds the argmax of each of the
+/// k+1 verify rows and `d` holds the k drafted tokens. Counts the longest
+/// matching prefix (at most k) and takes the next token from row `acc`.
+fn greedy_accept(t: &[u32], d: &[u32], k: usize) -> (usize, u32) {
+    let mut acc = 0;
+    while acc < k && t[acc] == d[acc] {
+        acc += 1;
+    }
+    (acc, t[acc])
 }
 
 /// One exact draw from the model restricted to `bans` — what `pick` does on the
@@ -4892,5 +4931,50 @@ mod spec_tests {
         assert_eq!(dist_but(&lg, &[], 1.0, 8, 1.0), model::sample_dist(&lg, 1.0, 8, 1.0));
         // An out-of-range ban is ignored, exactly as the plain path ignores it.
         assert_eq!(dist_but(&lg, &[9999u32], 1.0, 8, 1.0), model::sample_dist(&lg, 1.0, 8, 1.0));
+    }
+
+    /// Greedy argmax acceptance must equal the old verify+argmax loop for every
+    /// prefix length, including k=0 and the final token from row `k`.
+    #[test]
+    fn greedy_accept_matches_argmax_verify() {
+        let logits_of = |toks: &[u32]| -> Vec<f32> {
+            toks.iter().flat_map(|&t| {
+                let mut row = vec![-1.0f32; 32];
+                row[t as usize] = 5.0;
+                row
+            }).collect()
+        };
+        let old = |lg: &[f32], d: &[u32], k: usize| -> (usize, u32) {
+            let mut acc = 0;
+            let next = loop {
+                let row = &lg[acc * 32..(acc + 1) * 32];
+                if acc == k {
+                    break draw_but(row, &[], 0.0, 0, 1.0, &mut 42);
+                }
+                let t = draw_but(row, &[], 0.0, 0, 1.0, &mut 42);
+                if t == d[acc] {
+                    acc += 1;
+                    continue;
+                }
+                break t;
+            };
+            (acc, next)
+        };
+        for (t, d, k) in [
+            (vec![7, 8, 9, 11], vec![7, 8, 9], 3), // full match, next from row k
+            (vec![7, 12, 9, 11], vec![7, 8, 9], 3), // partial match
+            (vec![3, 8, 9, 11], vec![7, 8, 9], 3), // mismatch at 0
+            (vec![4, 5], vec![4], 1), // full match, k=1
+            (vec![5], vec![], 0), // k=0: only the anchor row
+        ] {
+            let lg = logits_of(&t);
+            assert_eq!(greedy_accept(&t, &d, k), old(&lg, &d, k), "t={t:?} d={d:?} k={k}");
+        }
+        // dmax.comp breaks ties toward the smallest index, as does model::argmax.
+        let mut tie = vec![-1.0f32; 32];
+        tie[3] = 2.0;
+        tie[9] = 2.0;
+        assert_eq!(model::argmax(&tie), 3);
+        assert_eq!(draw_but(&tie, &[], 0.0, 0, 1.0, &mut 42), 3);
     }
 }
