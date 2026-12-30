@@ -9,6 +9,13 @@ layout(local_size_x = 256) in;
 #include "tile.glsl"
 #include "dec8r.glsl"
 
+#ifndef MAXPC
+#define MAXPC 8u
+#define MAXPC_PP 8
+#else
+#define MAXPC_PP 4
+#endif
+
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
 
 layout(push_constant) uniform P {
@@ -26,8 +33,8 @@ layout(push_constant) uniform P {
 } p;
 
 const uint DSTRIDE = 17u;
-shared float xd[8u * 8u * DSTRIDE];
-shared float red[16u * 8u * 16u];
+shared float xd[MAXPC * 8u * DSTRIDE];
+shared float red[16u * MAXPC * 16u];
 
 #define DOT8D(V, A, B) (V[0] * (A).x + V[1] * (A).y + V[2] * (A).z + V[3] * (A).w + V[4] * (B).x + V[5] * (B).y + V[6] * (B).z + V[7] * (B).w)
 
@@ -58,7 +65,7 @@ void main() {
     uint tb = gl_WorkGroupID.y * 8u;
     U32 dw = U32(uvec2(p.tab.v[tb + 4u], p.tab.v[tb + 5u]));
     uint ps = p.tab.v[tb + 6u];
-    uint pc = min(p.tab.v[tb + 7u] & 0xFFFFu, 8u);
+    uint pc = min(p.tab.v[tb + 7u] & 0xFFFFu, MAXPC);
     if (pc == 0u) return;
     uint ex = p.tab.v[tb + 7u] >> 16;
     uint bb = (p.lne + ex) * (2u * p.cols + p.rows) + 2u * p.cols;
@@ -68,10 +75,12 @@ void main() {
     float a1 = 0.0;
     float a2 = 0.0;
     float a3 = 0.0;
+#if MAXPC_PP > 4
     float a4 = 0.0;
     float a5 = 0.0;
     float a6 = 0.0;
     float a7 = 0.0;
+#endif
     if (p.cols <= 512u) {
         uint pic = nsub * 2u;
         bool live = j < nsub;
@@ -147,10 +156,18 @@ void main() {
                 DTOKX(1, a1)
                 DTOKX(2, a2)
                 DTOKX(3, a3)
+#if MAXPC_PP > 4
                 DTOKX(4, a4)
+#endif
+#if MAXPC_PP > 5
                 DTOKX(5, a5)
+#endif
+#if MAXPC_PP > 6
                 DTOKX(6, a6)
+#endif
+#if MAXPC_PP > 7
                 DTOKX(7, a7)
+#endif
             }
             barrier();
         }
@@ -170,10 +187,18 @@ void main() {
                     DTOKV(1, a1)
                     DTOKV(2, a2)
                     DTOKV(3, a3)
+#if MAXPC_PP > 4
                     DTOKV(4, a4)
+#endif
+#if MAXPC_PP > 5
                     DTOKV(5, a5)
+#endif
+#if MAXPC_PP > 6
                     DTOKV(6, a6)
+#endif
+#if MAXPC_PP > 7
                     DTOKV(7, a7)
+#endif
                 }
             }
         }
@@ -182,10 +207,18 @@ void main() {
     DRED(1, a1)
     DRED(2, a2)
     DRED(3, a3)
+#if MAXPC_PP > 4
     DRED(4, a4)
+#endif
+#if MAXPC_PP > 5
     DRED(5, a5)
+#endif
+#if MAXPC_PP > 6
     DRED(6, a6)
+#endif
+#if MAXPC_PP > 7
     DRED(7, a7)
+#endif
     barrier();
     if (j < pc && r < p.rows) {
         uint t = j;

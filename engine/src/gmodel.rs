@@ -347,6 +347,16 @@ fn expec_on() -> bool {
     *EXPEC.get_or_init(|| expec_parse(std::env::var("LMX_EXPEC").ok().as_deref()))
 }
 
+static M4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn m4_parse(v: Option<&str>) -> bool {
+    matches!(v.unwrap_or_default().to_ascii_lowercase().as_str(), "1" | "true" | "on")
+}
+
+fn m4_on() -> bool {
+    *M4.get_or_init(|| m4_parse(std::env::var("LMX_MOE_M4").ok().as_deref()))
+}
+
 pub fn expert_pipe_for(name: &'static str, kind: u32, spec_on: bool) -> &'static str {
     if name == "moen_down" && kind == 3 {
         return "moen_down_k3";
@@ -365,6 +375,8 @@ pub fn expert_pipe_for(name: &'static str, kind: u32, spec_on: bool) -> &'static
             ("moe_gu", 7) => "moe_gu_k7",
             ("moe_gu", 8) => "moe_gu_k8",
             ("moe_gu", 17) => "moe_gu_k17",
+            ("moen_down", 4) => "moen_down_k4",
+            ("moen_down", 5) => "moen_down_k5",
             ("moen_down", 6) => "moen_down_k6",
             ("moen_down", 7) => "moen_down_k7",
             ("moen_down", 8) => "moen_down_k8",
@@ -385,6 +397,29 @@ pub fn expert_pipe_for(name: &'static str, kind: u32, spec_on: bool) -> &'static
 
 pub fn expert_pipe(name: &'static str, kind: u32) -> &'static str {
     expert_pipe_for(name, kind, expec_on())
+}
+
+pub fn expert_pipe_n(name: &'static str, kind: u32, n: usize) -> &'static str {
+    if m4_on() && n <= 4 && expec_on() {
+        let m4 = match (name, kind) {
+            ("moen_gu", 4) => "moen_gu_k4_m4",
+            ("moen_gu", 5) => "moen_gu_k5_m4",
+            ("moen_gu", 6) => "moen_gu_k6_m4",
+            ("moen_gu", 7) => "moen_gu_k7_m4",
+            ("moen_gu", 8) => "moen_gu_k8_m4",
+            ("moen_gu", 17) => "moen_gu_k17_m4",
+            ("moen_down", 4) => "moen_down_k4_m4",
+            ("moen_down", 5) => "moen_down_k5_m4",
+            ("moen_down", 6) => "moen_down_k6_m4",
+            ("moen_down", 7) => "moen_down_k7_m4",
+            ("moen_down", 8) => "moen_down_k8_m4",
+            _ => "",
+        };
+        if !m4.is_empty() && gpu::SPEC.iter().any(|&(p, _)| p == m4) {
+            return m4;
+        }
+    }
+    expert_pipe(name, kind)
 }
 
 pub fn expert_grid() -> Vec<u32> {
@@ -2206,10 +2241,10 @@ impl GpuModel {
             self.g.dispatch("share1", &p, 1);
             self.g.barrier();
             let p = Push::new().addr(o.a).addr(m.a).addr(o.at(512)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(grid).u32(kg).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-            self.g.dispatch2(expert_pipe("moen_gu", kg), &p, groups(dm.ff, 8), (n * dm.nu) as u32);
+            self.g.dispatch2(expert_pipe_n("moen_gu", kg, n), &p, groups(dm.ff, 8), (n * dm.nu) as u32);
             self.g.barrier();
             let p = Push::new().addr(o.a).addr(bh.a).addr(yx.a).addr(o.at(576)).u32(dm.ff as u32).u32(dm.h as u32).addr(grid).u32(kd).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-            self.g.dispatch2(expert_pipe("moen_down", kd), &p, groups(dm.h, 16), (n * dm.nu) as u32);
+            self.g.dispatch2(expert_pipe_n("moen_down", kd, n), &p, groups(dm.h, 16), (n * dm.nu) as u32);
         }
         let alone = if both.is_some() { 0 } else { n };
         for t in 0..alone {
@@ -3214,14 +3249,14 @@ impl GpuModel {
             if !int8 {
                 let p = Push::new().addr(meta.a).addr(m.a).addr(meta.at(ho.pairs)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(self.grid).u32(kg).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
                 if n <= 8 {
-                    self.g.dispatch2(expert_pipe("moen_gu", kg), &p, groups(dm.ff, 8), items as u32);
+                    self.g.dispatch2(expert_pipe_n("moen_gu", kg, n), &p, groups(dm.ff, 8), items as u32);
                 } else {
                     self.g.dispatch2(expert_pipe("moe_gu", kg), &p, groups(dm.ff, 64), items as u32);
                 }
                 self.g.barrier();
                 let p = Push::new().addr(meta.a).addr(bh.a).addr(yexp.a).addr(meta.at(ho.pw)).u32(dm.ff as u32).u32(dm.h as u32).addr(self.grid).u32(kd).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
                 if n <= 8 {
-                    self.g.dispatch2(expert_pipe("moen_down", kd), &p, groups(dm.h, 16), items as u32);
+                    self.g.dispatch2(expert_pipe_n("moen_down", kd, n), &p, groups(dm.h, 16), items as u32);
                 } else {
                     self.g.dispatch2(expert_pipe("moe_down", kd), &p, groups(dm.h, 64), items as u32);
                 }
@@ -4862,18 +4897,21 @@ mod expec_tests {
                 assert_eq!(expert_pipe_for(name, k, true), format!("{name}_k{k}"));
             }
         }
+        for k in [4u32, 5, 6, 7, 8] {
+            assert_eq!(expert_pipe_for("moen_down", k, false), "moen_down");
+            assert_eq!(expert_pipe_for("moen_down", k, true), format!("moen_down_k{k}"));
+        }
         for k in [6u32, 7, 8] {
-            for name in ["moen_down", "moe_down"] {
-                assert_eq!(expert_pipe_for(name, k, false), name);
-                assert_eq!(expert_pipe_for(name, k, true), format!("{name}_k{k}"));
-            }
+            assert_eq!(expert_pipe_for("moe_down", k, false), "moe_down");
+            assert_eq!(expert_pipe_for("moe_down", k, true), format!("moe_down_k{k}"));
         }
         // Every specialized name must have a compiled SPIR-V pipeline.
-        assert_eq!(gpu::SPEC.len(), 18);
+        assert_eq!(gpu::SPEC.len(), 33);
         for &(name, k, want) in &[
             ("moen_gu", 4u32, "moen_gu_k4"),
             ("moe_gu", 17u32, "moe_gu_k17"),
-            ("moen_down", 6u32, "moen_down_k6"),
+            ("moen_down", 4u32, "moen_down_k4"),
+            ("moen_down", 5u32, "moen_down_k5"),
             ("moe_down", 8u32, "moe_down_k8"),
         ] {
             assert_eq!(expert_pipe_for(name, k, true), want);
@@ -4884,7 +4922,6 @@ mod expec_tests {
             ("moen_gu", 9, "moen_gu"),
             ("moen_gu", 15, "iq1_moen_gu"),
             ("moen_down", 3, "moen_down_k3"),
-            ("moen_down", 4, "moen_down"),
             ("moen_down", 17, "iq1_moen_down"),
             ("moe_down", 3, "moe_down"),
             ("moe_down", 15, "iq1_moe_down"),
@@ -4907,6 +4944,37 @@ mod expec_tests {
         assert!(!expec_parse(Some("0")));
         assert!(!expec_parse(Some("false")));
         assert!(!expec_parse(Some("OFF")));
+    }
+
+    #[test]
+    fn lmx_moe_m4_switch_parsing() {
+        assert!(!m4_parse(None));
+        assert!(m4_parse(Some("1")));
+        assert!(m4_parse(Some("true")));
+        assert!(m4_parse(Some("ON")));
+        assert!(!m4_parse(Some("0")));
+        assert!(!m4_parse(Some("false")));
+        assert!(!m4_parse(Some("off")));
+    }
+
+    #[test]
+    fn expert_pipe_n_uses_m4_only_when_enabled_and_n_le_4() {
+        for k in [4u32, 5, 6, 7, 8, 17] {
+            if k != 17 {
+                assert!(gpu::SPEC.iter().any(|&(p, _)| p == format!("moen_down_k{k}_m4")));
+            }
+            assert!(gpu::SPEC.iter().any(|&(p, _)| p == format!("moen_gu_k{k}_m4")));
+            let base_gu = expert_pipe("moen_gu", k);
+            let base_down = expert_pipe("moen_down", k);
+            let want_gu = if m4_on() && expec_on() { format!("{base_gu}_m4") } else { base_gu.to_string() };
+            let want_down = if m4_on() && expec_on() && k != 17 { format!("moen_down_k{k}_m4") } else { base_down.to_string() };
+            assert_eq!(expert_pipe_n("moen_gu", k, 4), want_gu);
+            assert_eq!(expert_pipe_n("moen_gu", k, 8), base_gu);
+            assert_eq!(expert_pipe_n("moen_down", k, 3), want_down);
+            assert_eq!(expert_pipe_n("moen_down", k, 8), base_down);
+        }
+        assert_eq!(expert_pipe_n("moe_gu", 8, 3), expert_pipe("moe_gu", 8));
+        assert_eq!(expert_pipe_n("moen_gu", 3, 3), expert_pipe("moen_gu", 3));
     }
 }
 
