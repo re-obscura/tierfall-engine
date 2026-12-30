@@ -17,6 +17,14 @@ use crate::os::MappedFile;
 use std::collections::HashMap;
 use std::path::Path;
 
+fn env_flag_enabled(v: Option<&str>) -> bool {
+    matches!(v.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("1" | "true" | "yes" | "on"))
+}
+
+fn ple_prefetch_enabled() -> bool {
+    env_flag_enabled(std::env::var("LMX_PLE_PREFETCH").ok().as_deref())
+}
+
 #[derive(Clone, Copy)]
 pub struct W {
     ptr: *const u8,
@@ -184,6 +192,7 @@ impl Model {
         }
         let plain = arch != "qwen4exp";
         let mut maps = Vec::new();
+        let mut ple_shards = Vec::new();
         let mut t = HashMap::new();
         for s in &gm.shards {
             let map = MappedFile::open(&s.path)?;
@@ -199,6 +208,7 @@ impl Model {
                 let ptr = unsafe { map.bytes().as_ptr().add(start) };
                 t.insert(ti.name.clone(), W { ptr, ty: ti.ggml_type, cols, rows, row_bytes, grp: 0, gstride: 0 });
             }
+            ple_shards.push(s.tensors.iter().any(|ti| ti.name == "per_layer_token_embd.weight"));
             maps.push(map);
         }
         for name in ["per_layer_token_embd.weight", "token_embd.weight"] {
@@ -226,6 +236,16 @@ impl Model {
                         t.remove(nm);
                     }
                 }
+            }
+        }
+        // Dense tensors have been read once (plain fusion above); mark all mapped
+        // shards for random access so expert/PLE row lookups do not trigger readahead.
+        #[cfg(not(windows))]
+        for (m, is_ple) in maps.iter().zip(ple_shards.iter()) {
+            let b = m.bytes();
+            let _ = crate::os::madvise_random(b.as_ptr(), b.len());
+            if *is_ple {
+                let _ = m.fadvise_random();
             }
         }
         let a = arch.as_str();
@@ -383,6 +403,12 @@ impl Model {
             self.t.insert(ti.name.clone(), W { ptr, ty: ti.ggml_type, cols, rows, row_bytes, grp: 0, gstride: 0 });
             added += 1;
         }
+        #[cfg(not(windows))]
+        {
+            let b = map.bytes();
+            let _ = crate::os::madvise_random(b.as_ptr(), b.len());
+            let _ = map.fadvise_random();
+        }
         self._maps.push(map);
         Ok(added)
     }
@@ -467,7 +493,7 @@ impl Model {
                 ((xv % c.ple_mod[g]) + c.ple_off[g]) as usize
             })
             .collect();
-        if !cfg!(windows) {
+        if !cfg!(windows) && ple_prefetch_enabled() {
             let parts: Vec<&[u8]> = rows.iter().map(|&r| table.row(r)).collect();
             crate::os::prefetch(&parts);
         }
@@ -1539,7 +1565,21 @@ pub fn draw(dist: &[(u32, f32)], rng: &mut u64) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::top_k_scores;
+    use super::{env_flag_enabled, ple_prefetch_enabled, top_k_scores};
+
+    #[test]
+    fn ple_prefetch_env_defaults_off() {
+        assert_eq!(env_flag_enabled(None), false);
+        assert_eq!(env_flag_enabled(Some("")), false);
+        assert_eq!(env_flag_enabled(Some("0")), false);
+        assert_eq!(env_flag_enabled(Some("off")), false);
+        for v in ["1", "true", "TRUE", " yes ", "On"] {
+            assert_eq!(env_flag_enabled(Some(v)), true, "{v}");
+        }
+        if std::env::var_os("LMX_PLE_PREFETCH").is_none() {
+            assert_eq!(ple_prefetch_enabled(), false);
+        }
+    }
 
     #[test]
     fn top_k_matches_full_sort() {

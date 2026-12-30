@@ -31,7 +31,17 @@ const MAP_PRIVATE: c_int = 2;
 const MADV_RANDOM: c_int = 1;
 const MADV_WILLNEED: c_int = 3;
 const MADV_DONTNEED: c_int = 4;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+const MADV_PAGEOUT: c_int = 21;
+#[cfg(target_os = "linux")]
+const POSIX_FADV_RANDOM: c_int = 1;
 const RTLD_NOW: c_int = 2;
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn posix_fadvise(fd: c_int, offset: c_long, len: c_long, advice: c_int) -> c_int;
+}
 #[cfg(target_os = "macos")]
 const SC_PAGESIZE: c_int = 29;
 #[cfg(not(target_os = "macos"))]
@@ -64,6 +74,10 @@ impl MappedFile {
     pub fn bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.base, self.len) }
     }
+
+    pub fn fadvise_random(&self) -> std::io::Result<()> {
+        posix_fadvise_random(&self._file)
+    }
 }
 
 impl Drop for MappedFile {
@@ -87,6 +101,62 @@ pub fn wait_for_process_exit(pid: u32) -> bool {
     true
 }
 
+fn aligned_range(ptr: *const u8, len: usize) -> Option<(*mut c_void, usize)> {
+    if ptr.is_null() || len == 0 {
+        return None;
+    }
+    let pg = page();
+    let addr = ptr as usize;
+    let start = addr & !(pg - 1);
+    let end = addr.saturating_add(len);
+    (end > start).then_some((start as *mut c_void, end - start))
+}
+
+fn madvise_range(ptr: *const u8, len: usize, advice: c_int) -> std::io::Result<()> {
+    let Some((addr, n)) = aligned_range(ptr, len) else { return Ok(()) };
+    if unsafe { madvise(addr, n, advice) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+pub fn madvise_random(ptr: *const u8, len: usize) -> std::io::Result<()> {
+    madvise_range(ptr, len, MADV_RANDOM)
+}
+
+#[allow(dead_code)]
+pub fn madvise_dontneed(ptr: *const u8, len: usize) -> std::io::Result<()> {
+    madvise_range(ptr, len, MADV_DONTNEED)
+}
+
+#[allow(dead_code)]
+pub fn madvise_pageout(ptr: *const u8, len: usize) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        madvise_range(ptr, len, MADV_PAGEOUT)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ptr, len);
+        Ok(())
+    }
+}
+
+pub fn posix_fadvise_random(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_RANDOM) };
+        (rc == 0).then_some(()).ok_or_else(|| std::io::Error::from_raw_os_error(rc))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        Ok(())
+    }
+}
+
 pub fn prefetch(parts: &[&[u8]]) {
     let pg = page();
     for p in parts.iter().filter(|p| !p.is_empty()) {
@@ -108,11 +178,8 @@ pub fn release(parts: &[&[u8]]) {
 }
 
 pub fn random_access(parts: &[&[u8]]) {
-    let pg = page();
     for p in parts.iter().filter(|p| !p.is_empty()) {
-        let start = p.as_ptr() as usize & !(pg - 1);
-        let end = p.as_ptr() as usize + p.len();
-        unsafe { madvise(start as *mut c_void, end - start, MADV_RANDOM) };
+        let _ = madvise_random(p.as_ptr(), p.len());
     }
 }
 
@@ -623,4 +690,28 @@ pub fn lock_file(path: &std::path::Path) -> Option<std::fs::File> {
     use std::os::fd::AsRawFd;
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok()?;
     (unsafe { flock(f.as_raw_fd(), 6) } == 0).then_some(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{aligned_range, madvise_pageout, madvise_random, page};
+
+    #[test]
+    fn aligned_range_rounds_start_down() {
+        let buf = [0u8; 8192];
+        let pg = page();
+        let p = unsafe { buf.as_ptr().add(17) };
+        let (addr, len) = aligned_range(p, 100).unwrap();
+        assert_eq!(addr as usize, p as usize & !(pg - 1));
+        assert_eq!(addr as usize + len, p as usize + 100);
+        assert!(aligned_range(std::ptr::null(), 100).is_none());
+        assert!(aligned_range(buf.as_ptr(), 0).is_none());
+    }
+
+    #[test]
+    fn madvise_helpers_do_not_panic() {
+        let buf = [0u8; 8192];
+        let _ = madvise_random(buf.as_ptr(), buf.len());
+        let _ = madvise_pageout(buf.as_ptr(), buf.len());
+    }
 }
