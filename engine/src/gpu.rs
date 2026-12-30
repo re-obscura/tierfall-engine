@@ -307,6 +307,8 @@ impl Gpu {
             ("kv_dedup_index", KV_DEDUP_INDEX),
             ("kv_dedup_map", KV_DEDUP_INDEX),
             ("kv_dedup_copy", KV_DEDUP_COPY),
+            ("kvc_lookup", KVC_LOOKUP),
+            ("kvc_copy", KVC_COPY),
             ("attn_comb", ATTN_COMB),
             ("idx_prep", IDX_PREP),
             ("idx_pool", IDX_POOL),

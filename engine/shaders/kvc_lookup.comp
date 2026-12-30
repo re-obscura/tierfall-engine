@@ -1,0 +1,171 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+// Persistent 4-way set-associative KV block cache lookup / claim / overflow resolve.
+// Launched three times per host_attn sub-chunk (push constant phase 0/1/2) with
+// dispatch barriers between phases. See host_attn in gmodel.rs.
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    U32 sel;
+    U32 meta;    // u32[4*P]: tag[P], ver[P], lru[P], pin[P]
+    U32 blkver;  // u32[nattn * nblk]
+    U32 tasks;   // u32[4*S] (slot, block) pairs
+    U32 cnt;     // u32[3]: tasks count, overflow next, hits
+    U32 remap;   // u32[sub * (nsel + 1)]
+    uint slots;
+    uint nsel;
+    uint tlen;
+    uint nblk;
+    uint lidx;
+    uint P;      // cache slots (power of two, multiple of 4)
+    uint S;      // scratch/overflow slots = ZT * (NSEL + 1)
+    uint pin;    // unique id of this lookup call
+    uint step;   // forward-batch timestamp for LRU
+    uint phase;
+} p;
+
+const uint BUSY_TAG = 0xFFFFFFFFu;
+const uint PENDING = 0xFFFFFFFFu;
+const uint ZT = 8u;
+
+uint set_base(uint gid) {
+    uint h = gid * 2654435761u;
+    h ^= h >> 16u;
+    return (h & (p.P / 4u - 1u)) * 4u;
+}
+
+void add_task(uint slot, uint b) {
+    uint ti = atomicAdd(p.cnt.v[0], 1u);
+    p.tasks.v[2u * ti] = slot;
+    p.tasks.v[2u * ti + 1u] = b;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.slots) return;
+    uint stride = p.nsel + 1u;
+    uint tk = idx / stride;
+    uint jj = idx - tk * stride;
+
+    if (jj == p.nsel) {
+        // Current partial block of token tk always lives in the scratch region.
+        if (p.phase == 0u) {
+            uint pos = p.tlen - 1u + tk;
+            uint b = pos >> 2;
+            uint b0 = (p.tlen - 1u) >> 2;
+            uint slot = p.P + (b - b0);
+            p.remap.v[idx] = slot;
+            bool new_block = (tk == 0u) ? true : (((pos - 1u) >> 2) != b);
+            if (new_block) add_task(slot, b);
+        }
+        return;
+    }
+
+    uint b = p.sel.v[tk * p.nsel + jj];
+    uint gid = p.lidx * p.nblk + b;
+    uint gen = p.blkver.v[gid];
+    uint base = set_base(gid);
+    uint mt = base;
+    uint mv = p.P + base;
+    uint ml = 2u * p.P + base;
+    uint mp = 3u * p.P + base;
+
+    if (p.phase == 0u) {
+        for (uint w = 0u; w < 4u; w++) {
+            uint tag = p.meta.v[mt + w];
+            if (tag == gid + 1u && p.meta.v[mv + w] == gen) {
+                p.remap.v[idx] = base + w;
+                p.meta.v[ml + w] = p.step;
+                p.meta.v[mp + w] = p.pin;
+                return;
+            }
+        }
+        p.remap.v[idx] = PENDING;
+        return;
+    }
+
+    if (p.phase == 1u) {
+        if (p.remap.v[idx] != PENDING) return;
+        // Another request in this very call may already own the gid.
+        bool claim_in_flight = false;
+        for (uint w = 0u; w < 4u; w++) {
+            uint tag = atomicOr(p.meta.v[mt + w], 0u);
+            uint wp = atomicOr(p.meta.v[mp + w], 0u);
+            if (wp == p.pin) {
+                if (tag == gid + 1u) {
+                    p.remap.v[idx] = base + w;
+                    return;
+                }
+                if (tag == BUSY_TAG) claim_in_flight = true;
+            }
+        }
+        // Let phase 2 resolve instead of racing a second claim for the same gid/set.
+        if (claim_in_flight) return;
+        for (uint attempt = 0u; attempt < 4u; attempt++) {
+            uint best = 4u;
+            uint best_rank = 3u;
+            uint best_lru = 0xFFFFFFFFu;
+            for (uint w = 0u; w < 4u; w++) {
+                uint tag = atomicOr(p.meta.v[mt + w], 0u);
+                if (tag == BUSY_TAG) continue;
+                uint wp = atomicOr(p.meta.v[mp + w], 0u);
+                if (wp == p.pin) continue;
+                uint rank;
+                if (tag == 0u) {
+                    rank = 0u;
+                } else if ((tag - 1u) / p.nblk == p.lidx) {
+                    rank = 1u;
+                } else {
+                    rank = 2u;
+                }
+                uint lr = p.meta.v[ml + w];
+                bool better = rank < best_rank;
+                if (rank == best_rank && rank != 0u && lr < best_lru) better = true;
+                if (better) {
+                    best = w;
+                    best_rank = rank;
+                    best_lru = lr;
+                }
+            }
+            if (best == 4u) break;
+            uint old = p.meta.v[mt + best];
+            if (old == BUSY_TAG) continue;
+            if (atomicCompSwap(p.meta.v[mt + best], old, BUSY_TAG) != old) continue;
+            // Never steal a way claimed earlier in this same call.
+            if (atomicOr(p.meta.v[mp + best], 0u) == p.pin) {
+                atomicExchange(p.meta.v[mt + best], old);
+                continue;
+            }
+            atomicExchange(p.meta.v[mp + best], p.pin);
+            p.meta.v[mv + best] = gen;
+            p.meta.v[ml + best] = p.step;
+            memoryBarrierBuffer();
+            atomicExchange(p.meta.v[mt + best], gid + 1u);
+            uint slot = base + best;
+            p.remap.v[idx] = slot;
+            add_task(slot, b);
+            return;
+        }
+        return;
+    }
+
+    // phase 2: resolve remaining PENDING requests.
+    if (p.remap.v[idx] != PENDING) return;
+    for (uint w = 0u; w < 4u; w++) {
+        uint tag = p.meta.v[mt + w];
+        uint ver = p.meta.v[mv + w];
+        if (tag == gid + 1u && ver == gen) {
+            p.remap.v[idx] = base + w;
+            p.meta.v[ml + w] = p.step;
+            p.meta.v[mp + w] = p.pin;
+            return;
+        }
+    }
+    uint slot = p.P + ZT + atomicAdd(p.cnt.v[1], 1u);
+    p.remap.v[idx] = slot;
+    add_task(slot, b);
+}

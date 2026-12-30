@@ -13,10 +13,14 @@ layout(push_constant) uniform P {
     F32 w;
     F32 brope;
     U32 kblk;
+    U32 blkver;
     uint b0;
     uint hd;
     uint rope_dims;
     float eps;
+    uint ver_on;
+    uint lidx;
+    uint nblk;
 } p;
 
 shared float buf[256];
@@ -25,6 +29,10 @@ shared float red[64];
 void main() {
     uint k = gl_WorkGroupID.x;
     uint t = gl_LocalInvocationID.x;
+    // Invalidate the persistent KV block cache entry for this block/layer.
+    if (p.ver_on != 0u && t == 0u) {
+        atomicAdd(p.blkver.v[p.lidx * p.nblk + (p.b0 + k)], 1u);
+    }
     uint base = k * p.hd;
     float ss = 0.0;
     for (uint i = t; i < p.hd; i += 64) {

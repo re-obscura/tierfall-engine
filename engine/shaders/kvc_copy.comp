@@ -1,0 +1,47 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+#include "kvpage.glsl"
+
+layout(push_constant) uniform P {
+    U32 kc;
+    U32 vc;
+    U32 kg;
+    U32 vg;
+    U32 tasks; // u32[4*S] (slot, block) pairs
+    U32 cnt;   // u32[3]: tasks count, overflow next, hits
+    uint pt;
+    uint n_kv;
+    uint hw;
+} p;
+
+// Same capacity as the task ring: 2 * KV_DEDUP_SLOTS = 2 * 8 * (512 + 1).
+const uint MAX_TASKS = 8208u;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint n = min(p.cnt.v[0], MAX_TASKS);
+    uint rw = p.n_kv * p.hw;
+    uint total = 4u * rw;
+    for (uint t = gl_WorkGroupID.x; t < n; t += gl_NumWorkGroups.x) {
+        uint slot = p.tasks.v[2u * t];
+        uint b = p.tasks.v[2u * t + 1u];
+        // kv_pt is a multiple of 4, so all 4 rows of block b share one page
+        // for K and one for V; hoist the page-table lookup out of the copy.
+        uint kpos = b * 4u;
+        KVP sk = kv_page(p.kc, kpos, p.pt);
+        KVP sv = kv_page(p.vc, kpos, p.pt);
+        uint src0 = (kpos % p.pt) * rw;
+        uint dst0 = slot * total;
+        for (uint ix = tid; ix < total; ix += 256u) {
+            p.kg.v[dst0 + ix] = sk.v[src0 + ix];
+            p.vg.v[dst0 + ix] = sv.v[src0 + ix];
+        }
+    }
+}
