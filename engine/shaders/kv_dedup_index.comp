@@ -16,12 +16,16 @@ layout(push_constant) uniform P {
     uint nsel;
     uint tlen;
     uint epoch;
+    uint phase;
 } p;
 
 // entries[b] = (epoch << SLOT_BITS) | slot, where slot is the request index of
-// the thread that first claimed block b in this call. No slots are wasted.
+// the winning thread for block b in this call. No slots are wasted.
+// Pass 0 (phase 0): one atomicMax per request; the largest request index wins.
+// Pass 1 (phase 1): plain load after a dispatch barrier; write remap and uniq.
 const uint SLOT_BITS = 13u;
 const uint SLOT_MASK = (1u << SLOT_BITS) - 1u;
+const uint INVALID = 0xFFFFFFFFu;
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
@@ -36,21 +40,11 @@ void main() {
         uint pos = p.tlen - 1u + tk;
         b = pos >> 2;
     }
-    uint ep = p.epoch;
-    uint want = (ep << SLOT_BITS) | idx;
-    uint slot = idx;
-    for (;;) {
-        uint cur = atomicOr(p.entries.v[b], 0u);
-        if ((cur >> SLOT_BITS) == ep) {
-            slot = cur & SLOT_MASK;
-            break;
-        }
-        uint prev = atomicCompSwap(p.entries.v[b], cur, want);
-        if (prev == cur) {
-            slot = idx;
-            p.uniq.v[idx] = b;
-            break;
-        }
+    if (p.phase == 0u) {
+        atomicMax(p.entries.v[b], (p.epoch << SLOT_BITS) | idx);
+    } else {
+        uint slot = p.entries.v[b] & SLOT_MASK;
+        p.remap.v[idx] = slot;
+        p.uniq.v[idx] = (slot == idx) ? b : INVALID;
     }
-    p.remap.v[idx] = slot;
 }

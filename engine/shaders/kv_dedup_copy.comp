@@ -30,16 +30,20 @@ void main() {
     for (uint s = gl_WorkGroupID.x; s < p.nslots; s += gl_NumWorkGroups.x) {
         uint b = p.uniq.v[s];
         if (b != INVALID) {
-            for (uint ix = tid; ix < total; ix += 256u) {
-                uint r = ix / rw;
-                uint w = ix - r * rw;
-                uint kpos = b * 4u + r;
-                uint src = (kpos % p.pt) * rw + w;
-                uint dst = s * total + ix;
-                KVP sk = kv_page(p.kc, kpos, p.pt);
-                KVP sv = kv_page(p.vc, kpos, p.pt);
-                p.kg.v[dst] = sk.v[src];
-                p.vg.v[dst] = sv.v[src];
+            // kv_pt is a multiple of 4, so all 4 rows of block b share one page
+            // for K and one for V; hoist the page-table lookup out of the copy.
+            uint kpos = b * 4u;
+            KVP sk = kv_page(p.kc, kpos, p.pt);
+            KVP sv = kv_page(p.vc, kpos, p.pt);
+            uint src0 = (kpos % p.pt) * rw;
+            uint dst0 = s * total;
+            for (uint r = 0u; r < 4u; r++) {
+                uint srcr = src0 + r * rw;
+                uint dstr = dst0 + r * rw;
+                for (uint w = tid; w < rw; w += 256u) {
+                    p.kg.v[dstr + w] = sk.v[srcr + w];
+                    p.vg.v[dstr + w] = sv.v[srcr + w];
+                }
             }
         }
     }

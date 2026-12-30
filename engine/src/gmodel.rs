@@ -1972,20 +1972,26 @@ impl GpuModel {
                 if ep == 0 || ep > KV_DEDUP_EPOCH_MAX {
                     let nblk = self.idx_nblk;
                     self.g.fill_zero(entries.b, (nblk * 4) as u64);
+                    self.g.barrier();
                     ep = 1;
                 }
                 self.kv_epoch = ep;
-                self.g.fill_u32(uniq.b, (slots * 4) as u64, u32::MAX);
-                self.g.barrier();
+                // Pass 0: one atomicMax per request (winner = max request idx per block).
                 let ip = Push::new()
                     .addr(sel_a).addr(entries.a).addr(uniq.a).addr(remap.a)
-                    .u32(slots as u32).u32(NSEL as u32).u32(tlen).u32(ep);
+                    .u32(slots as u32).u32(NSEL as u32).u32(tlen).u32(ep).u32(0);
                 self.g.dispatch("kv_dedup_index", &ip, groups(slots, 256));
+                self.g.barrier();
+                // Pass 1: plain load, write remap and uniq (INVALID for losers); no fills needed.
+                let ip = Push::new()
+                    .addr(sel_a).addr(entries.a).addr(uniq.a).addr(remap.a)
+                    .u32(slots as u32).u32(NSEL as u32).u32(tlen).u32(ep).u32(1);
+                self.g.dispatch("kv_dedup_map", &ip, groups(slots, 256));
                 self.g.barrier();
                 let cp = Push::new()
                     .addr(kc).addr(vc).addr(kg.a).addr(vg.a).addr(uniq.a)
                     .u32(slots as u32).u32(self.kv_pt as u32).u32(dm.nkv as u32).u32(hw);
-                self.g.dispatch("kv_dedup_copy", &cp, (slots as u32).min(128));
+                self.g.dispatch("kv_dedup_copy", &cp, (slots as u32).min(512));
                 self.g.barrier();
             } else {
                 let gp = Push::new()
@@ -3852,24 +3858,33 @@ mod kv_dedup_tests {
         let mut entries: HashMap<u32, u32> = HashMap::new();
         let mut uniq = vec![u32::MAX; KV_DEDUP_SLOTS];
         let mut remap = vec![0u32; KV_DEDUP_SLOTS];
-        let mut winners = 0usize;
         let mut block_of = vec![0u32; slots];
         for tk in 0..sub {
             for j in 0..=NSEL {
                 let idx = tk * (NSEL + 1) + j;
-                let b = if j < NSEL { sels[tk][j] } else { ((pos0 + tk) >> 2) as u32 };
-                block_of[idx] = b;
-                let cur = *entries.get(&b).unwrap_or(&0);
-                let slot = if (cur >> 13) == epoch {
-                    cur & 0x1fff
-                } else {
-                    entries.insert(b, (epoch << 13) | idx as u32);
-                    uniq[idx] = b;
-                    winners += 1;
-                    idx as u32
-                };
-                remap[idx] = slot;
+                block_of[idx] = if j < NSEL { sels[tk][j] } else { ((pos0 + tk) >> 2) as u32 };
             }
+        }
+        // Pass 0: atomicMax per request; later (larger) request idx wins each block.
+        for idx in 0..slots {
+            let b = block_of[idx];
+            let want = (epoch << 13) | idx as u32;
+            let e = entries.entry(b).or_insert(0);
+            *e = (*e).max(want);
+        }
+        // Pass 1: plain load after barrier; write remap and uniq for every idx.
+        let mut winners = 0usize;
+        for idx in 0..slots {
+            let b = block_of[idx];
+            let slot = (entries[&b] & 0x1fff) as usize;
+            assert_eq!((entries[&b] >> 13), epoch);
+            remap[idx] = slot as u32;
+            uniq[idx] = if slot == idx {
+                winners += 1;
+                b
+            } else {
+                u32::MAX
+            };
         }
         assert!(winners <= slots);
         assert_eq!(uniq.iter().filter(|&&v| v != u32::MAX).count(), winners);
