@@ -177,7 +177,7 @@ mod tests {
                     continue;
                 }
                 assert!((got - want).abs() <= (want.abs() * 1e-6 + 1e-6), "ty={ty} seed={seed} bi={bi} l={l}: got {got} want {want}");
-                assert!(q[l] >= -127 && q[l] <= 127, "q out of int8 range: {}", q[l]);
+                assert!(q[l] >= -127, "q out of int8 range: {}", q[l]);
             }
         }
         // GLSL scale/word index formulas must match the plain dequant layout.
@@ -213,15 +213,15 @@ mod tests {
 
     #[test]
     fn q5k_unpack_matches_dequant() {
-        for seed in 1..64 {
-            check(13, seed * 0x9e37_79b9_7f4a_7c15);
+        for seed in 1u64..64 {
+            check(13, seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         }
     }
 
     #[test]
     fn iq4xs_unpack_matches_dequant() {
-        for seed in 1..64 {
-            check(23, seed * 0xbf58_476d_1ce4_e5b9);
+        for seed in 1u64..64 {
+            check(23, seed.wrapping_mul(0xbf58_476d_1ce4_e5b9));
         }
     }
 }

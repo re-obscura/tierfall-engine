@@ -4,18 +4,38 @@ use crate::ipc;
 use crate::json::Json;
 use crate::model;
 use crate::tokenizer::{self, ChatMessage, Effort, StreamDecoder};
-use crate::tools;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+
+const STYLE: &str = "When you write code in a reply, or a whole file such as a web page, put it in a fenced code block with its language after the opening fence, for example ```html. Write everything else as normal text, with headings, lists or tables where they help.";
+const DIRECT: &str = "Thinking is off. Begin with the answer itself. Never write down your reasoning, plans, notes to yourself or remarks about what the user is asking.";
+const PLAIN: &str = "Tools are turned off in this request, so you cannot create or save files, run commands or browse the web. If the user asks for that, give them the full result directly here.";
+
+fn positional(name: &str, i: usize) -> Option<&'static str> {
+    let order: &[&str] = match name {
+        "read" => &["path", "offset", "limit"],
+        "write" => &["path", "content"],
+        "edit" => &["path", "old", "new", "all"],
+        "find" => &["name", "text", "path"],
+        "shell" => &["command", "dir", "background", "task"],
+        "browser" => &["action", "query", "url", "ref", "text", "path", "index"],
+        "ask" => &["question"],
+        "video" => &["action", "path"],
+        _ => &[],
+    };
+    order.get(i).copied()
+}
 
 pub struct Engine {
     pub model: Option<Arc<model::Model>>,
     pub gpu: std::sync::Mutex<Option<GpuState>>,
     pub tok: tokenizer::Tokenizer,
     usage_path: PathBuf,
+    #[allow(dead_code)]
     pub turbo: bool,
+    #[allow(dead_code)]
     pub slow: Option<String>,
 }
 
@@ -338,18 +358,6 @@ fn envi(name: &str, dflt: usize, hi: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(dflt).min(hi)
 }
 
-fn mix(h: u64, v: u64) -> u64 {
-    (h ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)
-}
-
-fn sum_of(b: &[u8]) -> u64 {
-    b.chunks(8).fold(b.len() as u64, |h, c| {
-        let mut w = [0u8; 8];
-        w[..c.len()].copy_from_slice(c);
-        mix(h, u64::from_le_bytes(w))
-    })
-}
-
 pub struct GpuState {
     fit: Fit,
     pool: crate::ngpool::NgramPool,
@@ -449,38 +457,6 @@ impl GpuState {
         self.model.snapshot_base()?;
         self.base = self.live.clone();
         Ok(())
-    }
-
-    fn start_file(&self, dir: &Path, ids: &[u32]) -> (PathBuf, u64) {
-        let key = ids.iter().map(|&t| t as u64).chain(self.model.shape(ids.len())).fold(1, mix);
-        (dir.with_file_name(format!("start-{key:016x}.bin")), key)
-    }
-
-    fn open_start(&mut self, file: &Path, key: u64, ids: &[u32]) -> Result<(), String> {
-        let b = std::fs::read(file).map_err(|e| e.to_string())?;
-        let w = |i: usize| b.get(8 * i..8 * i + 8).map(|x| u64::from_le_bytes(x.try_into().unwrap())).unwrap_or(0);
-        if b.len() < 16 || w(0) != key || w(1) != sum_of(&b[16..]) {
-            return Err("the saved start is damaged".into());
-        }
-        self.live = None;
-        self.snap = None;
-        self.base = None;
-        let s = self.model.unpack(&b[16..])?;
-        self.live = Some((s, ids.to_vec()));
-        self.sync_pool();
-        self.mark_base()
-    }
-
-    fn save_start(&mut self, file: &Path, key: u64) -> Result<(), String> {
-        let s = self.base.as_ref().ok_or("nothing to save")?.0.clone();
-        let data = self.model.pack(&s)?;
-        let mut b = Vec::with_capacity(data.len() + 16);
-        b.extend_from_slice(&key.to_le_bytes());
-        b.extend_from_slice(&sum_of(&data).to_le_bytes());
-        b.extend_from_slice(&data);
-        let tmp = file.with_extension("tmp");
-        std::fs::write(&tmp, &b).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, file).map_err(|e| e.to_string())
     }
 
     fn again(&mut self) -> Result<(), String> {
@@ -789,10 +765,16 @@ impl GpuState {
             (acc, next)
         };
         if acc < k {
-            self.model.rollback_to(s, &before, &toks, acc)?;
+            if let Err(e) = self.model.rollback_to(s, &before, &toks, acc) {
+                self.live = None;
+                return Err(e);
+            }
         }
         c.extend_from_slice(&toks[..=acc]);
-        self.model.maintain_n(acc + 1, 3)?;
+        if let Err(e) = self.model.maintain_n(acc + 1, 3) {
+            self.live = None;
+            return Err(e);
+        }
         if pool_on {
             self.pool.observe_many(&toks[1..acc + 1]);
             for &e in &applied {
@@ -1137,7 +1119,15 @@ pub fn drafter_dir(id: &str) -> Option<PathBuf> {
         }
     }
     let rd = std::fs::read_dir(models_dir().join(id)).ok()?;
-    rd.flatten().map(|e| e.path()).find(|p| p.is_dir() && p.file_name().and_then(|n| n.to_str()).map(|n| n == "turbo").unwrap_or(false)).and_then(ok)
+    let entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    for want in ["turbo-universal", "turbo-dari", "turbo"] {
+        if let Some(p) = entries.iter().find(|p| p.file_name().and_then(|n| n.to_str()) == Some(want)) {
+            if let Some(good) = ok(p.clone()) {
+                return Some(good);
+            }
+        }
+    }
+    None
 }
 
 fn variant_at(id: &str, path: &Path) -> Option<String> {
@@ -1257,6 +1247,7 @@ fn turbo_notools() -> bool {
     *ON.get_or_init(|| std::env::var("LMX_TURBO_NOTOOLS").map(|v| v != "0").unwrap_or(false))
 }
 
+#[allow(dead_code)]
 #[derive(Clone)]
 pub struct GenParams {
     pub effort: Effort,
@@ -1276,7 +1267,6 @@ pub struct GenParams {
     pub fold: bool,
     pub plain: bool,
     pub tools: bool,
-    pub name: bool,
     pub real: bool,
     pub client_tools: Option<Arc<str>>,
 }
@@ -1284,9 +1274,9 @@ pub struct GenParams {
 impl GenParams {
     pub fn for_effort(effort: Effort, max_tokens: usize) -> GenParams {
         if effort == Effort::Off {
-            GenParams { effort, temp: 0.7, top_k: 20, top_p: 0.8, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, client_tools: None }
+            GenParams { effort, temp: 0.7, top_k: 20, top_p: 0.8, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, real: false, client_tools: None }
         } else {
-            GenParams { effort, temp: 1.0, top_k: 20, top_p: 0.95, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, client_tools: None }
+            GenParams { effort, temp: 1.0, top_k: 20, top_p: 0.95, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, real: false, client_tools: None }
         }
     }
 }
@@ -1307,20 +1297,7 @@ fn run(gpu: &mut Option<GpuState>, cpu: &model::Model, s: &mut model::Session, t
     }
 }
 
-pub enum AgentMsg {
-    Decision { call: String, allow: bool, always: bool },
-    Output { call: String, ok: bool, text: String, title: Option<String>, model: Option<String>, path: Option<String>, added: usize, removed: usize },
-    Answer { call: String, text: String },
-}
-
-impl AgentMsg {
-    fn call(&self) -> &str {
-        match self {
-            AgentMsg::Decision { call, .. } | AgentMsg::Output { call, .. } | AgentMsg::Answer { call, .. } => call,
-        }
-    }
-}
-
+#[allow(dead_code)]
 struct Turn {
     text: String,
     reasoning: String,
@@ -1427,20 +1404,6 @@ fn filled(id: &str, n: usize) -> Turn {
     Turn { text: String::new(), reasoning: String::new(), calls: Vec::new(), client: None, n: 0, cancelled: false, full: true, prompt: n, reused: n, ttft_ms: 0.0, secs: 0.0 }
 }
 
-fn context_of(engine: &Engine) -> usize {
-    engine.gpu.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|st| st.model.max_t).unwrap_or(32768)
-}
-
-fn shorter(text: String, most: usize) -> String {
-    let n = text.chars().count();
-    if n <= most {
-        return text;
-    }
-    let head: String = text.chars().take(most * 7 / 10).collect();
-    let tail: String = text.chars().skip(n - most / 5).collect();
-    format!("{head}\n[{} characters left out here because the chat is small. Read a part of it with offset and limit if you need it.]\n{tail}", n - head.chars().count() - tail.chars().count())
-}
-
 fn too_long(n: usize, limit: usize) -> String {
     format!("This chat is {n} tokens long, which is more than the context length of {limit} tokens. Compact the chat, raise the context length, or start a new chat.")
 }
@@ -1454,77 +1417,6 @@ fn about_users(tok: &tokenizer::Tokenizer, ids: &[u32]) -> bool {
     let from = ["<｜User｜>", "<|im_start|>user\n", "<|user|>", "<|turn>user\n", "<|start|>user"].iter().filter_map(|m| tail.rfind(m).map(|i| i + m.len())).max().unwrap_or(0);
     let ask = tail[from..].rsplit("</tool_result>").next().unwrap_or("").to_lowercase();
     ask.split_whitespace().filter(|w| !w.contains(['/', '\\'])).any(|w| w.contains("user")) || ask.contains("用户")
-}
-
-fn tidy_name(s: &str) -> Option<String> {
-    let edge = |c: char| c.is_whitespace() || "\"'“”„‘’`*#_-".contains(c);
-    let mut line = s.lines().map(str::trim).find(|l| !l.is_empty())?.trim_matches(edge);
-    for p in ["name:", "title:", "chat name:", "chat title:"] {
-        if line.is_char_boundary(p.len()) && line[..p.len()].eq_ignore_ascii_case(p) {
-            line = line[p.len()..].trim_matches(edge);
-        }
-    }
-    let line = line.trim_end_matches(['.', ':', ',', ';', '!']).split_whitespace().collect::<Vec<_>>();
-    let name = line.join(" ");
-    let low = name.to_lowercase();
-    let odd = name.contains(['<', '{', '`', '|']) || ["okay", "the user", "i ", "i'", "sure", "here "].iter().any(|p| low.starts_with(p));
-    (!odd && !line.is_empty() && line.len() <= 9 && name.chars().count() <= 64).then_some(name)
-}
-
-fn think_of_name(engine: &Engine, messages: &[ChatMessage], effort: Effort, tools: Option<&str>, base_len: usize, stop: Box<dyn Fn() -> bool + Send>) -> Result<Option<String>, String> {
-    const MOST: usize = 16;
-    let tok = &engine.tok;
-    let before = tokenizer::chat_prompt_full(tok, messages, effort, tools, false)?.len();
-    let mut asked = messages.to_vec();
-    asked.push(ChatMessage::new("user", tools::NAME_ASK));
-    let mut ids = tokenizer::chat_prompt_full(tok, &asked, effort, tools, true)?;
-    tokenizer::close_think(tok, &mut ids);
-    if before >= ids.len() || ids.len() + 2 * MOST > context_of(engine) {
-        return Ok(None);
-    }
-    let ends: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|return|>", "<|user|>", "<turn|>", "<｜User｜>"].iter().filter_map(|t| tok.special(t)).chain(Some(tok.eos)).collect();
-    let mut said = Vec::new();
-    let mut g = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(st) = g.as_mut() else { return Ok(None) };
-    let mut from = st.prepare(&ids)?;
-    let chunk = st.model.prefill_chunk();
-    let base = if base_len > from && base_len < before && !st.has_base(&ids[..base_len]) { base_len } else { from };
-    for (to, whole) in [(base, false), (before.max(base), true)] {
-        for ch in ids[from..to].chunks(chunk) {
-            if stop() {
-                return Ok(None);
-            }
-            st.feed(ch, false, prefill_swaps(ch.len()))?;
-        }
-        if whole {
-            st.mark()?;
-        } else if to > from {
-            st.mark_base()?;
-        }
-        from = to;
-    }
-    let mut lg = None;
-    for ch in ids[from..].chunks(chunk) {
-        lg = st.feed(ch, true, 3)?;
-    }
-    while let Some(t) = lg.as_ref().map(|l| model::argmax(l)).filter(|t| said.len() < MOST && !ends.contains(t)) {
-        said.push(t);
-        lg = st.feed(&[t], true, 3)?;
-    }
-    Ok(tidy_name(&tok.decode(&said)))
-}
-
-fn name_chat(engine: &Engine, id: &str, messages: &[ChatMessage], effort: Effort, tools: Option<&str>, base_len: usize, stop: Box<dyn Fn() -> bool + Send>) {
-    match think_of_name(engine, messages, effort, tools, base_len, stop) {
-        Ok(Some(name)) => ipc::send(&Json::obj().set("type", "title").set("id", id).set("text", name)),
-        Ok(None) => {}
-        Err(e) => ipc::log("info", format!("the chat got no name: {e}")),
-    }
-}
-
-fn stop_with(cancel: &Arc<AtomicBool>) -> Box<dyn Fn() -> bool + Send> {
-    let c = Arc::clone(cancel);
-    Box::new(move || c.load(Ordering::Relaxed))
 }
 
 fn weary(lg: &[f32], heard: &[bool]) -> Vec<f32> {
@@ -1576,10 +1468,13 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     let reused = match gpu_guard.as_mut() {
         Some(st) => {
             st.mtp_broken = false;
-            st.prepare(ids).unwrap_or_else(|e| {
-                ipc::log("error", format!("GPU session failed: {e}"));
-                0
-            })
+            match st.prepare(ids) {
+                Ok(n) => n,
+                Err(e) => {
+                    ipc::log("error", format!("GPU session failed: {e}"));
+                    return Err(format!("GPU session failed: {e}"));
+                }
+            }
         }
         None => 0,
     };
@@ -1667,7 +1562,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     // LMX_COOL=0 disables the spec->plain cooldown entirely; LMX_COOL_REST
     // changes the first cooldown length (default 8).
     let cool_on = std::env::var("LMX_COOL").map(|v| !matches!(v.as_str(), "0" | "false" | "off")).unwrap_or(true);
-    let cool_rest = envi("LMX_COOL_REST", 8, 1);
+    let cool_rest = envi("LMX_COOL_REST", 8, 96).max(1);
     let mut rest = cool_rest;
     let (mut cool_trig, mut probes, mut probe_ok) = (0u32, 0u32, 0u32);
     if let Some(st) = gpu_guard.as_mut() {
@@ -2029,86 +1924,16 @@ fn client_params(params: &mut GenParams) -> Option<Arc<str>> {
     Some(tools)
 }
 
-pub static PRIME_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn tool_base(engine: &Engine, effort: Effort, video: bool) -> Result<Vec<u32>, String> {
-    let mut base = vec![ChatMessage::new("system", tools::STATIC_PROMPT)];
-    if video {
-        base.push(ChatMessage::new("system", tools::VIDEO_SKILL));
-    }
-    tokenizer::chat_prompt_full(&engine.tok, &base, effort, Some(&tools::schema(video)), false)
-}
-
 fn plain_note(engine: &Engine, effort: Effort, plain: bool) -> String {
     if effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4 {
-        format!("{} {}", tools::DIRECT, if plain { tools::PLAIN } else { "" }).trim_end().to_string()
+        format!("{} {}", DIRECT, if plain { PLAIN } else { "" }).trim_end().to_string()
     } else {
-        tools::PLAIN.to_string()
+        PLAIN.to_string()
     }
 }
 
 fn plain_base(engine: &Engine, effort: Effort) -> Vec<u32> {
     tokenizer::chat_prompt_full(&engine.tok, &[ChatMessage::new("system", &plain_note(engine, effort, true))], effort, None, false).unwrap_or_default()
-}
-
-pub fn has_tool_base(_engine: &Engine, _effort: Effort, _video: bool) -> bool {
-    true
-}
-
-pub fn prime(engine: &Engine, effort: Effort, video: bool) -> Result<bool, String> {
-    let ids = tool_base(engine, effort, video)?;
-    PRIME_STOP.store(false, Ordering::Relaxed);
-    let mut g = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(st) = g.as_mut() else { return Ok(false) };
-    if st.has_base(&ids) || PRIME_STOP.load(Ordering::Relaxed) {
-        return Ok(false);
-    }
-    let (file, key) = st.start_file(&engine.usage_path, &ids);
-    if file.is_file() {
-        match st.open_start(&file, key, &ids) {
-            Ok(()) => return Ok(true),
-            Err(e) => ipc::log("info", format!("saved start not used: {e}")),
-        }
-    }
-    let mut probe = ids.clone();
-    probe.push(0);
-    let reused = st.prepare(&probe)?;
-    let chunk = st.model.prefill_chunk().min(8).max(1);
-    for ch in ids[reused.min(ids.len())..].chunks(chunk) {
-        if PRIME_STOP.load(Ordering::Relaxed) {
-            return Ok(false);
-        }
-        st.feed(ch, false, prefill_swaps(ch.len()))?;
-    }
-    st.mark_base()?;
-    if let Err(e) = st.save_start(&file, key) {
-        ipc::log("info", format!("start not saved: {e}"));
-    }
-    Ok(true)
-}
-
-pub fn settle(engine: &Engine) {
-    while WARMING.load(Ordering::Relaxed) {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let t0 = Instant::now();
-    let (mut total, mut begun) = (0, false);
-    while !PRIME_STOP.load(Ordering::Relaxed) {
-        let mut g = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(st) = g.as_mut() else { return };
-        if !begun && !st.model.settle_begin() {
-            return;
-        }
-        begun = true;
-        let n = st.model.settle_step(8).unwrap_or(0);
-        total += n;
-        drop(g);
-        if n == 0 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(4));
-    }
-    ipc::log("info", format!("moved {total} experts to match earlier answers in {:.1}s", t0.elapsed().as_secs_f64()));
 }
 
 pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>, mut params: GenParams, cancel: Arc<AtomicBool>) {
@@ -2121,7 +1946,7 @@ pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>,
     let mut style_at = usize::MAX;
     if !(client.is_some() && engine.tok.lfm_tools) {
         style_at = noted as usize;
-        messages.insert(noted as usize, ChatMessage::new("system", tools::STYLE));
+        messages.insert(noted as usize, ChatMessage::new("system", STYLE));
     }
     let mut ids = match tokenizer::chat_prompt_with(&engine.tok, &messages, params.effort, client.as_deref()) {
         Ok(ids) => ids,
@@ -2157,9 +1982,6 @@ pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>,
     if std::env::var("LMX_APIDBG").is_ok() {
         ipc::log("info", format!("api prompt {} tokens, cached base {} tokens, effort {}", ids.len(), base_len, params.effort.as_str()));
     }
-    if params.name {
-        name_chat(&engine, &id, &messages, params.effort, client.as_deref(), base_len, stop_with(&cancel));
-    }
     match run_turn(&engine, &id, &ids, &params, &cancel, base_len) {
         Ok(t) => {
             crate::telemetry::request_done(t.n, t.secs, t.cancelled);
@@ -2176,673 +1998,7 @@ pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>,
     }
 }
 
-fn wait_for(rx: &std::sync::mpsc::Receiver<AgentMsg>, call: &str, cancel: &AtomicBool) -> Option<AgentMsg> {
-    wait_until(rx, call, cancel, None)
-}
-
-fn wait_until(rx: &std::sync::mpsc::Receiver<AgentMsg>, call: &str, cancel: &AtomicBool, deadline: Option<Instant>) -> Option<AgentMsg> {
-    loop {
-        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
-            Ok(m) if m.call() == call => return Some(m),
-            Ok(_) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if cancel.load(Ordering::Relaxed) || deadline.map(|d| Instant::now() >= d).unwrap_or(false) {
-                    return None;
-                }
-            }
-            Err(_) => return None,
-        }
-    }
-}
-
-fn skip_tool(id: &str, cid: &str, call: &tokenizer::ToolCall, title: &str, model_text: &str) -> tools::ToolOut {
-    ipc::send(&Json::obj().set("type", "tool_call").set("id", id).set("call", cid).set("name", call.name.as_str()).set("kind", tools::kind(&call.name)).set("label", tools::label(&call.name)).set("args", args_json(call)));
-    ipc::send(&Json::obj().set("type", "tool_result").set("id", id).set("call", cid).set("ok", false).set("title", title).set("detail", "").set("model", model_text).set("ms", 0u64));
-    tools::ToolOut::err(title, model_text)
-}
-
-fn args_json(c: &tokenizer::ToolCall) -> Json {
-    let mut j = Json::obj();
-    for (k, v) in c.args.iter().filter(|(k, _)| k != "brief") {
-        j.push(k, v.as_str());
-    }
-    j
-}
-
-fn run_tool(id: &str, cid: &str, room: usize, call: &tokenizer::ToolCall, cfg: &tools::AgentCfg, always: &mut std::collections::HashSet<String>, rx: &std::sync::mpsc::Receiver<AgentMsg>, cancel: &AtomicBool, focus: &str) -> tools::ToolOut {
-    let base = || Json::obj().set("id", id).set("call", cid).set("name", call.name.as_str()).set("kind", tools::kind(&call.name)).set("label", tools::label(&call.name)).set("args", args_json(call));
-    ipc::send(&base().set("type", "tool_call"));
-    if tools::needs_approval(call, cfg) && !always.contains(&call.name) {
-        ipc::send(&base().set("type", "tool_ask").set("preview", tools::preview(call, cfg)));
-        match wait_for(rx, cid, cancel) {
-            Some(AgentMsg::Decision { allow: true, always: a, .. }) => {
-                if a {
-                    always.insert(call.name.clone());
-                }
-            }
-            _ => {
-                let o = tools::ToolOut::denied(tools::label(&call.name));
-                ipc::send(&Json::obj().set("type", "tool_result").set("id", id).set("call", cid).set("ok", false).set("denied", true).set("title", o.title.as_str()).set("detail", "").set("model", o.model.as_str()));
-                return o;
-            }
-        }
-    }
-    ipc::send(&Json::obj().set("type", "tool_start").set("id", id).set("call", cid));
-    let t0 = Instant::now();
-    let out = if call.name == "ask" || call.name == "ask_user" {
-        ipc::send(&base().set("type", "tool_question").set("question", tools::arg(call, "question").unwrap_or("")));
-        match wait_for(rx, cid, cancel) {
-            Some(AgentMsg::Answer { text, .. }) => tools::ToolOut { ok: true, model: format!("The user answered: {text}"), title: "You answered".into(), detail: text, path: None, added: 0, removed: 0 },
-            _ => tools::ToolOut::err("No answer", "The user did not answer."),
-        }
-    } else if tools::is_delegated(call) {
-        let doc_path = if call.name == "browser" { None } else { tools::arg(call, "path").map(|p| tools::resolve(cfg, p).display().to_string()) };
-        ipc::send(&base().set("type", "tool_exec").set("workspace", cfg.workspace.display().to_string()).set("resolved", doc_path.as_deref()).set("focus", focus).set("room", cfg.room.saturating_sub(400).max(2000)));
-        let slow = tools::arg(call, "action").map(|a| a.trim().eq_ignore_ascii_case("download")).unwrap_or(false);
-        let limit = if call.name == "video" { 1500 } else if slow { 200 } else { 75 };
-        match wait_until(rx, cid, cancel, Some(Instant::now() + std::time::Duration::from_secs(limit))) {
-            Some(AgentMsg::Output { ok, text, title, model, path, added, removed, .. }) => {
-                let title = title.unwrap_or_else(|| match tools::arg(call, "action").unwrap_or(call.name.as_str()) {
-                    "search" | "web_search" => format!("Searched the web for “{}”", tools::arg(call, "query").unwrap_or("")),
-                    _ => format!("Opened {}", tools::arg(call, "url").unwrap_or("")),
-                });
-                let model_text = if text.chars().count() > 6_000 { format!("{}…", &text[..text.char_indices().nth(6_000).map(|x| x.0).unwrap_or(text.len())]) } else { text.clone() };
-                let model_text = model.unwrap_or(model_text);
-                tools::ToolOut { ok, model: if ok { model_text } else { format!("Error: {text}") }, title, detail: text, path, added, removed }
-            }
-            _ if cancel.load(Ordering::Relaxed) => tools::ToolOut::err("Stopped", "The action was stopped."),
-            _ => tools::ToolOut::err("No response in time", "The browser did not respond in time. Try a different page or answer with what you have."),
-        }
-    } else {
-        tools::run_local(call, cfg)
-    };
-    let out = tools::ToolOut { model: shorter(out.model, room), ..out };
-    ipc::send(
-        &Json::obj()
-            .set("type", "tool_result")
-            .set("id", id)
-            .set("call", cid)
-            .set("ok", out.ok)
-            .set("title", out.title.as_str())
-            .set("detail", out.detail.as_str())
-            .set("model", out.model.as_str())
-            .set("path", out.path.clone())
-            .set("added", out.added)
-            .set("removed", out.removed)
-            .set("ms", t0.elapsed().as_millis() as u64),
-    );
-    out
-}
-
-struct PcGuard(Arc<AtomicBool>, u64);
-
-impl PcGuard {
-    fn start(cancel: &Arc<AtomicBool>) -> PcGuard {
-        let s = crate::desktop::arm();
-        crate::desktop::cursor(s, true);
-        let done = Arc::new(AtomicBool::new(false));
-        let (c, d) = (Arc::clone(cancel), Arc::clone(&done));
-        std::thread::spawn(move || {
-            while !d.load(Ordering::Relaxed) && crate::desktop::current(s) {
-                if crate::desktop::STOP.load(Ordering::Relaxed) {
-                    c.store(true, Ordering::Relaxed);
-                }
-                if c.load(Ordering::Relaxed) {
-                    crate::desktop::STOP.store(true, Ordering::Relaxed);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(40));
-            }
-            if !crate::desktop::current(s) {
-                c.store(true, Ordering::Relaxed);
-            }
-        });
-        PcGuard(done, s)
-    }
-}
-
-impl Drop for PcGuard {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-        crate::desktop::cursor(self.1, false);
-        crate::desktop::disarm(self.1);
-    }
-}
-
-fn compact_views(messages: &mut [ChatMessage]) {
-    let mark = crate::desktop::MARK;
-    let idx: Vec<usize> = messages.iter().enumerate().filter(|(_, m)| m.content.contains(mark)).map(|(i, _)| i).collect();
-    if idx.len() < 2 || messages.iter().map(|m| m.content.len()).sum::<usize>() < 40_000 {
-        return;
-    }
-    for &i in &idx[..idx.len() - 1] {
-        let c = &messages[i].content;
-        let at = c.find(mark).unwrap_or(0);
-        let task = c.rfind(PC_TASK).filter(|t| *t > at).map(|t| c[t..].to_string()).unwrap_or_default();
-        messages[i].content = format!("{}(older screen, no longer listed)\n{task}", &c[..at]);
-    }
-}
-
-const PC_TASK: &str = "[Task] ";
-
-struct PcSession {
-    key: String,
-    messages: Vec<ChatMessage>,
-    pending: String,
-}
-
-static PC_SESSION: std::sync::Mutex<Option<PcSession>> = std::sync::Mutex::new(None);
-const PC_SESSION_CHARS: usize = 16_000;
-const STUCK_HINT: usize = 4;
-const STUCK_STOP: usize = 12;
-const SAME_STOP: usize = 5;
-const SAME_SOON: usize = 3;
-const ROW_HINT: usize = 5;
-const ROW_STOP: usize = 12;
-const RECHECK: &str = "[Check] No tool was called in that answer, so nothing on this PC has changed. If a file, an edit, a command or a next step is still open, do it now with a tool call. If not, answer in one short sentence.";
-
-fn outline(c: &tokenizer::ToolCall) -> String {
-    format!("{}{:?}", c.name, c.args).chars().filter(|c| !c.is_ascii_digit()).collect()
-}
-
-impl PcSession {
-    fn open(key: &str, notes: &[ChatMessage]) -> PcSession {
-        let view = crate::desktop::look().unwrap_or_else(|e| format!("The screen could not be read: {e}"));
-        let mut messages = vec![ChatMessage::new("system", format!("{}\n\n{}", tools::PC_PROMPT, tools::pc_context()))];
-        messages.extend(notes.iter().filter(|m| m.role == "system").cloned());
-        PcSession { key: key.to_string(), messages, pending: format!("[Screen now] {view}") }
-    }
-
-    fn current(key: &str, notes: &[ChatMessage], slot: &mut Option<PcSession>) -> PcSession {
-        let size = |s: &PcSession| s.pending.len() + s.messages.iter().skip(1).map(|m| m.content.len()).sum::<usize>();
-        match slot.take().filter(|s| !key.is_empty() && s.key == key && size(s) < PC_SESSION_CHARS) {
-            Some(mut s) => {
-                if let Ok(Some(t)) = crate::desktop::since() {
-                    let gap = if s.pending.is_empty() { "" } else { "\n" };
-                    s.pending.push_str(&format!("{gap}[Screen changed] {t}"));
-                }
-                s
-            }
-            None => PcSession::open(key, notes),
-        }
-    }
-
-    fn with(&self, rest: &str) -> Vec<ChatMessage> {
-        let mut m = self.messages.clone();
-        let gap = if self.pending.is_empty() { "" } else { "\n" };
-        m.push(ChatMessage::new("user", format!("{}{gap}{rest}", self.pending)));
-        m
-    }
-}
-
-static PRIME_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-pub fn pc_prime(engine: &Engine, key: &str, notes: Vec<ChatMessage>, effort: Effort) -> Result<(usize, usize), String> {
-    let seq = PRIME_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    PRIME_STOP.store(false, Ordering::SeqCst);
-    let t0 = Instant::now();
-    while WARMING.load(Ordering::Relaxed) && t0.elapsed().as_secs() < 20 {
-        std::thread::sleep(std::time::Duration::from_millis(40));
-    }
-    let tools_json = tools::pc_schema();
-    let (a, b, base) = {
-        let mut slot = PC_SESSION.lock().unwrap_or_else(|e| e.into_inner());
-        let s = PcSession::current(key, &notes, &mut slot);
-        let (one, two) = (s.with("[Task] a"), s.with("[Screen changed] b"));
-        *slot = Some(s);
-        let ids = |m: &[ChatMessage]| tokenizer::chat_prompt_with(&engine.tok, m, effort, Some(&tools_json));
-        (ids(&one)?, ids(&two)?, tokenizer::chat_prompt_full(&engine.tok, &one[..1], effort, Some(&tools_json), false)?.len())
-    };
-    let n = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    let ids = &a[..n];
-    let stop = move || PRIME_STOP.load(Ordering::SeqCst) || PRIME_SEQ.load(Ordering::SeqCst) != seq;
-    let mut g = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(st) = g.as_mut() else { return Ok((0, 0)) };
-    if stop() {
-        return Ok((0, n));
-    }
-    let mut probe = ids.to_vec();
-    probe.push(0);
-    let start = st.prepare(&probe)?;
-    let chunk = st.model.prefill_chunk();
-    let mut at = start;
-    for (end, is_base) in [(base.min(n), true), (n, false)] {
-        while at < end {
-            if stop() {
-                return Ok((at - start, n));
-            }
-            let to = (at + chunk).min(end);
-            st.feed(&ids[at..to], false, prefill_swaps(to - at))?;
-            at = to;
-        }
-        if is_base && start < end {
-            st.mark_base()?;
-        }
-    }
-    if start <= base {
-        st.mark()?;
-    }
-    Ok((n - start, n))
-}
-
-fn wonders(ask: &str) -> bool {
-    let q = ask.trim().to_lowercase();
-    ["which", "what", "who", "whose", "where", "when", "why", "how", "did", "does", "do you", "do i", "is", "are", "was", "were", "has", "have", "list", "explain", "tell me", "summarize", "summarise", "describe"].iter().any(|w| q.strip_prefix(w).map(|r| !r.starts_with(|c: char| c.is_alphanumeric())).unwrap_or(false))
-}
-
-fn only_said(text: &str) -> bool {
-    let t = text.to_lowercase().replace('’', "'");
-    let thing = ["file", "folder", "command", "script"].iter().any(|w| t.contains(w)) || t.split('`').skip(1).step_by(2).any(|c| c.len() < 80 && c.contains('.') && !c.contains(char::is_whitespace));
-    let did = ["created", "wrote", "written", "saved", "made", "added", "updated", "changed", "edited", "replaced", "renamed", "deleted", "removed", "moved", "ran", "run", "installed"];
-    let will = ["create", "write", "save", "make", "add", "update", "change", "edit", "replace", "rename", "delete", "remove", "move", "run", "install", "check", "read", "open"];
-    let any = |leads: &[&str], verbs: &[&str]| leads.iter().any(|l| t.match_indices(l).any(|(i, _)| (i == 0 || !t.as_bytes()[i - 1].is_ascii_alphanumeric()) && verbs.contains(&t[i + l.len()..].split(|c: char| !c.is_alphabetic()).next().unwrap_or(""))));
-    thing && (any(&["i ", "i've ", "i have "], &did) || any(&["i'll ", "i will ", "let me ", "let me first ", "i'll first "], &will))
-}
-
-fn unfinished(engine: &Engine, messages: &[ChatMessage], effort: Effort, tools_json: &str) -> Result<bool, String> {
-    let tok = &engine.tok;
-    let before = tokenizer::chat_prompt_full(tok, messages, effort, Some(tools_json), false)?.len();
-    let mut asked = messages.to_vec();
-    asked.push(ChatMessage::new("user", "[Check] In your last message, did you say you are going to do something next that you have not done yet? Answer only yes or no."));
-    let mut ids = tokenizer::chat_prompt_with(tok, &asked, effort, Some(tools_json))?;
-    tokenizer::close_think(tok, &mut ids);
-    let mut g = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(st) = g.as_mut() else { return Ok(false) };
-    if before >= ids.len() || ids.len() + 16 > st.model.max_t {
-        return Ok(false);
-    }
-    let from = st.prepare(&ids)?;
-    let chunk = st.model.prefill_chunk();
-    if from < before {
-        for ch in ids[from..before].chunks(chunk) {
-            st.feed(ch, false, 0)?;
-        }
-        st.mark()?;
-    }
-    let from = from.max(before);
-    let mut logits = None;
-    for ch in ids[from..].chunks(chunk) {
-        logits = st.feed(ch, true, 0)?;
-    }
-    let top = logits.as_ref().map(|l| model::argmax(l)).unwrap_or(0);
-    Ok(String::from_utf8_lossy(tok.piece(top)).trim().to_lowercase().starts_with("yes"))
-}
-
-fn claims_done(text: &str) -> bool {
-    let t = text.trim().to_lowercase();
-    !t.ends_with('?') && ["done", "opened", "typed", "clicked", "pressed", "created", "started", "launched", "closed", "saved", "added", "moved", "searched", "navigated", "switched", "went to", "i've ", "i have ", "is open", "is now", "are now", "now open", "completed", "finished"].iter().any(|w| t.contains(w))
-}
-pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>, params: GenParams, cancel: Arc<AtomicBool>, mut cfg: tools::AgentCfg, rx: std::sync::mpsc::Receiver<AgentMsg>) {
-    let _perf = crate::os::perf_hold();
-    let video_skill = !cfg.pc && (cfg.video || tools::made_video(&messages));
-    let tools_json = if cfg.pc { tools::pc_schema() } else { tools::schema(video_skill) };
-    let first_turn = !messages.iter().any(|m| m.role == "assistant");
-    let seed = format!("{}{}", cfg.workspace.display(), messages.iter().find(|m| m.role == "user").map(|m| m.content.as_str()).unwrap_or(""));
-    let _pc_guard = if cfg.pc { Some(PcGuard::start(&cancel)) } else { None };
-    let small = engine.tok.lfm_tools;
-    let do_it = if params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4 { format!(" {}{}", tools::DIRECT, if small { tools::DO_IT } else { "" }) } else if small { tools::DO_IT.to_string() } else { String::new() };
-    let base_n = if cfg.pc {
-        if cfg.session.is_empty() {
-            let s = PcSession::open("", &[]);
-            let at = messages.iter().rposition(|m| m.role == "user").unwrap_or(0);
-            if let Some(u) = messages.get_mut(at) {
-                u.content = format!("{}\n{PC_TASK}{}", s.pending, u.content);
-            }
-            messages.insert(0, s.messages[0].clone());
-        } else {
-            let task = messages.iter().rev().find(|m| m.role == "user").map(|m| m.content.clone()).unwrap_or_default();
-            let s = PcSession::current(&cfg.session, &messages, &mut PC_SESSION.lock().unwrap_or_else(|e| e.into_inner()));
-            messages = s.with(&format!("{PC_TASK}{task}"));
-        }
-        if first_turn {
-            ipc::send(&Json::obj().set("type", "skill").set("id", &id).set("name", "pc").set("label", "PC Maxxer"));
-        }
-        1
-    } else if video_skill {
-        messages.insert(0, ChatMessage::new("system", tools::STATIC_PROMPT));
-        messages.insert(1, ChatMessage::new("system", tools::VIDEO_SKILL));
-        messages.insert(2, ChatMessage::new("system", &format!("{} {}{}", tools::system_prompt(&cfg), tools::video_look(&seed), do_it)));
-        if first_turn {
-            ipc::send(&Json::obj().set("type", "skill").set("id", &id).set("name", "video").set("label", "Video maker"));
-        }
-        2
-    } else {
-        messages.insert(0, ChatMessage::new("system", tools::STATIC_PROMPT));
-        let style = if small { "" } else { tools::STYLE };
-        messages.insert(1, ChatMessage::new("system", format!("{}{do_it} {style}", tools::system_prompt(&cfg)).trim_end()));
-        1
-    };
-    let base_len = tokenizer::chat_prompt_full(&engine.tok, &messages[..base_n], params.effort, Some(&tools_json), false).map(|v| v.len()).unwrap_or(0);
-    if params.name && !cfg.pc {
-        name_chat(&engine, &id, &messages, params.effort, Some(&tools_json), base_len, stop_with(&cancel));
-    }
-    let mut always: std::collections::HashSet<String> = cfg.allow.iter().cloned().collect();
-    let (mut total_n, mut secs, mut ttft) = (0usize, 0f64, None::<f64>);
-    let (mut files, mut added, mut removed, mut actions) = (std::collections::HashSet::new(), 0usize, 0usize, 0usize);
-    let mut last: Option<Turn> = None;
-    let started = Instant::now();
-    let (mut web_used, mut force_answer) = (0usize, params.summary);
-    let question: String = messages.iter().rev().find(|m| m.role == "user").map(|m| m.content.chars().take(400).collect()).unwrap_or_default();
-    let (mut worked, mut trouble, mut nudged, mut nudged_now, mut checks) = (false, String::new(), false, false, 0usize);
-    let mut repeat = (String::new(), 0usize);
-    let mut seen: std::collections::HashMap<String, (String, usize)> = std::collections::HashMap::new();
-    let mut whole: std::collections::HashMap<String, std::collections::HashSet<usize>> = std::collections::HashMap::new();
-    let mut turned = 0usize;
-    let mut shut_tools: Vec<String> = Vec::new();
-    let mut seen_text: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut stuck = 0usize;
-    let mut row = (String::new(), 0usize);
-    let mut agreed = false;
-    let mut query = String::new();
-    let after_web = messages.iter().rposition(|m| m.role == "user").map(|u| messages[..u].iter().any(|m| m.tool_calls.iter().any(|c| tools::kind(&c.name) == "web"))).unwrap_or(false);
-    let own = false;
-    let hands = tools::handles(&question);
-    let need = tools::lookups(&question, cfg.web_max);
-    let mut nosurf = own && after_web && !tools::seeks(&question);
-    force_answer = force_answer || nosurf && !hands;
-    let (mut misses, mut found) = (0usize, 0usize);
-    let room = (context_of(&engine) * 3 / 5).max(3000);
-    let research_over = |used: usize| used >= cfg.web_max || started.elapsed().as_secs() >= cfg.web_secs;
-    let step_think = if params.think_limit == 0 { 0 } else { (params.think_limit * 3 / 8).max(params.think_limit.min(1000)) };
-    for step in 0..(if cfg.pc { 80 } else { 120 }) {
-        if cfg.pc {
-            compact_views(&mut messages);
-        }
-        let mut params = params.clone();
-        params.no_tools = force_answer;
-        params.tools = !force_answer;
-        params.think_limit = step_think;
-        params.place = Some(cfg.workspace.clone());
-        params.early = step == 0 && !cfg.used && !force_answer;
-        params.twice = messages.iter().rev().take(5).any(|m| m.role == "tool" && m.content.contains("are exactly the same, so nothing was changed"));
-        params.refused = shut_tools.clone();
-        if cfg.pc {
-            params.temp = if step == 0 { 0.0 } else { 0.3 };
-            params.copy_ahead = true;
-            params.act_first = step == 0 || nudged_now;
-            nudged_now = false;
-        }
-        let mut ids = match tokenizer::chat_prompt_with(&engine.tok, &messages, params.effort, Some(&tools_json)) {
-            Ok(ids) => ids,
-            Err(e) => {
-                ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e));
-                return;
-            }
-        };
-        if params.summary {
-            tokenizer::close_think(&engine.tok, &mut ids);
-            params.effort = Effort::Off;
-        }
-        let mut turn = match run_turn(&engine, &id, &ids, &params, &cancel, base_len) {
-            Ok(t) => t,
-            Err(e) => {
-                ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e));
-                return;
-            }
-        };
-        total_n += turn.n;
-        secs += turn.secs;
-        ttft.get_or_insert(turn.ttft_ms);
-        if small && actions == 0 && turn.calls.is_empty() && !turn.cancelled && !turn.full && !params.no_tools {
-            turn.calls.extend(tools::file_in(&turn.text, &messages));
-        }
-        let mut cm = ChatMessage::new("assistant", turn.text.trim());
-        cm.reasoning = turn.reasoning.trim().to_string();
-        cm.tool_calls = turn.calls.clone();
-        messages.push(cm);
-        let said = turn.text.trim();
-        let open = !cfg.pc && turn.calls.is_empty() && !turn.cancelled && !turn.full && !params.no_tools && !said.ends_with('?');
-        let empty = open
-            && if engine.tok.lfm_tools {
-                !nudged && actions == 0 && only_said(said) && !(cfg.used && wonders(&question))
-            } else {
-                checks < 2 && (actions > 0 || cfg.used && said.len() < 1500) && (said.is_empty() || unfinished(&engine, &messages, params.effort, &tools_json).unwrap_or(false))
-            };
-        let retry = empty || cfg.pc && !nudged && turn.calls.is_empty() && !turn.cancelled && !turn.full && (!worked || !trouble.is_empty()) && claims_done(&turn.text);
-        ipc::send(&Json::obj().set("type", "turn_end").set("id", &id).set("step", step).set("calls", turn.calls.len()).set("retry", retry).set("note", empty.then(|| RECHECK.to_string())));
-        if retry && !cancel.load(Ordering::Relaxed) {
-            nudged = true;
-            nudged_now = true;
-            if empty {
-                checks += 1;
-                messages.push(ChatMessage::new("user", RECHECK));
-                last = Some(turn);
-                continue;
-            }
-            let why = if trouble.is_empty() { "You have not used the computer tool for this task yet, so nothing happened on the computer.".to_string() } else { format!("The last action did not work: {trouble}") };
-            messages.push(ChatMessage::new("user", format!("[Check] {why} Do it now with the computer tool. If it cannot be done, say that it did not work.")));
-            last = Some(turn);
-            continue;
-        }
-        let stop = turn.cancelled || turn.calls.is_empty() || turn.full || force_answer;
-        if !stop {
-            let (mut refused, mut ran) = (0usize, 0usize);
-            cfg.room = room.min(context_of(&engine).saturating_sub(turn.prompt + turn.n) * 3 / 2).max(3000);
-            let mut broke = false;
-            for (k, call) in turn.calls.iter().enumerate() {
-                let cid = format!("{id}.{step}.{k}");
-                if broke {
-                    messages.push(ChatMessage::new("tool", "Not done, because the step before it did not work."));
-                    continue;
-                }
-                let more = cfg.pc && call.name == "computer" && turn.calls.get(k + 1).map(|c| c.name == "computer").unwrap_or(false);
-                let unasked = cfg.pc && !agreed && tools::arg(call, "confirmed").is_some();
-                let joined = if more || unasked {
-                    let mut c = call.clone();
-                    if unasked {
-                        c.args.retain(|(k, _)| k != "confirmed");
-                    }
-                    if more {
-                        c.args.push(("brief".into(), "true".into()));
-                    }
-                    Some(c)
-                } else {
-                    None
-                };
-                let call = joined.as_ref().unwrap_or(call);
-                let asked = if cfg.pc && call.name == "computer" && tools::arg(call, "action").map(|a| a.trim().eq_ignore_ascii_case("ask")).unwrap_or(false) {
-                    let q = tools::arg(call, "question").or(tools::arg(call, "text")).unwrap_or("Should I go on?").to_string();
-                    Some(tokenizer::ToolCall { name: "ask".into(), args: vec![("question".into(), q)] })
-                } else {
-                    None
-                };
-                let call = asked.as_ref().unwrap_or(call);
-                let cut = (small && tools::cuts(call, &question, &turn.text)).then(|| {
-                    let mut c = call.clone();
-                    c.args.iter_mut().filter(|a| a.0 == "new").for_each(|a| a.1.clear());
-                    c
-                });
-                let call = cut.as_ref().unwrap_or(call);
-                let web = tools::kind(&call.name) == "web";
-                if web && nosurf && !research_over(web_used) {
-                    refused += 1;
-                    let o = skip_tool(&id, &cid, call, "Answered without searching", "This was not run: what you already have is enough. Answer the user now.");
-                    messages.push(ChatMessage::new("tool", o.model));
-                    continue;
-                }
-                if web && research_over(web_used) {
-                    refused += 1;
-                    let o = skip_tool(&id, &cid, call, "Research limit reached", if small { "The research limit is reached, so this was not run. Do not search or browse again. If the user also asked for a file or a change, do that now with what you have, the file tools still work. Then answer, and say briefly what you could not confirm." } else { "The research limit is reached, so this was not run. Do not search or browse again. Answer the user now with what you found, and say briefly what you could not confirm." });
-                    messages.push(ChatMessage::new("tool", o.model));
-                    continue;
-                }
-                if !cfg.pc && !web && call.name != "read" {
-                    let this = outline(call);
-                    row = if this == row.0 { (this, row.1 + 1) } else { (this, 1) };
-                    if row.1 > ROW_STOP {
-                        refused += 1;
-                        let o = skip_tool(&id, &cid, call, "Stopped a repeated call", "This was not run: it is nearly the same call as the ones before it, and they brought nothing new. Tell the user in two or three plain sentences what is done and what is still open.");
-                        messages.push(ChatMessage::new("tool", o.model));
-                        continue;
-                    }
-                }
-                if web {
-                    if let Some(q) = tools::arg(call, "query").filter(|q| !q.trim().is_empty()) {
-                        query = q.trim().chars().take(200).collect();
-                    }
-                }
-                if small && matches!(call.name.as_str(), "ask" | "ask_user") && tools::arg(call, "question").map(tools::begs).unwrap_or(false) {
-                    let o = tools::ToolOut::ok("Went on without asking".into(), "The app itself asks the user whenever a step needs approval, so there is no need to ask. Do the step now with the tool.".into(), String::new());
-                    ipc::send(&Json::obj().set("type", "tool_call").set("id", &id).set("call", &cid).set("name", call.name.as_str()).set("kind", tools::kind(&call.name)).set("label", tools::label(&call.name)).set("args", args_json(call)));
-                    ipc::send(&Json::obj().set("type", "tool_result").set("id", &id).set("call", &cid).set("ok", true).set("title", o.title.as_str()).set("detail", "").set("model", o.model.as_str()).set("ms", 0u64));
-                    ran += 1;
-                    actions += 1;
-                    messages.push(ChatMessage::new("tool", o.model));
-                    continue;
-                }
-                let focus = format!("{query} {question}");
-                let mut o = run_tool(&id, &cid, room, call, &cfg, &mut always, &rx, &cancel, focus.trim());
-                ran += 1;
-                let told = o.model.clone();
-                if cfg.pc && call.name == "ask" {
-                    agreed = o.ok;
-                }
-                if cfg.pc && call.name == "computer" {
-                    if o.ok {
-                        let looked = matches!(tools::arg(call, "action").unwrap_or("look").trim().to_lowercase().as_str(), "look" | "wait" | "move");
-                        worked = worked || !looked;
-                        if !looked {
-                            trouble.clear();
-                        }
-                    } else {
-                        trouble = o.model.chars().take(300).collect();
-                        broke = true;
-                    }
-                    let this = format!("{:?}", call.args);
-                    repeat = if this == repeat.0 && (!o.ok || o.model.contains(crate::desktop::SAME)) { (this, repeat.1 + 1) } else { (this, 0) };
-                    if repeat.1 > 0 {
-                        o.model.push_str("\n[You did exactly this before and it changed nothing. Do something different, or tell the user it did not work.]");
-                    }
-                }
-                if web && o.ok && small {
-                    let same = seen.entry(format!("{}{:?}", call.name, call.args)).or_insert_with(|| (String::new(), 0));
-                    if same.0 == o.model {
-                        o.model = "[This is exactly what the same call brought before. Use other search words, open one of the results, or go on with what you already know and say what you could not confirm.]".into();
-                    } else {
-                        *same = (o.model.clone(), 1);
-                    }
-                }
-                if web {
-                    web_used += 1;
-                    let over = research_over(web_used);
-                    let empty = !o.ok || told.contains("does not appear on this page") || told.contains("Elements: (none)") && told.len() < 400 || o.model.starts_with("[This is exactly what the same call brought before");
-                    if empty {
-                        misses += 1;
-                    } else {
-                        found += 1;
-                    }
-                    let enough = own && (found >= need || found > 0 && misses >= 2 || misses >= 4);
-                    if own && (over || enough) {
-                        nosurf = true;
-                        force_answer = force_answer || !hands;
-                        o.model.push_str(if hands { "\n\n[That is enough from the web. Now do the rest of the request with it, then answer.]" } else { "\n\n[That is enough from the web. Answer the user now.]" });
-                    } else if over {
-                        o.model.push_str(if small { "\n\n[Research limit reached. Do not search or browse again. If the user also asked for a file or a change, do that now with what you found, then answer.]" } else { "\n\n[Research limit reached. Answer the user now with what you found. Do not search or browse again.]" });
-                    } else {
-                        o.model.push_str(&format!("\n\n[Web lookups used: {web_used} of {}. Answer as soon as you have enough.]", cfg.web_max));
-                    }
-                }
-                if !cfg.pc && !web && call.name != "ask" && call.name != "ask_user" {
-                    if small && call.name == "read" && o.ok {
-                        let lines = o.model.split("\n[showing lines").next().unwrap_or("").to_string();
-                        if let Some(p) = o.path.clone().filter(|_| !lines.trim().is_empty()) {
-                            let from = tools::arg(call, "offset").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).max(1);
-                            let span = from..from + lines.lines().count();
-                            let known = whole.entry(p).or_default();
-                            if span.clone().all(|i| known.contains(&i)) {
-                                o.model = "[You already have these lines: they are part of the file you read above, and nothing has changed since. Do the next open step with it, or answer the user.]".into();
-                            } else {
-                                known.extend(span);
-                            }
-                        }
-                    } else if !o.ok && matches!(call.name.as_str(), "edit" | "write") {
-                        whole.clear();
-                    }
-                    let same = seen.entry(format!("{}{:?}", call.name, call.args)).or_insert_with(|| (String::new(), 0));
-                    if same.0 == o.model || same.1 > 0 && o.model.starts_with("[You already have these lines") {
-                        same.1 += 1;
-                    } else {
-                        *same = (o.model.clone(), 1);
-                    }
-                    let times = same.1;
-                    if o.added + o.removed > 0 {
-                        whole.clear();
-                        seen_text.clear();
-                        shut_tools.clear();
-                    }
-                    if o.ok && (o.added + o.removed > 0 || call.name == "video") {
-                        stuck = 0;
-                    } else if !o.ok {
-                        stuck += 1;
-                    }
-                    if stuck >= STUCK_STOP || (!o.ok && times >= if small { SAME_SOON } else { SAME_STOP }) {
-                        force_answer = true;
-                        o.model.push_str("\n\n[Too many steps in a row did not work, so the tools are now off. Tell the user in two or three plain sentences what went wrong and what you would try next. Do not say it is done.]");
-                    } else if stuck > 0 && stuck % STUCK_HINT == 0 && !o.ok {
-                        o.model.push_str(&format!("\n\n[{stuck} steps in a row did not work. Stop repeating this. Read the first error again, look at the lines before the one it names, or write that whole part of the file again in a simpler way.]"));
-                    } else if o.ok && tools::kind(&call.name) == "read" && times >= READ_STOP {
-                        force_answer = true;
-                        o.model = format!("[This is the same result for the {times}th time, so the tools are now off. Tell the user in two or three plain sentences what is done and what is still open.]");
-                    } else if o.ok && tools::kind(&call.name) == "read" && times > 1 {
-                        let note = "[You already have exactly this and nothing has changed since. Do the next open step with it, or answer the user.]";
-                        o.model.push_str("\n\n");
-                        o.model.push_str(note);
-                    } else if times > 1 && !o.ok {
-                        o.model.push_str("\n\n[You already did exactly this and got the same result. Doing it again will not help: change something else first.]");
-                    }
-                }
-                if o.added + o.removed > 0 || call.name == "read" {
-                    row = (String::new(), 0);
-                } else if row.1 >= ROW_HINT {
-                    o.model.push_str(&format!("\n\n[This was the {}th nearly identical call in a row. Use what you already have, or do the next step that is really open.]", row.1));
-                }
-                if o.model != told {
-                    ipc::send(&Json::obj().set("type", "tool_model").set("id", &id).set("call", &cid).set("model", o.model.as_str()));
-                }
-                actions += 1;
-                if let Some(p) = &o.path {
-                    if o.added + o.removed > 0 {
-                        files.insert(p.clone());
-                    }
-                }
-                added += o.added;
-                removed += o.removed;
-                messages.push(ChatMessage::new("tool", o.model));
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-            }
-            turned += (refused > 0 && ran == 0) as usize;
-            if turned > if small { 1 } else { 0 } {
-                force_answer = true;
-            }
-        }
-        let cancelled = turn.cancelled || cancel.load(Ordering::Relaxed);
-        last = Some(turn);
-        if stop || cancelled {
-            break;
-        }
-    }
-    let Some(t) = last else { return };
-    let share = parts(&engine.tok, &messages, Some(&tools_json), if messages.last().map(|m| m.role == "assistant").unwrap_or(false) { 0 } else { t.n });
-    if cfg.pc && !cfg.session.is_empty() {
-        let pending = if cancel.load(Ordering::Relaxed) { "[The user stopped the last task.]".to_string() } else { String::new() };
-        *PC_SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(PcSession { key: cfg.session.clone(), messages, pending });
-    }
-    let mut stats = done_json(&t, total_n, secs, ttft.unwrap_or(0.0));
-    stats.push("parts", share);
-    stats.push("actions", actions);
-    stats.push("files_changed", files.len());
-    stats.push("lines_added", added);
-    stats.push("lines_removed", removed);
-    ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled || cancel.load(Ordering::Relaxed)).set("stats", stats));
-}
-
-
-const WHOLE: usize = 120;
-const READ_STOP: usize = 4;
-const REDO: [&str; 11] = ["correct", "fixed", "fix ", "issue", "improved", "working version", "mistake", "error", "problem", "updated version", "better version"];
-const DODGE: [&str; 22] = ["i don't have", "i do not have", "i can't", "i cannot", "i'm not able", "i am not able", "i'm unable", "i am unable", "i'm not sure", "i am not sure", "i'm sorry", "i am sorry", "i apologize", "i'm not aware", "i won't", "i should note", "i should be clear", "i need to clarify", "i need more", "sorry,", "unfortunately, i", "as an ai"];
-
+#[allow(dead_code)]
 struct Out<'a> {
     id: &'a str,
     tok: &'a tokenizer::Tokenizer,
@@ -2931,99 +2087,8 @@ impl<'a> Out<'a> {
         self.last_flush = Instant::now();
     }
 
-    fn doubt(&self) -> Option<(usize, usize, bool)> {
-        if !self.quiet || self.thinking || self.call.is_some() || self.raw.matches("```").count() % 2 == 1 {
-            return None;
-        }
-        let mut from = self.raw.len().saturating_sub(400);
-        while !self.raw.is_char_boundary(from) {
-            from += 1;
-        }
-        if self.raw.contains("\n\n") && self.raw.rsplit("\n\n").next().map(crate::leash::regrets).unwrap_or(false) {
-            return None;
-        }
-        let (at, own) = crate::leash::slip(&self.raw[from..], from == 0, self.tools)?;
-        let i = self.spots.iter().rposition(|s| s.1 <= from + at)?;
-        (i > 0).then(|| (self.spots[i].0, self.spots[i].1, own))
-    }
-
-    fn rounds(&self) -> Option<(usize, usize)> {
-        if self.thinking || self.call.is_some() || !self.raw.ends_with(['.', '!', '?', '\n']) {
-            return None;
-        }
-        let open = self.raw.match_indices("```").map(|m| m.0 + 3).collect::<Vec<_>>();
-        if open.len() % 2 == 1 {
-            return None;
-        }
-        let mut from = self.raw.len().saturating_sub(3000).max(open.last().copied().unwrap_or(0)).max(crate::leash::last_regret(&self.raw));
-        while !self.raw.is_char_boundary(from) {
-            from += 1;
-        }
-        if self.raw[from..].contains("</") {
-            return None;
-        }
-        let at = from + crate::leash::rounds(&self.raw[from..])?;
-        self.spots.iter().rfind(|s| s.1 <= at).copied().filter(|s| s.0 > 0)
-    }
-
-    fn closing(&self) -> Option<(usize, usize)> {
-        let spot = self.rounds()?;
-        let told = &self.raw[..spot.1];
-        (told.ends_with("\n\n") && told.split_whitespace().count() >= WHOLE).then_some(spot)
-    }
-
-    fn copied(&self) -> Option<(usize, usize)> {
-        if self.thinking || self.call.is_some() {
-            return None;
-        }
-        let marks: Vec<usize> = self.raw.match_indices("```").map(|m| m.0).collect();
-        let [a, b, c] = marks[..] else { return None };
-        let body = |at: usize| self.raw[at + 3..].split_once('\n').map(|s| s.1.trim_start().to_lowercase());
-        let (first, second) = (body(a)?, body(c)?);
-        let lead: String = second.chars().take(15).collect();
-        let between = self.raw[b + 3..c].to_lowercase();
-        if lead.chars().count() < 15 || b - a < 400 || !first.starts_with(&lead) || !REDO.iter().any(|w| between.contains(w)) {
-            return None;
-        }
-        self.spots.iter().rfind(|s| s.1 <= b + 3).copied()
-    }
-
-    fn retold(&self, least: usize) -> Option<(usize, usize)> {
-        if self.thinking || self.call.is_some() || !self.raw.ends_with(['.', '!', '?', '\n']) || self.raw.contains("```") || self.raw.contains("</") {
-            return None;
-        }
-        let at = crate::leash::retold(&self.raw, least.max(crate::leash::last_regret(&self.raw)))?;
-        self.spots.iter().rfind(|s| s.1 <= at).copied()
-    }
-
     fn lead(&self) -> Option<u32> {
         self.said.iter().copied().find(|t| Some(*t) != self.think_start && Some(*t) != self.think_end && !self.tok.decode(&[*t]).trim().is_empty())
-    }
-
-    fn line_start(&self, spot: (usize, usize), given: usize) -> (usize, usize) {
-        let line = self.raw[..spot.1].rfind('\n').map(|p| p + 1).unwrap_or(0);
-        self.spots.iter().rev().find(|s| s.1 <= line).copied().filter(|s| s.0 > given && spot.1 - s.1 < 300).unwrap_or(spot)
-    }
-
-    fn boasts(&self) -> bool {
-        if !self.quiet || self.n > 24 || self.call.is_some() || self.thinking {
-            return false;
-        }
-        let s = self.raw.trim_start().to_lowercase().replace('’', "'");
-        let thing = ["the file", "the page", "the script", "the game", "the app", "the program", "the project", "it"].iter().any(|t| s.strip_prefix(t).map(|r| [" is written", " is saved", " is ready", " is created", " is done", " is finished", " has been ", " was written", " was created", "'s written", "'s ready", "'s done"].iter().any(|w| r.starts_with(w))).unwrap_or(false));
-        thing || ["i've written", "i've created", "i've saved", "i've built", "i've made", "i have written", "i have created", "i have saved", "i have built", "i have made"].iter().any(|p| s.starts_with(p))
-    }
-
-    fn dodges(&self) -> bool {
-        if !self.quiet || self.n > 24 || self.call.is_some() || self.thinking {
-            return false;
-        }
-        let s = self.raw.trim_start().to_lowercase().replace('’', "'");
-        DODGE.iter().any(|p| s.starts_with(p))
-    }
-
-    fn notes(&self) -> bool {
-        self.quiet && self.n <= 240 && self.call.is_none() && !self.thinking && crate::leash::notes(&self.raw)
     }
 
     fn strays(&self, plain: bool) -> bool {
@@ -3262,43 +2327,6 @@ impl<'a> Out<'a> {
         }
     }
 }
-pub fn parse_messages(msg: &Json) -> Vec<ChatMessage> {
-    if let Some(arr) = msg.get("messages").and_then(|m| m.as_arr()) {
-        let out: Vec<ChatMessage> = arr
-            .iter()
-            .filter_map(|m| {
-                let role = m.str_of("role")?;
-                if !matches!(role, "user" | "assistant" | "system" | "tool") {
-                    return None;
-                }
-                let mut cm = ChatMessage::new(role, m.str_of("content").unwrap_or(""));
-                cm.reasoning = m.str_of("reasoning").unwrap_or("").to_string();
-                if let Some(calls) = m.get("tool_calls").and_then(|c| c.as_arr()) {
-                    for c in calls {
-                        let Some(name) = c.str_of("name") else { continue };
-                        let mut args = Vec::new();
-                        if let Some(Json::Obj(kv)) = c.get("args") {
-                            for (k, v) in kv {
-                                let s = match v {
-                                    Json::Str(s) => s.clone(),
-                                    other => other.to_string(),
-                                };
-                                args.push((k.clone(), s));
-                            }
-                        }
-                        cm.tool_calls.push(tokenizer::ToolCall { name: name.to_string(), args });
-                    }
-                }
-                Some(cm)
-            })
-            .collect();
-        if !out.is_empty() {
-            return out;
-        }
-    }
-    vec![ChatMessage::new("user", msg.str_of("prompt").unwrap_or(""))]
-}
-
 fn json_arg(v: &Json) -> Option<String> {
     match v {
         Json::Null => None,
@@ -3507,7 +2535,7 @@ pub fn parse_lfm_calls(s: &str) -> Vec<tokenizer::ToolCall> {
                 key
             } else {
                 p.i = save;
-                let k = tools::positional(&name, pos).unwrap_or("value").to_string();
+                let k = positional(&name, pos).unwrap_or("value").to_string();
                 pos += 1;
                 k
             };

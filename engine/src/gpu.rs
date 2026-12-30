@@ -338,17 +338,6 @@ impl Gpu {
             ("mvs_q4k", MVS_Q4K),
             ("mvn4", MVN4),
             ("mvb_q8", MVB_Q8),
-            ("t_gemm", T_GEMM),
-            ("t_rms", T_RMS),
-            ("t_colsum", T_COLSUM),
-            ("t_attf", T_ATTF),
-            ("t_attbq", T_ATTBQ),
-            ("t_attbkv", T_ATTBKV),
-            ("t_ew", T_EW),
-            ("t_rope", T_ROPE),
-            ("t_ce", T_CE),
-            ("t_adam", T_ADAM),
-            ("t_sumsq", T_SUMSQ),
             ("mvb_bf", MVB_BF),
             ("mvb_f32", MVB_F32),
             ("mvb_q4k", MVB_Q4K),
@@ -373,7 +362,6 @@ impl Gpu {
             ("moen_gu", MOEN_GU),
             ("moen_down", MOEN_DOWN),
             ("moen_down_k3", MOEN_DOWN_K3),
-            ("wait1", WAIT1),
             ("wait2", WAIT2),
             ("share1", SHARE1),
             ("attn_part", ATTN_PART),
@@ -388,9 +376,6 @@ impl Gpu {
             ("mm8s32", MM8S32),
             ("mtp_cat", MTP_CAT),
         ] {
-            if cfg!(target_os = "macos") && matches!(n, "t_attf" | "t_attbq") {
-                continue;
-            }
             g.add_pipeline(n, spv)?;
         }
         for (n, spv) in SPEC.iter().copied() {
@@ -403,9 +388,6 @@ impl Gpu {
             g.dot8 = false;
         }
         if g.dot8 && !nomvi() {
-            for (n, spv) in [("mvi_l8", MVI_L8), ("mvi_l16", MVI_L16), ("mvi_l32", MVI_L32), ("mvi_l64", MVI_L64), ("mvi_l128", MVI_L128), ("mvi_l256", MVI_L256)] {
-                g.add_pipeline(n, spv)?;
-            }
             for (n, spv) in MVI_PIPES {
                 g.add_pipeline(n, spv)?;
             }
@@ -423,7 +405,6 @@ impl Gpu {
                 g.add_pipeline(n, spv)?;
             }
             for (n, spv) in [
-                ("q8rows2s", Q8ROWS2S),
                 ("kqm8_32_q5k", KQM8_32_Q5K),
                 ("kqm8_64_q5k", KQM8_64_Q5K),
                 ("kqm8_32_iq4xs", KQM8_32_IQ4XS),

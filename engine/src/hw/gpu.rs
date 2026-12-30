@@ -244,26 +244,6 @@ pub fn probe_device(vkc: &Vk, pd: vk::PhysicalDevice, index: usize) -> GpuInfo {
     g
 }
 
-pub fn process_vram_usage(gpu_index: usize) -> Option<u64> {
-    let vkc = Vk::new().ok()?;
-    let pd = *vkc.devices().get(gpu_index)?;
-    let inst = &vkc.instance;
-    let exts = unsafe { inst.enumerate_device_extension_properties(pd) }.ok()?;
-    if !exts.iter().any(|e| e.extension_name_as_c_str().map(|n| n == c"VK_EXT_memory_budget").unwrap_or(false)) {
-        return None;
-    }
-    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-    let mem = {
-        let mut mp2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
-        unsafe { inst.get_physical_device_memory_properties2(pd, &mut mp2) };
-        mp2.memory_properties
-    };
-    let heap = (0..mem.memory_heap_count as usize)
-        .filter(|&i| mem.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-        .max_by_key(|&i| mem.memory_heaps[i].size)?;
-    Some(budget.heap_usage[heap])
-}
-
 pub fn probe() -> Result<Vec<GpuInfo>, String> {
     let vkc = Vk::new()?;
     let mut gpus: Vec<GpuInfo> = vkc.devices().into_iter().enumerate().map(|(i, pd)| probe_device(&vkc, pd, i)).collect();

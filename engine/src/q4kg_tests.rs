@@ -70,7 +70,8 @@ fn q4kg_unpack_matches_dequant_exactly() {
             let sc = 0.01 + 0.02 * ((t * nb + b) % 7) as f32;
             dd[t * nb + b] = sc;
             for l in 0..32 {
-                let q = ((t * 31 + b * 17 + l * 7) % 255) as i8 - 127;
+                let q = ((t * 31 + b * 17 + l * 7) % 255) as i16 - 127;
+                let q = q as i8;
                 xq[t * cols + b * 32 + l] = q;
                 x[t * cols + b * 32 + l] = q as f32 * sc;
             }

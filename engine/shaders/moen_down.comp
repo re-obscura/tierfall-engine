@@ -36,13 +36,7 @@ layout(push_constant) uniform P {
 
 const uint DSTRIDE = 17u;
 shared float xd[MAXPC * 8u * DSTRIDE];
-// red is indexed with a fixed 8-token stride per lr, so MAXPC_PP == 5
-// still needs the full 8 rows.
-#if MAXPC_PP == 5
-shared float red[16u * 8u * 16u];
-#else
 shared float red[16u * MAXPC * 16u];
-#endif
 
 #define DOT8D(V, A, B) (V[0] * (A).x + V[1] * (A).y + V[2] * (A).z + V[3] * (A).w + V[4] * (B).x + V[5] * (B).y + V[6] * (B).z + V[7] * (B).w)
 
@@ -63,7 +57,7 @@ shared float red[16u * MAXPC * 16u];
         ACC += DOT8D(v, xa, xc); \
     }
 
-#define DRED(N, ACC) red[(lr * 8u + uint(N)) * 16u + j] = ACC;
+#define DRED(N, ACC) red[(lr * MAXPC + uint(N)) * 16u + j] = ACC;
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -260,7 +254,7 @@ void main() {
     if (j < pc && r < p.rows) {
         uint t = j;
         float s = 0.0;
-        for (uint i = 0u; i < 16u; i++) s += red[(lr * 8u + t) * 16u + i];
+        for (uint i = 0u; i < 16u; i++) s += red[(lr * MAXPC + t) * 16u + i];
         uint pi = ps + t;
 #ifdef DS
         if (p.oai == 1u) s += p.eb.v[bb + r];

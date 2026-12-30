@@ -864,7 +864,7 @@ fn model_load(api: &Arc<Api>) -> Result<(), Fail> {
     }
     let context = api.context;
     let api2 = Arc::clone(api);
-    let spawned = std::thread::Builder::new().name("lmx-model-load".into()).spawn(move || {
+    let spawned = std::thread::Builder::new().name("tierfall-model-load".into()).spawn(move || {
         let _slot = slot;
         if let Err(e) = crate::load(&api2.state, &model, context, variant.as_deref(), true) {
             crate::telemetry::load_failed(&e);
@@ -886,8 +886,9 @@ fn chat(stream: &mut TcpStream, body: &[u8], api: &Arc<Api>) -> Result<(), Fail>
     let Some(slot) = take_slot(api, stream, SLOT_WAIT)? else { return Ok(()) };
 
     // Keeps the idle watch away until the generation is listed in `gens`.
+    let switching = crate::lock(&api.state).model.as_ref().map(|m| m.id != model).unwrap_or(true);
     crate::lock(&api.state).last_activity = Instant::now();
-    if !crate::telemetry::is_loaded() {
+    if switching || !crate::telemetry::is_loaded() {
         crate::telemetry::set_loading();
     }
     if let Err(e) = crate::load(&api.state, &model, api.context, api.variant.as_deref(), true) {

@@ -64,6 +64,8 @@ pub const MODELS: &[ModelSpec] = &[
         kv_kb_per_token: 11.5,
         max_context: 1 << 20,
         variants: &[
+            Variant { id: "sc117-gsq-iq3_s", label: "GSQ-RCO IQ3_S", note: "Default Tierfall quant (~3.4 bpw experts, fits 6 GB VRAM + 256K-512K host-KV)", expert_bpw: 3.44, body_bpw: 6.5, download_gb: 28.1, dir: "sc117-gsq-iq3_s", quality: 3 },
+            Variant { id: "sc117-ud-iq4_xs", label: "UD-IQ4_XS", note: "Higher-quality 4-bit quant (~4.25 bpw experts)", expert_bpw: 4.25, body_bpw: 6.5, download_gb: 32.0, dir: "sc117-ud-iq4_xs", quality: 4 },
             Variant { id: "q4_k_m", label: "Standard 4-bit", note: "Q4_K_M from ggml-org", expert_bpw: 4.5, body_bpw: 8.7, download_gb: 32.9, dir: "ggml-org-Q4_K_M", quality: 3 },
             Variant { id: "ud_iq2_xxs", label: "Compact 2-bit", note: "UD-IQ2_XXS from Unsloth, made for 16 GB RAM", expert_bpw: 2.31, body_bpw: 8.5, download_gb: 23.4, dir: "unsloth-UD-IQ2_XXS", quality: 1 },
             Variant { id: "ud_q5_k_m", label: "High 5-bit", note: "UD-Q5_K_M from Unsloth, made for 32 GB RAM", expert_bpw: 5.6, body_bpw: 8.5, download_gb: 42.4, dir: "unsloth-UD-Q5_K_M", quality: 4 },

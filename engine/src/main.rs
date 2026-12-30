@@ -1,16 +1,11 @@
 mod api;
 mod catalog;
-mod desktop;
 mod turbo;
-mod turbodata;
-mod trainer;
-mod tools;
 mod fetch;
 mod gguf;
 mod gmodel;
 mod gpu;
 mod hw;
-mod image;
 mod ipc;
 mod iq1grid;
 #[cfg(test)]
@@ -33,14 +28,11 @@ mod ngpool;
 mod neon;
 mod pool;
 mod quant;
-mod leash;
 mod runtime;
 mod simd;
 mod tokenizer;
 mod telemetry;
 mod tuner;
-mod tts;
-mod whisper;
 #[cfg(windows)]
 #[path = "win32.rs"]
 mod os;
@@ -55,14 +47,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const PROTOCOL: u32 = 1;
 
 struct LoadedModel {
     id: String,
     variant: Option<String>,
     context: usize,
     turbo: bool,
-    since: Instant,
     engine: Arc<runtime::Engine>,
 }
 
@@ -85,10 +75,7 @@ pub fn compute_threads() -> usize {
 
 struct State {
     hw: Option<hw::HwReport>,
-    bench: Option<hw::BenchReport>,
-    bench_running: bool,
     gens: HashMap<String, Arc<AtomicBool>>,
-    agents: HashMap<String, std::sync::mpsc::Sender<runtime::AgentMsg>>,
     model: Option<LoadedModel>,
     last_activity: Instant,
     idle_unload_secs: u64,
@@ -98,10 +85,7 @@ impl Default for State {
     fn default() -> Self {
         State {
             hw: None,
-            bench: None,
-            bench_running: false,
             gens: HashMap::new(),
-            agents: HashMap::new(),
             model: None,
             last_activity: Instant::now(),
             idle_unload_secs: 0,
@@ -115,20 +99,6 @@ fn lock(s: &Shared) -> std::sync::MutexGuard<'_, State> {
     s.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn hello() -> Json {
-    Json::obj()
-        .set("type", "hello")
-        .set("engine", "tierfall-engine")
-        .set("version", VERSION)
-        .set("protocol", PROTOCOL)
-        .set("phase", 1)
-        .set("inference", true)
-}
-
-fn error(id: Option<&str>, msg: impl Into<String>) -> Json {
-    Json::obj().set("type", "error").set("id", id).set("message", msg.into())
-}
-
 fn ensure_hw(state: &Shared) -> hw::HwReport {
     if let Some(h) = lock(state).hw.clone() {
         return h;
@@ -136,22 +106,6 @@ fn ensure_hw(state: &Shared) -> hw::HwReport {
     let h = hw::probe();
     lock(state).hw = Some(h.clone());
     h
-}
-
-fn model_state(s: &State, reason: &str) -> Json {
-    Json::obj()
-        .set("type", "model_state")
-        .set("loaded", s.model.is_some())
-        .set("model", s.model.as_ref().map(|m| m.id.clone()))
-        .set("loaded_secs", s.model.as_ref().map(|m| m.since.elapsed().as_secs()))
-        .set("context", s.model.as_ref().map(|m| m.context))
-        .set("variant", s.model.as_ref().and_then(|m| m.variant.clone()))
-        .set("turbo", s.model.as_ref().map(|m| m.engine.turbo))
-        .set("gpu_off", s.model.as_ref().and_then(|m| m.engine.slow.clone()))
-        .set("idle_unload_secs", s.idle_unload_secs)
-        .set("image", image::ACTIVE.load(Ordering::SeqCst))
-        .set("image_busy", image::BUSY.load(Ordering::SeqCst))
-        .set("reason", reason)
 }
 
 fn unload(s: &mut State) -> bool {
@@ -167,29 +121,16 @@ fn unload(s: &mut State) -> bool {
 
 const DEFAULT_CONTEXT: usize = 32768;
 
-fn turbo_of(msg: &Json) -> bool {
-    msg.bool_of("turbo").unwrap_or(true)
-}
-
-fn context_of(msg: &Json) -> usize {
-    msg.num_of("context").map(|v| (v as usize).clamp(2048, 1 << 20)).unwrap_or(DEFAULT_CONTEXT)
-}
-
 fn load(state: &Shared, id: &str, context: usize, variant: Option<&str>, turbo: bool) -> Result<(), String> {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     if lock(state).model.as_ref().map(|m| m.id == id && m.context == context && m.turbo == turbo && variant.map(|v| runtime::variant_for(id, v) == m.variant).unwrap_or(true)).unwrap_or(false) {
         return Ok(());
     }
-    if image::BUSY.load(Ordering::SeqCst) {
-        return Err("An image is being made right now. Wait for it to finish, or stop it in the Image tab.".into());
-    }
     unload(&mut lock(state));
-    image::ACTIVE.store(false, Ordering::SeqCst);
     let prefer = {
         let h = ensure_hw(state);
-        let bench = lock(state).bench.clone();
-        let b = tuner::Budget::from(&h, bench.as_ref());
+        let b = tuner::Budget::from(&h, None);
         variant.map(|v| v.to_string()).or_else(|| catalog::MODELS.iter().find(|m| m.id == id).and_then(|m| tuner::best_plan(m, &b)).map(|p| p.pack_id.to_string()))
     };
     let (engine, used) = runtime::load(id, compute_threads(), context, prefer.as_deref(), turbo)?;
@@ -201,457 +142,9 @@ fn load(state: &Shared, id: &str, context: usize, variant: Option<&str>, turbo: 
     runtime::WARMING.store(true, Ordering::Relaxed);
     std::thread::spawn(move || runtime::warm(weak));
     let mut s = lock(state);
-    s.model = Some(LoadedModel { id: id.to_string(), variant: used, context, turbo, since: Instant::now(), engine });
+    s.model = Some(LoadedModel { id: id.to_string(), variant: used, context, turbo, engine });
     s.last_activity = Instant::now();
     Ok(())
-}
-
-fn memory_report(state: &Shared) -> Json {
-    let (ws, _private) = os::process_memory().unwrap_or((0, 0));
-    let gpu = ensure_hw(state).primary_gpu().map(|g| g.index);
-    let vram = gpu.and_then(hw::gpu::process_vram_usage);
-    let s = lock(state);
-    Json::obj()
-        .set("type", "memory")
-        .set("ram_mb", ws as f64 / 1048576.0)
-        .set("working_set_mb", ws as f64 / 1048576.0)
-        .set("vram_mb", vram.map(|v| v as f64 / 1048576.0))
-        .set("loaded", s.model.is_some())
-        .set("model", s.model.as_ref().map(|m| m.id.clone()))
-}
-
-fn handle(msg: Json, state: &Shared) {
-    let typ = msg.str_of("type").unwrap_or("").to_string();
-    let id = msg.str_of("id").map(str::to_string);
-    match typ.as_str() {
-        "hello" => {
-            let downloaded: Vec<Json> = catalog::MODELS.iter().filter(|m| runtime::find_model_file(m.id).is_some()).map(|m| Json::from(m.id)).collect();
-            ipc::send(&hello().set("id", id.as_deref()).set("downloaded", downloaded));
-            ipc::send(&model_state(&lock(state), "status"));
-        }
-
-        "probe" => {
-            let state = Arc::clone(state);
-            std::thread::spawn(move || {
-                let h = hw::probe();
-                lock(&state).hw = Some(h.clone());
-                let bench = lock(&state).bench.clone();
-                ipc::send(
-                    &Json::obj()
-                        .set("type", "probe_result")
-                        .set("id", id.as_deref())
-                        .set("hw", h.to_json())
-                        .set("plan", tuner::recommend(&h, bench.as_ref())),
-                );
-            });
-        }
-
-        "bench" => {
-            {
-                let mut s = lock(state);
-                if s.bench_running {
-                    ipc::send(&error(id.as_deref(), "benchmark already running"));
-                    return;
-                }
-                s.bench_running = true;
-            }
-            let state = Arc::clone(state);
-            std::thread::spawn(move || {
-                let h = ensure_hw(&state);
-                let idc = id.clone();
-                let b = hw::bench(&h, |stage, frac| {
-                    ipc::send(&Json::obj().set("type", "bench_progress").set("id", idc.as_deref()).set("stage", stage).set("progress", frac));
-                });
-                {
-                    let mut s = lock(&state);
-                    s.bench = Some(b.clone());
-                    s.bench_running = false;
-                }
-                ipc::send(
-                    &Json::obj()
-                        .set("type", "bench_result")
-                        .set("id", id.as_deref())
-                        .set("bench", b.to_json())
-                        .set("plan", tuner::recommend(&h, Some(&b))),
-                );
-            });
-        }
-
-        "recommend" => {
-            let h = ensure_hw(state);
-            let bench = lock(state).bench.clone();
-            ipc::send(&Json::obj().set("type", "plan").set("id", id.as_deref()).set("plan", tuner::recommend(&h, bench.as_ref())));
-        }
-
-        "config" => {
-            let mut s = lock(state);
-            if let Some(secs) = msg.num_of("idle_unload_secs") {
-                s.idle_unload_secs = secs.max(0.0) as u64;
-            }
-            ipc::send(&model_state(&s, "config"));
-        }
-
-        "load" => {
-            let Some(model) = msg.str_of("model") else {
-                ipc::send(&error(id.as_deref(), "load needs a model id"));
-                return;
-            };
-            if let Err(e) = load(state, model, context_of(&msg), msg.str_of("variant"), turbo_of(&msg)) {
-                ipc::send(&error(id.as_deref(), e));
-            }
-            ipc::send(&model_state(&lock(state), "user").set("id", id.as_deref()));
-        }
-
-        "transcribe" => {
-            let pcm = whisper::b64(msg.str_of("pcm").unwrap_or(""));
-            let variant = msg.str_of("variant").unwrap_or("").to_string();
-            let lang = msg.str_of("lang").map(str::to_string);
-            let rid = id.clone();
-            std::thread::spawn(move || match whisper::run(&variant, &pcm, lang.as_deref(), compute_threads()) {
-                Ok((text, l, ms)) => ipc::send(&Json::obj().set("type", "transcript").set("id", rid.as_deref()).set("text", text.as_str()).set("lang", l.as_str()).set("ms", ms)),
-                Err(e) => ipc::send(&error(rid.as_deref(), e)),
-            });
-        }
-
-        "tts" => {
-            let voice = msg.str_of("voice").unwrap_or("us-male").to_string();
-            let speed = msg.num_of("speed").unwrap_or(1.0) as f32;
-            let dir = msg.str_of("dir").unwrap_or("").to_string();
-            let lines: Vec<String> = msg.get("lines").and_then(|l| l.as_arr()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-            let files: Vec<String> = msg.get("files").and_then(|l| l.as_arr()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-            let rid = id.clone();
-            std::thread::spawn(move || {
-                let th = compute_threads();
-                let mut out = Vec::new();
-                for (i, line) in lines.iter().enumerate() {
-                    match tts::speak(line, &voice, speed, th) {
-                        Ok(sp) => {
-                            let file = files.get(i).map(std::path::PathBuf::from).unwrap_or_else(|| std::path::Path::new(&dir).join(format!("voice-{i}.wav")));
-                            if let Err(e) = tts::wav(&file, &sp.audio) {
-                                ipc::send(&error(rid.as_deref(), e));
-                                return;
-                            }
-                            let words: Vec<Json> = sp.words.iter().map(|(w, a, b)| Json::Arr(vec![Json::from(w.as_str()), Json::from(*a), Json::from(*b)])).collect();
-                            out.push(Json::obj().set("file", file.to_string_lossy().to_string()).set("dur", sp.audio.len() as f64 / tts::RATE as f64).set("words", words));
-                            ipc::send(&Json::obj().set("type", "tts_progress").set("id", rid.as_deref()).set("done", (i + 1) as f64).set("total", lines.len() as f64));
-                        }
-                        Err(e) => {
-                            ipc::send(&error(rid.as_deref(), e));
-                            return;
-                        }
-                    }
-                }
-                ipc::send(&Json::obj().set("type", "tts_done").set("id", rid.as_deref()).set("lines", out));
-            });
-        }
-
-        "prime" => {
-            let effort = tokenizer::Effort::parse(msg.str_of("effort").unwrap_or("off")).unwrap_or(tokenizer::Effort::Off);
-            let video = msg.bool_of("video").unwrap_or(false);
-            let engine = lock(state).model.as_ref().map(|m| Arc::clone(&m.engine));
-            if let Some(engine) = engine {
-                let shared = Arc::clone(state);
-                std::thread::spawn(move || {
-                    let engine = if cfg!(target_os = "macos") {
-                        let held = Arc::downgrade(&engine);
-                        drop(engine);
-                        while held.strong_count() > 0 && (runtime::WARMING.load(Ordering::Relaxed) || !lock(&shared).gens.is_empty()) {
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
-                        let Some(engine) = held.upgrade() else { return };
-                        engine
-                    } else {
-                        engine
-                    };
-                    let t = Instant::now();
-                    let r = runtime::prime(&engine, effort, video);
-                    if !runtime::has_tool_base(&engine, effort, video) {
-                        ipc::send(&Json::obj().set("type", "prime_stopped"));
-                    }
-                    match r {
-                        Ok(true) => {
-                            ipc::log("info", format!("tool prefix cached in {:.1}s", t.elapsed().as_secs_f64()));
-                            runtime::settle(&engine);
-                        }
-                        Ok(false) => {}
-                        Err(e) => ipc::log("error", format!("tool prefix cache failed: {e}")),
-                    }
-                });
-            }
-        }
-
-        "pc_prime" => {
-            let session = msg.str_of("session").unwrap_or("").to_string();
-            let effort = tokenizer::Effort::parse(msg.str_of("effort").unwrap_or("off")).unwrap_or(tokenizer::Effort::Off);
-            let messages = runtime::parse_messages(&msg);
-            let engine = {
-                let mut s = lock(state);
-                s.last_activity = Instant::now();
-                s.model.as_ref().map(|m| Arc::clone(&m.engine))
-            };
-            let shared = Arc::clone(state);
-            std::thread::spawn(move || {
-                let t = Instant::now();
-                while !lock(&shared).gens.is_empty() && t.elapsed() < Duration::from_millis(1500) {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                let engine = engine.filter(|_| lock(&shared).gens.is_empty());
-                let ok = match engine.map(|e| runtime::pc_prime(&e, &session, messages, effort)) {
-                    Some(Ok((n, all))) => {
-                        ipc::log("info", format!("screen read ahead: {n} of {all} tokens in {:.1}s", t.elapsed().as_secs_f64()));
-                        true
-                    }
-                    Some(Err(e)) => {
-                        ipc::log("error", format!("screen read ahead failed: {e}"));
-                        false
-                    }
-                    None => false,
-                };
-                ipc::send(&Json::obj().set("type", "pc_primed").set("id", id.as_deref()).set("ok", ok).set("ms", t.elapsed().as_millis() as u64));
-            });
-        }
-
-        "unload" => {
-            if image::BUSY.load(Ordering::SeqCst) {
-                ipc::send(&error(id.as_deref(), "An image is being made right now. Stop it first."));
-                return;
-            }
-            let mut s = lock(state);
-            unload(&mut s);
-            image::ACTIVE.store(false, Ordering::SeqCst);
-            ipc::send(&model_state(&s, "user").set("id", id.as_deref()));
-        }
-
-        "image_load" => {
-            if !lock(state).gens.is_empty() {
-                ipc::send(&error(id.as_deref(), "The chat is still answering. Load the image model when it is done."));
-                return;
-            }
-            let mut s = lock(state);
-            unload(&mut s);
-            image::ACTIVE.store(image::files().is_some(), Ordering::SeqCst);
-            ipc::send(&model_state(&s, "user").set("id", id.as_deref()));
-        }
-
-        "memory" => {
-            let state = Arc::clone(state);
-            std::thread::spawn(move || ipc::send(&memory_report(&state).set("id", id.as_deref())));
-        }
-
-        "image" => {
-            let Some(iid) = id.clone() else {
-                ipc::send(&error(None, "image needs an id"));
-                return;
-            };
-            if !lock(state).gens.is_empty() {
-                ipc::send(&error(Some(&iid), "The chat is still answering. Make the image when it is done."));
-                return;
-            }
-            if image::BUSY.swap(true, Ordering::SeqCst) {
-                ipc::send(&error(Some(&iid), "An image is already being made. Wait for it or stop it."));
-                return;
-            }
-            image::CANCEL.store(false, Ordering::SeqCst);
-            let job = image::Job {
-                prompt: msg.str_of("prompt").unwrap_or("").to_string(),
-                width: msg.num_of("width").unwrap_or(1024.0).max(0.0) as usize,
-                height: msg.num_of("height").unwrap_or(1024.0).max(0.0) as usize,
-                seed: msg.num_of("seed").map(|v| v.max(0.0) as u64).unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7) % 4_294_967_291),
-                out: std::path::PathBuf::from(msg.str_of("out").unwrap_or("")),
-                variant: msg.str_of("variant").map(str::to_string),
-                init: msg.str_of("init").filter(|s| !s.is_empty()).map(std::path::PathBuf::from),
-                init_step: msg.num_of("init_step").unwrap_or(4.0).max(0.0) as usize,
-                latent_out: msg.str_of("latent_out").filter(|s| !s.is_empty()).map(std::path::PathBuf::from),
-            };
-            if job.out.as_os_str().is_empty() {
-                image::BUSY.store(false, Ordering::SeqCst);
-                ipc::send(&error(Some(&iid), "image needs an output path"));
-                return;
-            }
-            {
-                let mut s = lock(state);
-                unload(&mut s);
-                image::ACTIVE.store(true, Ordering::SeqCst);
-                ipc::send(&model_state(&s, "image"));
-            }
-            let gidx = ensure_hw(state).primary_gpu().map(|g| g.index);
-            let st = Arc::clone(state);
-            std::thread::spawn(move || {
-                let r = match gidx {
-                    Some(gi) => image::generate(&job, gi, &mut |stage, frac| ipc::send(&Json::obj().set("type", "image_progress").set("id", iid.as_str()).set("stage", stage).set("progress", frac as f64))),
-                    None => Err("No graphics card was found.".to_string()),
-                };
-                image::BUSY.store(false, Ordering::SeqCst);
-                ipc::send(&model_state(&lock(&st), "image"));
-                match r {
-                    Ok(d) => ipc::send(&Json::obj().set("type", "image_done").set("id", iid.as_str()).set("path", job.out.to_string_lossy().as_ref()).set("width", d.width).set("height", d.height).set("seed", d.seed as f64).set("ms", d.ms)),
-                    Err(e) if e == "stopped" => ipc::send(&Json::obj().set("type", "image_done").set("id", iid.as_str()).set("cancelled", true)),
-                    Err(e) => ipc::send(&error(Some(&iid), e)),
-                }
-            });
-        }
-
-        "image_stop" => {            image::CANCEL.store(true, Ordering::SeqCst);
-        }
-
-        "image_status" => {
-            let f = image::files();
-            ipc::send(&Json::obj().set("type", "image_status").set("id", id.as_deref()).set("ready", f.is_some()).set("busy", image::BUSY.load(Ordering::SeqCst)).set("dir", image::dir().to_string_lossy().as_ref()));
-        }
-
-        "generate" => {
-            runtime::PRIME_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
-            let Some(gid) = id.clone() else {
-                ipc::send(&error(None, "generate needs an id"));
-                return;
-            };
-            if image::BUSY.load(Ordering::SeqCst) {
-                ipc::send(&error(Some(&gid), "An image is being made right now. Wait for it to finish, then send your message again."));
-                return;
-            }
-            let cancel = Arc::new(AtomicBool::new(false));
-            let wanted = msg.str_of("model").map(str::to_string);
-            let want_variant = msg.str_of("variant").map(str::to_string);
-            if msg.get("agent").and_then(|a| a.bool_of("pc")).unwrap_or(false) && !wanted.as_deref().unwrap_or("").starts_with("qwen4") {
-                ipc::send(&error(Some(&gid), "PC Maxxer works with Qwen 4 only."));
-                return;
-            }
-            if msg.get("agent").and_then(|a| a.bool_of("video")).unwrap_or(false) && !wanted.as_deref().unwrap_or("").starts_with("qwen") {
-                ipc::send(&error(Some(&gid), "Videos work with Qwen models only."));
-                return;
-            }
-            let resolved = wanted.as_deref().zip(want_variant.as_deref()).map(|(m, v)| runtime::variant_for(m, v));
-            let mismatch = {
-                let s = lock(state);
-                match (&s.model, &wanted) {
-                    (None, _) => true,
-                    (Some(m), Some(w)) => &m.id != w || resolved.as_ref().map(|v| v != &m.variant).unwrap_or(false),
-                    _ => false,
-                }
-            };
-            if mismatch {
-                let model = wanted.unwrap_or_else(|| "qwen4-35b-a3b".to_string());
-                let r = load(state, &model, context_of(&msg), want_variant.as_deref(), turbo_of(&msg));
-                ipc::send(&model_state(&lock(state), "auto"));
-                if let Err(e) = r {
-                    ipc::send(&error(Some(&gid), e));
-                    return;
-                }
-            }
-            let engine = {
-                let mut s = lock(state);
-                s.last_activity = Instant::now();
-                let Some(engine) = s.model.as_ref().map(|m| Arc::clone(&m.engine)) else {
-                    drop(s);
-                    ipc::send(&error(Some(&gid), "The model is off."));
-                    return;
-                };
-                s.gens.insert(gid.clone(), Arc::clone(&cancel));
-                engine
-            };
-            let max_tokens = msg.num_of("max_tokens").map(|v| v as usize).unwrap_or(usize::MAX);
-            let state = Arc::clone(state);
-            let messages = runtime::parse_messages(&msg);
-            let on_pc = msg.get("agent").and_then(|a| a.bool_of("pc")).unwrap_or(false);
-            let effort = if on_pc { tokenizer::Effort::Off } else { msg.str_of("effort").and_then(tokenizer::Effort::parse).unwrap_or(tokenizer::Effort::Off) };
-            let mut params = runtime::GenParams::for_effort(effort, max_tokens);
-            params.think_limit = msg.num_of("think_limit").map(|v| v.max(0.0) as usize).unwrap_or(0);
-            params.summary = msg.bool_of("summary").unwrap_or(false);
-            params.fold = msg.bool_of("fold").unwrap_or(false);
-            params.plain = msg.bool_of("plain").unwrap_or(false);
-            params.name = msg.bool_of("name").unwrap_or(false);
-            params.real = !turbo_of(&msg);
-            let agent = msg.get("agent").map(|a| {
-                let mut cfg = tools::AgentCfg::new(a.str_of("workspace").map(std::path::PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(default_workspace));
-                cfg.allow = a.get("allow").and_then(|v| v.as_arr()).map(|v| v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-                cfg.bypass = a.bool_of("bypass").unwrap_or(false);
-                cfg.video = a.bool_of("video").unwrap_or(false);
-                cfg.pc = a.bool_of("pc").unwrap_or(false);
-                cfg.used = a.bool_of("used").unwrap_or(false);
-                cfg.session = a.str_of("session").unwrap_or("").to_string();
-                cfg.skills = a.get("skills").and_then(|v| v.as_arr()).map(|v| v.iter().filter_map(|x| x.as_str().map(std::path::PathBuf::from)).filter(|p| p.is_dir()).collect()).unwrap_or_default();
-                if cfg.pc {
-                    cfg.video = false;
-                    cfg.bypass = true;
-                }
-                if let Some(r) = a.get("research") {
-                    cfg.web_max = r.num_of("lookups").map(|v| v.clamp(1.0, 100.0) as usize).unwrap_or(cfg.web_max);
-                    cfg.web_secs = r.num_of("secs").map(|v| v.clamp(20.0, 7200.0) as u64).unwrap_or(cfg.web_secs);
-                }
-                cfg
-            });
-            let asked = &messages[..messages.len() - (params.summary as usize).min(messages.len())];
-            let wanted = tools::wants_tools(asked);
-            let always = tokenizer::supports_tools(&engine.tok) && !engine.tok.lfm_tools;
-            let agent = agent.filter(|c| always || wanted || c.used || c.video || c.pc || !c.skills.is_empty()).map(|c| tools::AgentCfg { used: c.used || wanted, asked: String::new(), ..c });
-            match agent {
-                Some(cfg) => {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    lock(&state).agents.insert(gid.clone(), tx);
-                    std::thread::spawn(move || {
-                        runtime::await_warm(&cancel);
-                        runtime::generate_agent(engine, gid.clone(), messages, params, cancel, cfg, rx);
-                        let mut s = lock(&state);
-                        s.gens.remove(&gid);
-                        s.agents.remove(&gid);
-                        s.last_activity = Instant::now();
-                    });
-                }
-                None => {
-                    std::thread::spawn(move || {
-                        runtime::await_warm(&cancel);
-                        runtime::generate(engine, gid.clone(), messages, params, cancel);
-                        let mut s = lock(&state);
-                        s.gens.remove(&gid);
-                        s.last_activity = Instant::now();
-                    });
-                }
-            }
-        }
-
-        "tool_decision" | "tool_output" | "tool_answer" => {
-            let Some(call) = msg.str_of("call").map(str::to_string) else { return };
-            let am = match typ.as_str() {
-                "tool_decision" => runtime::AgentMsg::Decision { call, allow: msg.bool_of("allow").unwrap_or(false), always: msg.bool_of("always").unwrap_or(false) },
-                "tool_output" => runtime::AgentMsg::Output { call, ok: msg.bool_of("ok").unwrap_or(false), text: msg.str_of("text").unwrap_or("").to_string(), title: msg.str_of("title").map(str::to_string), model: msg.str_of("model").map(str::to_string), path: msg.str_of("path").map(str::to_string), added: msg.num_of("added").unwrap_or(0.0) as usize, removed: msg.num_of("removed").unwrap_or(0.0) as usize },
-                _ => runtime::AgentMsg::Answer { call, text: msg.str_of("text").unwrap_or("").to_string() },
-            };
-            if let Some(tx) = id.as_deref().and_then(|i| lock(state).agents.get(i).cloned()) {
-                let _ = tx.send(am);
-            }
-        }
-
-        "task_stop" => {
-            let ok = msg.str_of("task").map(tools::stop_task).unwrap_or(false);
-            ipc::send(&Json::obj().set("type", "task_stopped").set("id", id.as_deref()).set("ok", ok));
-        }
-
-        "task_output" => {
-            let task = msg.str_of("task").unwrap_or("");
-            ipc::send(&Json::obj().set("type", "task_output").set("id", id.as_deref()).set("task", task).set("text", tools::task_output(task)));
-        }
-
-        "cancel" => {
-            if let Some(flag) = id.as_deref().and_then(|i| lock(state).gens.get(i).cloned()) {
-                flag.store(true, Ordering::Relaxed);
-            }
-        }
-
-        "shutdown" => {
-            unload(&mut lock(state));
-            std::process::exit(0);
-        }
-
-        other => ipc::send(&error(id.as_deref(), format!("unknown message type '{other}'"))),
-    }
-}
-
-fn default_workspace() -> std::path::PathBuf {
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("."));
-    let docs = home.join("Documents");
-    let ws = if docs.is_dir() { docs.join("Tierfall") } else { home.join("Tierfall") };
-    let _ = std::fs::create_dir_all(&ws);
-    ws
 }
 
 fn spawn_idle_watch(state: Shared) {
@@ -661,43 +154,9 @@ fn spawn_idle_watch(state: Shared) {
         let limit = s.idle_unload_secs;
         if limit > 0 && s.model.is_some() && s.gens.is_empty() && s.last_activity.elapsed() >= Duration::from_secs(limit) {
             unload(&mut s);
-            ipc::send(&model_state(&s, "idle"));
+            ipc::log("info", "model unloaded after idle timeout");
         }
     });
-}
-
-fn spawn_parent_watch(pid: u32) {
-    std::thread::spawn(move || {
-        os::wait_for_process_exit(pid);
-        ipc::log("info", "app process exited; engine shutting down");
-        std::process::exit(0);
-    });
-}
-
-fn serve(parent_pid: Option<u32>) {
-    ipc::log("info", format!("tierfall-engine {VERSION} serving with {} compute threads", compute_threads()));
-    desktop::restore_cursor();
-    if let Some(pid) = parent_pid {
-        spawn_parent_watch(pid);
-    }
-    pool::init(compute_threads());
-    ipc::send(&hello());
-    let state: Shared = Arc::new(Mutex::new(State::default()));
-    spawn_idle_watch(Arc::clone(&state));
-    let stdin = std::io::stdin();
-    let mut input = stdin.lock();
-    loop {
-        match ipc::read_frame(&mut input) {
-            Ok(Some(msg)) => handle(msg, &state),
-            Ok(None) => break,
-            Err(e) => {
-                ipc::log("error", format!("bad frame from app: {e}"));
-                break;
-            }
-        }
-    }
-    unload(&mut lock(&state));
-    std::process::exit(0);
 }
 
 fn gpu_mv_cli(path: &str, name: &str, nb: usize) -> Result<(), String> {
@@ -1299,11 +758,12 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg_f = |i: usize| args.get(i).and_then(|s| s.parse::<f64>().ok());
     match args.first().map(String::as_str) {
-        None | Some("serve") | Some("--parent-pid") => {
-            let pid = args.iter().position(|a| a == "--parent-pid").and_then(|i| args.get(i + 1)).and_then(|p| p.parse().ok());
-            serve(pid);
+        None | Some("--help") | Some("-h") => {
+            eprintln!("usage: tierfall-engine <api|probe|bench|simulate|inspect|meta|tokenize|chat-ids|tensor-stats|download|generate|template|bench-experts|dq-cmp|gpu-mv|--version>");
+            std::process::exit(if args.is_empty() { 2 } else { 0 });
         }
         Some("api") => {
+            os::install_oom_guard();
             let mut port: u16 = std::env::var("LMX_API_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(8787);
             let mut model = std::env::var("LMX_API_MODEL").ok().filter(|s| !s.is_empty());
             let mut context = DEFAULT_CONTEXT;
@@ -1324,112 +784,6 @@ fn main() {
                 }
             }
             api::run(port, model.as_deref(), context, idle.saturating_mul(60), variant.as_deref());
-        }
-        Some("pc") => {
-            desktop::arm();
-            let mut calls = vec![tokenizer::ToolCall { name: "computer".into(), args: Vec::new() }];
-            for a in args.iter().skip(1) {
-                if a == "then" {
-                    calls.push(tokenizer::ToolCall { name: "computer".into(), args: Vec::new() });
-                } else if let Some((k, v)) = a.split_once('=') {
-                    calls.last_mut().unwrap().args.push((k.to_string(), v.to_string()));
-                } else {
-                    calls.last_mut().unwrap().args.push(("action".into(), a.clone()));
-                }
-            }
-            for call in calls.iter_mut() {
-                if !call.args.iter().any(|(k, _)| k == "action") {
-                    call.args.push(("action".into(), "look".into()));
-                }
-                if let Some(want) = call.args.iter().find(|(k, _)| k == "require").map(|(_, v)| v.clone()) {
-                    let now = desktop::look().unwrap_or_default();
-                    let first = now.lines().next().unwrap_or("").to_lowercase();
-                    if !first.contains(&want.to_lowercase()) {
-                        eprintln!("stopped: active window is not \"{want}\"\n{}", now.lines().next().unwrap_or(""));
-                        std::process::exit(2);
-                    }
-                }
-                let t0 = Instant::now();
-                match desktop::act(call) {
-                    Ok(text) => println!("{text}\n({} ms)\n", t0.elapsed().as_millis()),
-                    Err(e) => {
-                        eprintln!("{e}");
-                        std::process::exit(1);
-                    }
-                }
-            }
-        }
-        Some("tts") => {
-            let (Some(voice), Some(out), Some(text)) = (args.get(1), args.get(2), args.get(3)) else {
-                eprintln!("usage: tierfall-engine tts <voice> <out.wav> <text> [check|phonemes]");
-                std::process::exit(2);
-            };
-            let mode = args.get(4).map(String::as_str).unwrap_or("");
-            if mode == "phonemes" {
-                match tts::phonemes_of(text, voice) {
-                    Ok(p) => println!("{p}"),
-                    Err(e) => eprintln!("{e}"),
-                }
-                return;
-            }
-            let t0 = Instant::now();
-            match tts::speak(text, voice, 1.0, compute_threads()) {
-                Ok(sp) => {
-                    let secs = sp.audio.len() as f64 / tts::RATE as f64;
-                    let peak = sp.audio.iter().fold(0f32, |a, b| a.max(b.abs()));
-                    let rms = (sp.audio.iter().map(|v| v * v).sum::<f32>() / sp.audio.len().max(1) as f32).sqrt();
-                    println!("{secs:.2} s of audio in {} ms, peak {peak:.3}, rms {rms:.4}", t0.elapsed().as_millis());
-                    for (w, a, b) in &sp.words {
-                        println!("  {w} {a:.2}-{b:.2}");
-                    }
-                    if let Err(e) = tts::wav(std::path::Path::new(out), &sp.audio) {
-                        eprintln!("{e}");
-                    }
-                    if mode == "check" {
-                        match whisper::run("small", &tts::to_pcm16k(&sp.audio), Some("en"), compute_threads()) {
-                            Ok((heard, _, _)) => println!("heard: {heard}"),
-                            Err(e) => eprintln!("whisper: {e}"),
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("{e}");
-                    std::process::exit(1);
-                }
-            }
-        }
-        Some("image") => {
-            let (Some(prompt), Some(out)) = (args.get(1), args.get(2)) else {
-                eprintln!("usage: tierfall-engine image <prompt> <out.png> [width] [height] [seed]");
-                std::process::exit(2);
-            };
-            let env_path = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
-            let job = image::Job {
-                prompt: prompt.clone(),
-                width: arg_f(3).unwrap_or(1024.0) as usize,
-                height: arg_f(4).unwrap_or(1024.0) as usize,
-                seed: arg_f(5).unwrap_or(42.0) as u64,
-                out: std::path::PathBuf::from(out),
-                variant: args.get(6).cloned(),
-                init: env_path("LMX_IMG_INIT"),
-                init_step: std::env::var("LMX_IMG_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
-                latent_out: env_path("LMX_IMG_LAT"),
-            };
-            let gi = hw::probe().primary_gpu().map(|g| g.index).unwrap_or(0);
-            let mut last = String::new();
-            match image::generate(&job, gi, &mut |stage, frac| {
-                let s = format!("{stage} {:.0}%", frac * 100.0);
-                if s != last {
-                    eprintln!("[image] {s}");
-                    last = s;
-                }
-            }) {
-                Ok(d) => println!("saved {} ({}x{}, seed {}) in {:.1} s", out, d.width, d.height, d.seed, d.ms / 1000.0),
-                Err(e) => {
-                    eprintln!("image failed: {e}");
-                    std::process::exit(1);
-                }
-            }
         }
         Some("probe") => {            let h = hw::probe();
             println!("{}", Json::obj().set("hw", h.to_json()).set("plan", tuner::recommend(&h, None)));
@@ -1567,6 +921,7 @@ fn main() {
             std::process::exit(fetch::run(std::path::Path::new(p)));
         }
         Some("generate") => {
+            os::install_oom_guard();
             let (Some(p), Some(msg)) = (args.get(1), args.get(2)) else {
                 eprintln!("usage: tierfall-engine generate <first-shard.gguf> <message> [max_new_tokens] [xhigh|high|low|off]");
                 std::process::exit(2);
@@ -1588,30 +943,6 @@ fn main() {
             Some(Err(e)) => eprintln!("error: {e}"),
             None => eprintln!("usage: tierfall-engine template <gguf>"),
         },
-        Some("agent-prompt") => match args.get(1).map(gguf::Gguf::open) {
-            Some(Ok(g)) => {
-                let t = tokenizer::Tokenizer::from_gguf(&g).expect("tokenizer");
-                let cfg = tools::AgentCfg::new(default_workspace());
-                let msgs = [tokenizer::ChatMessage::new("system", tools::STATIC_PROMPT), tokenizer::ChatMessage::new("system", tools::system_prompt(&cfg)), tokenizer::ChatMessage::new("user", "List the files here.")];
-                let plain = tokenizer::chat_prompt(&t, &msgs[2..], tokenizer::Effort::Off).map(|v| v.len()).unwrap_or(0);
-                let base = tokenizer::chat_prompt_full(&t, &msgs[..1], tokenizer::Effort::Off, Some(&tools::schema(false)), false).map(|v| v.len()).unwrap_or(0);
-                let full = tokenizer::chat_prompt_with(&t, &msgs, tokenizer::Effort::Off, Some(&tools::schema(false))).map(|v| v.len()).unwrap_or(0);
-                println!("plain chat prompt: {plain} tokens · tools prompt: {full} tokens, of which {base} are cached once per model load");
-            }
-            _ => eprintln!("usage: tierfall-engine agent-prompt <gguf>"),
-        },
-        Some("turbo-train") => {
-            if let Err(e) = trainer::run(&args[1..]) {
-                eprintln!("error: {e}");
-                std::process::exit(1);
-            }
-        }
-        Some("turbo-data") => {
-            if let Err(e) = turbodata::run(&args[1..]) {
-                eprintln!("error: {e}");
-                std::process::exit(1);
-            }
-        }
         Some("bench-experts") => {
             let Some(p) = args.get(1) else {
                 eprintln!("usage: tierfall-engine bench-experts <gguf>");
@@ -1643,9 +974,9 @@ fn main() {
             }
         }
 
-        Some("--version") => println!("tierfall-engine {VERSION} (protocol {PROTOCOL})"),
+        Some("--version") => println!("tierfall-engine {VERSION}"),
         Some(other) => {
-            eprintln!("unknown command '{other}'. Use: serve | probe | bench | simulate | --version");
+            eprintln!("unknown command '{other}'. Use: api | probe | bench | simulate | generate | inspect | --version");
             std::process::exit(2);
         }
     }
