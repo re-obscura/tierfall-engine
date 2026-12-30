@@ -1085,6 +1085,7 @@ impl GpuModel {
             if let Ok(v) = std::env::var("LMX_KV_PREALLOC") {
                 if let Ok(n) = v.parse::<usize>() {
                     self.ensure_kv(n.min(self.max_t).min(self.idx_nblk * 4))?;
+                    self.g.barrier();
                     self.g.submit_wait()?;
                 }
             }
@@ -1563,8 +1564,14 @@ impl GpuModel {
                 while t0 < n {
                     let m_n = (n - t0).min(NBI);
                     let max_cb = (pos0 + t0 + m_n - 1) / 4;
-                    let p = Push::new().addr(iq.at(t0 * ih * ihd)).addr(kb.a).addr(isc.a).u32((pos0 + t0) as u32).u32(NSEL as u32).u32(stride as u32).u32(ih as u32).u32(ihd as u32).u32((ih * ihd) as u32);
-                    self.g.dispatch2("idx_score", &p, groups(max_cb, 256), m_n as u32);
+                    let p = Push::new().addr(iq.at(t0 * ih * ihd)).addr(kb.a).addr(isc.a).u32((pos0 + t0) as u32).u32(NSEL as u32).u32(stride as u32).u32(ih as u32).u32(ihd as u32).u32((ih * ihd) as u32).u32(m_n as u32);
+                    let gx = groups(max_cb, 256);
+                    if m_n == 1 {
+                        self.g.dispatch2("idx_score", &p, gx, 1);
+                    } else {
+                        let (pipe, tok) = if m_n <= 2 { ("idx_score2", 2) } else if m_n <= 4 { ("idx_score4", 4) } else { ("idx_score8", 8) };
+                        self.g.dispatch2(pipe, &p, gx, ((m_n + tok - 1) / tok) as u32);
+                    }
                     self.g.barrier();
                     let p = Push::new().addr(isc.a).addr(sel.at(t0 * NSEL)).u32((pos0 + t0) as u32).u32(NSEL as u32).u32(stride as u32);
                     self.g.dispatch("idx_topk", &p, m_n as u32);
@@ -1572,7 +1579,9 @@ impl GpuModel {
                     t0 += m_n;
                 }
             }
-            self.g.barrier();
+            if !sparse {
+                self.g.barrier();
+            }
         } else if has_v {
             self.mm(&format!("blk.{l}.attn_v.weight"), m.a, vq.a, n, 0, true);
         } else {
@@ -2024,10 +2033,12 @@ impl GpuModel {
                     .u32(tlen).u32(dm.nkv as u32).u32(dm.hd as u32).u32(group).u32(NSEL as u32)
                     .f32(scale).u32(dm.nh as u32).u32(self.kv_q8 as u32).u32(win as u32).u32(sinks.is_some() as u32).u32(nkmax)
                     .addr(remap_a).u32(dedup as u32);
-                self.g.dispatch("attn_gqa_g", &p, (sub * dm.nkv) as u32);
+                self.g.dispatch(if dm.hd <= 256 { "attn_gqa_g256" } else { "attn_gqa_g" }, &p, (sub * dm.nkv) as u32);
             }
-            self.g.barrier();
             t0 += sub;
+            if t0 < n {
+                self.g.barrier();
+            }
         }
     }
 
@@ -2431,7 +2442,6 @@ impl GpuModel {
             self.kv_slot.push(row);
             self.kv_pages += 1;
         }
-        self.g.barrier();
         Ok(())
     }
 
