@@ -1708,6 +1708,13 @@ impl GpuModel {
         self.ew(sh.a, sh.a, sh.a, y.a, n * self.dm.h, 6, 1, 1.0);
     }
 
+    // Split count for the 3-pass radix top-k; hist holds 64 rows of 4096 u32 (m_n * p <= 64).
+    fn topk_pcount(cb: usize, m_n: usize, override_p: Option<usize>) -> usize {
+        let max_p = (64 / m_n.max(1)).max(1);
+        let def = if cb < 4096 { 4 } else if cb < 16384 { 8 } else { 16 };
+        override_p.unwrap_or(def).clamp(1, max_p)
+    }
+
     fn idx_topk_run(&mut self, sc: u64, sel: u64, pos0: usize, m_n: usize, stride: usize, nblk: usize) {
         debug_assert_eq!(stride, nblk);
         let _ = nblk;
@@ -1720,7 +1727,9 @@ impl GpuModel {
             None
         };
         if let Some((hist_a, state_a)) = split {
-            let pcount = if m_n <= 2 { 32usize } else if m_n <= 4 { 16 } else { 8 };
+            let override_p = std::env::var("LMX_TOPK_P").ok().and_then(|v| v.parse::<usize>().ok());
+            let max_cb = (pos0 + m_n.saturating_sub(1)) >> 2;
+            let pcount = Self::topk_pcount(max_cb, m_n, override_p);
             debug_assert!(m_n * pcount <= 64);
             let (pos, ns, st, pc) = (pos0 as u32, NSEL as u32, stride as u32, pcount as u32);
             for &(round, shift, bits) in &[(0u32, 20u32, 12u32), (1, 8, 12), (2, 0, 8)] {
@@ -4428,6 +4437,90 @@ mod topk_tests {
             f32::from_bits((exp << 23) | (lcg(&mut s) & 0x007f_ffff))
         }).collect();
         check("wide exponents 50000", &scores);
+    }
+
+    #[test]
+    fn topk_pcount_adaptive() {
+        for m_n in 1..=8 {
+            for cb in [512usize, 4095, 4096, 16383, 16384, 98_304, 131_072, 262_144] {
+                let p = GpuModel::topk_pcount(cb, m_n, None);
+                assert!(p >= 1 && m_n * p <= 64);
+            }
+        }
+        assert_eq!(GpuModel::topk_pcount(1024, 1, None), 4);
+        assert_eq!(GpuModel::topk_pcount(8192, 1, None), 8);
+        assert_eq!(GpuModel::topk_pcount(98_304, 1, None), 16);
+        assert_eq!(GpuModel::topk_pcount(98_304, 8, None), 8);
+        assert_eq!(GpuModel::topk_pcount(98_304, 1, Some(32)), 32);
+        assert_eq!(GpuModel::topk_pcount(98_304, 8, Some(32)), 8);
+        assert_eq!(GpuModel::topk_pcount(98_304, 1, Some(0)), 1);
+        assert_eq!(GpuModel::topk_pcount(1024, 1, Some(64)), 64);
+    }
+
+    fn radix_select_split(keys: &[u32], nsel: usize, passes: &[(u32, u32)], p: usize) -> (u32, u32) {
+        assert!(p >= 1);
+        let cb = keys.len();
+        let mut prefix = 0u32;
+        let mut mask = 0u32;
+        let mut want = nsel as u32;
+        for &(shift, bits) in passes {
+            let nbins = 1usize << bits;
+            let bmask = nbins as u32 - 1;
+            let mut parts = vec![vec![0u32; nbins]; p];
+            for s in 0..p {
+                let begin = cb * s / p;
+                let end = cb * (s + 1) / p;
+                for &u in &keys[begin..end] {
+                    if (u & mask) == prefix {
+                        parts[s][((u >> shift) & bmask) as usize] += 1;
+                    }
+                }
+            }
+            let tot: Vec<u32> = (0..nbins).map(|b| (0..p).map(|s| parts[s][b]).sum()).collect();
+            let chunk = nbins >> 8;
+            let csum: Vec<u32> = (0..256).map(|c| tot[c * chunk..(c + 1) * chunk].iter().sum()).collect();
+            let mut cum = 0u32;
+            let mut found = false;
+            for c in (0..256).rev() {
+                if cum + csum[c] >= want {
+                    for j in (0..chunk).rev() {
+                        let bin = c * chunk + j;
+                        let t = tot[bin];
+                        if cum + t >= want {
+                            want -= cum;
+                            prefix |= (bin as u32) << shift;
+                            mask |= bmask << shift;
+                            found = true;
+                            break;
+                        }
+                        cum += t;
+                    }
+                    break;
+                }
+                cum += csum[c];
+            }
+            assert!(found, "no bin chosen");
+        }
+        (prefix, want)
+    }
+
+    #[test]
+    fn split_radix_merge_any_pcount() {
+        for &cb in &[NSEL + 1, 700, 3000, 12500] {
+            let mut s = 0x5eed_1234_5678_9abcu64 ^ cb as u64;
+            let keys: Vec<u32> = (0..cb).map(|_| {
+                let r = lcg(&mut s);
+                match r % 6 {
+                    0 => 0u32,
+                    1 => f32::from_bits(0x3f00_0000 | (r & 0x0000_ffff)).max(0.0).to_bits(),
+                    _ => f32::from_bits(0x3f80_0000 | (r & 0x007f_ffff)).max(0.0).to_bits(),
+                }
+            }).collect();
+            let want = radix_select(&keys, NSEL, &NEW_PASSES);
+            for p in [1usize, 2, 3, 4, 8, 16, 32] {
+                assert_eq!(radix_select_split(&keys, NSEL, &NEW_PASSES, p), want, "cb={cb} p={p}");
+            }
+        }
     }
 }
 

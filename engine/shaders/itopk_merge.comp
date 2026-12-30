@@ -16,6 +16,7 @@ layout(push_constant) uniform P {
     uint round;
 } p;
 
+shared uint tot[4096];
 shared uint csum[256];
 
 void main() {
@@ -25,14 +26,17 @@ void main() {
     uint lid = gl_LocalInvocationID.x;
     uint nbins = 1u << p.bits;
     uint chunk = nbins >> 8;
-    uint lo = lid * chunk;
-    uint hi = lo + chunk;
-    uint acc = 0u;
-    for (uint bin = lo; bin < hi; bin++) {
+    // Coalesced: lanes read consecutive bins (lid + k*256) of each split row,
+    // and each bin is written by exactly one lane (no shared atomics).
+    for (uint bin = lid; bin < nbins; bin += 256u) {
         uint t = 0u;
         for (uint s = 0u; s < p.pcount; s++) t += p.hist.v[(tk * p.pcount + s) * 4096u + bin];
-        acc += t;
+        tot[bin] = t;
     }
+    barrier();
+    uint off = lid * chunk;
+    uint acc = 0u;
+    for (uint j = 0u; j < chunk; j++) acc += tot[off + j];
     csum[lid] = acc;
     barrier();
     if (lid == 0u) {
@@ -48,8 +52,7 @@ void main() {
                 uint cbase = uint(c) * chunk;
                 for (int j = int(chunk) - 1; j >= 0; j--) {
                     uint bin = cbase + uint(j);
-                    uint t = 0u;
-                    for (uint s = 0u; s < p.pcount; s++) t += p.hist.v[(tk * p.pcount + s) * 4096u + bin];
+                    uint t = tot[bin];
                     if (cum + t >= want) {
                         chosen = bin;
                         new_want = want - cum;
