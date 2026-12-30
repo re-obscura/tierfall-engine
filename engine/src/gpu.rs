@@ -1356,7 +1356,10 @@ fn mvi_pipe(cols: usize, n: usize) -> Option<&'static str> {
         8192 => 5,
         _ => return None,
     };
-    MVI_PIPES.get(li * 8 + n.checked_sub(1)?).map(|(name, _)| *name)
+    if n == 0 || n > 8 {
+        return None;
+    }
+    MVI_PIPES.get(li * 8 + n - 1).map(|(name, _)| *name)
 }
 
 pub fn mm_int8(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize) -> bool {
