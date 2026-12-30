@@ -2,16 +2,18 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 256) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U128 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F4 { vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
 
 layout(push_constant) uniform P {
-    U32 qs;
+    U128 qs;
     F32 sc;
-    F32 x;
+    F4 x;
     F32 y;
     uint cols;
     uint first_row;
@@ -19,40 +21,64 @@ layout(push_constant) uniform P {
     float alpha;
 } p;
 
-shared float red[64];
+const uint LANES = 64u;
+const uint CHUNKS = 4u;
+const uint MAX_CHUNKS = 16u;
 
-float wg_sum(float v) {
-    v = subgroupAdd(v);
-    if (gl_NumSubgroups == 1) return v;
-    if (subgroupElect()) red[gl_SubgroupID] = v;
-    barrier();
-    float t = 0.0;
-    for (uint i = 0; i < gl_NumSubgroups; i++) t += red[i];
-    return t;
+shared float part[MAX_CHUNKS][LANES];
+shared float red[2u];
+
+float d4(uint w, vec4 xv) {
+    return float(int(w << 24) >> 24) * xv.x
+         + float(int(w << 16) >> 24) * xv.y
+         + float(int(w << 8) >> 24) * xv.z
+         + float(int(w) >> 24) * xv.w;
 }
 
 void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & (LANES - 1u);
+    uint chunk = tid >> 6;
     uint row = gl_WorkGroupID.x + p.first_row;
-    uint nb = p.cols / 32;
-    uint wpr = p.cols / 4;
-    float acc = 0.0;
-    for (uint b = gl_LocalInvocationID.x; b < nb; b += 64) {
-        uint base = row * wpr + b * 8;
-        uint xb = b * 32;
-        float s = 0.0;
-        for (uint k = 0; k < 8; k++) {
-            uint w = p.qs.v[base + k];
-            uint xi = xb + k * 4;
-            s += float(int(w << 24) >> 24) * p.x.v[xi]
-               + float(int(w << 16) >> 24) * p.x.v[xi + 1]
-               + float(int(w << 8) >> 24) * p.x.v[xi + 2]
-               + float(int(w) >> 24) * p.x.v[xi + 3];
+    uint nb = p.cols >> 5;
+    uint nch = (nb + 63u) >> 6;
+    float c = 0.0;
+    for (uint ch = chunk; ch < nch; ch += CHUNKS) {
+        uint b = ch * LANES + lane;
+        if (b < nb) {
+            uint base = row * (p.cols >> 4) + (b << 1);
+            uvec4 q0 = p.qs.v[base];
+            uvec4 q1 = p.qs.v[base + 1u];
+            uint xb = b << 3;
+            float s = 0.0;
+            s += d4(q0.x, p.x.v[xb]);
+            s += d4(q0.y, p.x.v[xb + 1u]);
+            s += d4(q0.z, p.x.v[xb + 2u]);
+            s += d4(q0.w, p.x.v[xb + 3u]);
+            s += d4(q1.x, p.x.v[xb + 4u]);
+            s += d4(q1.y, p.x.v[xb + 5u]);
+            s += d4(q1.z, p.x.v[xb + 6u]);
+            s += d4(q1.w, p.x.v[xb + 7u]);
+            c += p.sc.v[row * nb + b] * s;
         }
-        acc += p.sc.v[row * nb + b] * s;
+        part[ch][lane] = c;
     }
-    float t = wg_sum(acc);
-    if (gl_LocalInvocationID.x == 0) {
+    barrier();
+    float acc = 0.0;
+    if (tid < LANES) {
+        for (uint ch = 0u; ch < nch; ch++) {
+            uint b = ch * LANES + lane;
+            if (b < nb) acc += part[ch][lane];
+        }
+    }
+    float v = subgroupAdd(acc);
+    if (tid < LANES && (tid & 31u) == 0u) red[tid >> 5] = v;
+    barrier();
+    if (tid == 0u) {
+        float t = 0.0;
+        t += red[0];
+        t += red[1];
         uint o = gl_WorkGroupID.x;
-        p.y.v[o] = (p.accumulate != 0 ? p.y.v[o] : 0.0) + p.alpha * t;
+        p.y.v[o] = (p.accumulate != 0u ? p.y.v[o] : 0.0) + p.alpha * t;
     }
 }

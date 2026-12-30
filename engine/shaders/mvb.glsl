@@ -8,6 +8,7 @@ layout(local_size_x = 256) in;
 #include "tile.glsl"
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F4 { vec4 v[]; };
 
 layout(push_constant) uniform P {
     U32 w;
@@ -39,17 +40,27 @@ const uint WD = 16u / BPW;
 const uint NW = 16u * BPW;
 #endif
 
-shared vec4 xs[NT * TS];
-shared float xb[NT * 32u];
+shared vec4 xs[2u][NT * TS];
+shared float xb[2u][NT * 32u];
+
+#ifdef XSCALAR
+vec4 xvec(uint o) {
+    return vec4(p.x.v[o], p.x.v[o + 1u], p.x.v[o + 2u], p.x.v[o + 3u]);
+}
+#else
+vec4 xvec(uint o) {
+    return F4(p.x).v[o >> 2u];
+}
+#endif
 
 uint scb(uvec4 h, uint b) {
     uint wv = b < 4u ? h.y : (b < 8u ? h.z : h.w);
     return (wv >> (8u * (b & 3u))) & 0xFFu;
 }
 
-void load_row(uint row, uint c0, uint q, uint cw, out uint u[NW], out float dd[4], out float mm[4]) {
-    U4 w4 = U4(p.w);
 #if KIND == 3
+void load_row(uint row, uint c0, uint q, uint cw, out uint qw[8u], out float dd[2u], out float mm[2u]) {
+    U4 w4 = U4(p.w);
     uint k = c0 + q * 64u;
     uint j = k >> 5;
     uint s = j & 7u;
@@ -68,20 +79,17 @@ void load_row(uint row, uint c0, uint q, uint cw, out uint u[NW], out float dd[4
             scv = (scb(h, ss + 4u) & 0xFu) | ((scb(h, ss - 4u) >> 6u) << 4u);
             mn = (scb(h, ss + 4u) >> 4u) | ((scb(h, ss) >> 6u) << 4u);
         }
-        dd[2u * b] = dm.x * float(scv);
-        dd[2u * b + 1u] = dd[2u * b];
-        mm[2u * b] = dm.y * float(mn);
-        mm[2u * b + 1u] = mm[2u * b];
+        dd[b] = dm.x * float(scv);
+        mm[b] = dm.y * float(mn);
     }
     uint qi = (base + 4u + 8u * (s >> 1)) >> 2;
     uvec4 q0 = ok ? w4.v[qi] : uvec4(0u);
     uvec4 q1 = ok ? w4.v[qi + 1u] : uvec4(0u);
-    uint qw[8] = uint[8](q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w);
-    [[unroll]] for (uint e = 0u; e < 8u; e++) {
-        u[e] = qw[e] & 0x0F0F0F0Fu;
-        u[e + 8u] = (qw[e] >> 4u) & 0x0F0F0F0Fu;
-    }
+    qw = uint[8](q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w);
+}
 #else
+void load_row(uint row, uint c0, uint q, uint cw, out uint u[NW], out float dd[4], out float mm[4]) {
+    U4 w4 = U4(p.w);
     uint i = ((row * p.cols + c0 + q * WD) * BPW) >> 4;
     [[unroll]] for (uint j = 0u; j < 4u * BPW; j++) {
         bool ok = j * 8u * WD + q * WD < cw;
@@ -107,21 +115,30 @@ void load_row(uint row, uint c0, uint q, uint cw, out uint u[NW], out float dd[4
         mm[j] = 0.0;
     }
 #endif
-#endif
 }
+#endif
 
+#if KIND == 3
+vec4 quarter(uint qw[8u], uint i) {
+    uint w = i < 8u ? (qw[i] & 0x0F0F0F0Fu) : ((qw[i - 8u] >> 4u) & 0x0F0F0F0Fu);
+    return vec4(float(w & 0xFFu), float((w >> 8u) & 0xFFu), float((w >> 16u) & 0xFFu), float(w >> 24u));
+}
+#elif KIND == 1
 vec4 quarter(uint u[NW], uint i) {
-#if KIND == 1
     uint a = u[2u * i];
     uint b = u[2u * i + 1u];
     return vec4(uintBitsToFloat(a << 16), uintBitsToFloat(a & 0xFFFF0000u), uintBitsToFloat(b << 16), uintBitsToFloat(b & 0xFFFF0000u));
+}
 #elif KIND == 2
+vec4 quarter(uint u[NW], uint i) {
     return uintBitsToFloat(uvec4(u[4u * i], u[4u * i + 1u], u[4u * i + 2u], u[4u * i + 3u]));
+}
 #else
+vec4 quarter(uint u[NW], uint i) {
     uint w = u[i];
     return vec4(float(w & 0xFFu), float((w >> 8u) & 0xFFu), float((w >> 16u) & 0xFFu), float(w >> 24u));
-#endif
 }
+#endif
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -136,34 +153,43 @@ void main() {
     [[unroll]] for (uint r = 0u; r < R; r++) {
         [[unroll]] for (uint t = 0u; t < NT; t++) a[r][t] = 0.0;
     }
+    uint par = 0u;
     for (uint c0 = c_begin; c0 < c_end; c0 += CH) {
         uint cw = min(CH, c_end - c0);
-        barrier();
         for (uint i = tid; i < NT * (CH / 4u); i += 256u) {
             uint t = i >> 7;
             uint k = (i & 127u) * 4u;
-            vec4 v = vec4(0.0);
-            if (t < nt && k < cw) {
-                uint o = t * p.x_stride + c0 + k;
-                v = vec4(p.x.v[o], p.x.v[o + 1u], p.x.v[o + 2u], p.x.v[o + 3u]);
-            }
             uint lq = (k / WD) & 7u;
             uint c = (k / (8u * WD)) * WD + (k % WD);
-            xs[t * TS + lq * LS + (c >> 2)] = v;
+            vec4 v = (t < nt && k < cw) ? xvec(t * p.x_stride + c0 + k) : vec4(0.0);
+            xs[par][t * TS + lq * LS + (c >> 2)] = v;
         }
-        barrier();
         {
             uint t = tid >> 5;
             uint lq = (tid >> 2) & 7u;
             uint seg = tid & 3u;
-            uint base = t * TS + lq * LS + seg * 4u;
-            vec4 s = xs[base] + xs[base + 1u] + xs[base + 2u] + xs[base + 3u];
-            xb[tid] = s.x + s.y + s.z + s.w;
+            vec4 s = vec4(0.0);
+            if (t < nt) {
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    uint idx = seg * 4u + j;
+                    uint g = idx / (WD >> 2u);
+                    uint b = idx % (WD >> 2u);
+                    uint k = WD * (8u * g + lq) + 4u * b;
+                    if (k < cw) s += xvec(t * p.x_stride + c0 + k);
+                }
+            }
+            xb[par][tid] = s.x + s.y + s.z + s.w;
         }
         barrier();
+#if KIND == 3
+        uint u[R][8u];
+        float dd[R][2u];
+        float mm[R][2u];
+#else
         uint u[R][NW];
         float dd[R][4];
         float mm[R][4];
+#endif
         [[unroll]] for (uint r = 0u; r < R; r++) load_row(min(rbase + r * 32u, p.rows - 1u), c0, q, cw, u[r], dd[r], mm[r]);
         [[unroll]] for (uint seg = 0u; seg < 4u; seg++) {
             float s[R][NT];
@@ -175,15 +201,22 @@ void main() {
                 vec4 f[R];
                 [[unroll]] for (uint r = 0u; r < R; r++) f[r] = quarter(u[r], i);
                 [[unroll]] for (uint t = 0u; t < NT; t++) {
-                    vec4 xv = xs[t * TS + q * LS + i];
+                    vec4 xv = xs[par][t * TS + q * LS + i];
                     [[unroll]] for (uint r = 0u; r < R; r++) s[r][t] += dot(f[r], xv);
                 }
             }
             [[unroll]] for (uint t = 0u; t < NT; t++) {
-                float xsum = xb[t * 32u + q * 4u + seg];
-                [[unroll]] for (uint r = 0u; r < R; r++) a[r][t] += dd[r][seg] * s[r][t] - mm[r][seg] * xsum;
+                float xsum = xb[par][t * 32u + q * 4u + seg];
+                [[unroll]] for (uint r = 0u; r < R; r++) {
+#if KIND == 3
+                    a[r][t] += dd[r][seg >> 1u] * s[r][t] - mm[r][seg >> 1u] * xsum;
+#else
+                    a[r][t] += dd[r][seg] * s[r][t] - mm[r][seg] * xsum;
+#endif
+                }
             }
         }
+        par ^= 1u;
     }
     float o[R];
     [[unroll]] for (uint r = 0u; r < R; r++) o[r] = 0.0;
