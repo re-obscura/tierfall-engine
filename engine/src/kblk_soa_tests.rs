@@ -219,3 +219,73 @@ fn idx_score_soa_matches_aos_bit_exact() {
         }
     }
 }
+
+#[test]
+#[ignore = "Vulkan microbench; run under flock /tmp/opencode/gpu.lock -- --nocapture"]
+fn bench_idx_score_soa_500k() {
+    let Ok(mut g) = Gpu::new(0) else {
+        eprintln!("no Vulkan device, skipped");
+        return;
+    };
+    let (heads, hd) = (4usize, 128usize);
+    let (qw, nsc) = (hd / 4, hd / 32);
+    let nw = qw + nsc;
+    let nblk = 131_073usize;
+    let nq = heads * hd;
+    let nqs = heads * nw;
+    let mut seed = 77u32;
+    let iq: Vec<f32> = (0..8 * nq).map(|_| (rnd(&mut seed) % 4001) as f32 * 0.0005 - 1.0).collect();
+    let q8: Vec<u32> = (0..8 * nqs).map(|_| rnd(&mut seed)).collect();
+    let mut aos = vec![0u32; nblk * nw];
+    for b in 0..nblk {
+        for si in 0..nsc {
+            aos[b * nw + qw + si] = (0.002 + (rnd(&mut seed) % 1000) as f32 * 0.00001).to_bits();
+            for j in 0..8 {
+                aos[b * nw + si * 8 + j] = rnd(&mut seed);
+            }
+        }
+    }
+    let soa = transpose(&aos, nblk, nw);
+    let (iq_a, _) = upload_f32(&mut g, &iq);
+    let (q8_a, _) = upload_u32(&mut g, &q8);
+    let (aos_a, _) = upload_u32(&mut g, &aos);
+    let (soa_a, _) = upload_u32(&mut g, &soa);
+    let (sc_a, _) = upload_f32(&mut g, &vec![0f32; 4 * nblk]);
+    let pos0 = 524_000usize;
+    let max_cb = pos0 >> 2;
+    let gx = max_cb.div_ceil(256) as u32;
+    eprintln!("nblk={nblk} gx={gx} wg={} q8dp={}", nblk * nw * 4 / 1024 / 1024, g.dot8);
+    let mut cases: Vec<(usize, &str, &str)> = vec![
+        (1, "idx_score_q8", "idx_score_q8_soa"),
+        (2, "idx_score2_q8", "idx_score2_q8_soa"),
+        (3, "idx_score4_q8", "idx_score4_q8_soa"),
+        (4, "idx_score4_q8", "idx_score4_q8_soa"),
+    ];
+    if g.dot8 {
+        cases.extend([
+            (1, "idx_score_q8dp", "idx_score_q8dp_soa"),
+            (2, "idx_score2_q8dp", "idx_score2_q8dp_soa"),
+            (3, "idx_score4_q8dp", "idx_score4_q8dp_soa"),
+            (4, "idx_score4_q8dp", "idx_score4_q8dp_soa"),
+        ]);
+    }
+    for (m_n, aos_p, soa_p) in cases {
+        for (tag, kb, pipe) in [("aos", aos_a, aos_p), ("soa", soa_a, soa_p)] {
+            let p = Push::new()
+                .addr(iq_a).addr(kb).addr(sc_a)
+                .u32(pos0 as u32).u32(512).u32(nblk as u32)
+                .u32(heads as u32).u32(hd as u32).u32(nq as u32)
+                .u32(m_n as u32).addr(q8_a);
+            g.dispatch2(pipe, &p, gx, 1);
+            g.submit_wait().unwrap();
+            let iters = 20;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                g.dispatch2(pipe, &p, gx, 1);
+                g.submit_wait().unwrap();
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            eprintln!("m_n={m_n} {tag} {pipe}: {ms:.3} ms/call");
+        }
+    }
+}
