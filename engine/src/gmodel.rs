@@ -360,6 +360,16 @@ fn m4_on() -> bool {
     *M4.get_or_init(|| m4_parse(std::env::var("LMX_MOE_M4").ok().as_deref()))
 }
 
+static CB8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn cb8_parse(v: Option<&str>) -> bool {
+    matches!(v.unwrap_or_default().trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
+}
+
+pub fn moe_cb8() -> bool {
+    *CB8.get_or_init(|| cb8_parse(std::env::var("LMX_MOE_CB8").ok().as_deref()))
+}
+
 pub fn expert_pipe_for(name: &'static str, kind: u32, spec_on: bool) -> &'static str {
     if name == "moen_down" && kind == 3 {
         return "moen_down_k3";
@@ -402,7 +412,26 @@ pub fn expert_pipe(name: &'static str, kind: u32) -> &'static str {
     expert_pipe_for(name, kind, expec_on())
 }
 
+fn cb8_pipe(name: &'static str, kind: u32, n: usize, m4: bool) -> &'static str {
+    if kind != 8u32 || n > 8 {
+        return "";
+    }
+    match (name, m4 && n <= 4) {
+        ("moen_gu", true) => "moen_gu_k8_cb8_m4",
+        ("moen_gu", false) => "moen_gu_k8_cb8",
+        ("moen_down", true) => "moen_down_k8_cb8_m4",
+        ("moen_down", false) => "moen_down_k8_cb8",
+        _ => "",
+    }
+}
+
 pub fn expert_pipe_n(name: &'static str, kind: u32, n: usize) -> &'static str {
+    if moe_cb8() && expec_on() {
+        let cb8 = cb8_pipe(name, kind, n, m4_on());
+        if !cb8.is_empty() && gpu::SPEC.iter().any(|&(p, _)| p == cb8) {
+            return cb8;
+        }
+    }
     if m4_on() && n <= 4 && expec_on() {
         let m4 = match (name, kind) {
             ("moen_gu", 4) => "moen_gu_k4_m4",
@@ -4909,7 +4938,7 @@ mod expec_tests {
             assert_eq!(expert_pipe_for("moe_down", k, true), format!("moe_down_k{k}"));
         }
         // Every specialized name must have a compiled SPIR-V pipeline.
-        assert_eq!(gpu::SPEC.len(), 33);
+        assert_eq!(gpu::SPEC.len(), 37);
         for &(name, k, want) in &[
             ("moen_gu", 4u32, "moen_gu_k4"),
             ("moe_gu", 17u32, "moe_gu_k17"),
@@ -4978,6 +5007,32 @@ mod expec_tests {
         }
         assert_eq!(expert_pipe_n("moe_gu", 8, 3), expert_pipe("moe_gu", 8));
         assert_eq!(expert_pipe_n("moen_gu", 3, 3), expert_pipe("moen_gu", 3));
+    }
+
+    #[test]
+    fn lmx_moe_cb8_switch_parsing() {
+        assert!(!cb8_parse(None));
+        assert!(cb8_parse(Some("1")));
+        assert!(cb8_parse(Some("true")));
+        assert!(cb8_parse(Some("ON")));
+        assert!(!cb8_parse(Some("0")));
+        assert!(!cb8_parse(Some("false")));
+        assert!(!cb8_parse(Some("off")));
+    }
+
+    #[test]
+    fn cb8_pipe_names_exist_in_spec() {
+        for p in ["moen_gu_k8_cb8", "moen_gu_k8_cb8_m4", "moen_down_k8_cb8", "moen_down_k8_cb8_m4"] {
+            assert!(gpu::SPEC.iter().any(|&(n, _)| n == p), "{p} missing from SPEC");
+        }
+        assert_eq!(cb8_pipe("moen_gu", 8, 4, true), "moen_gu_k8_cb8_m4");
+        assert_eq!(cb8_pipe("moen_gu", 8, 4, false), "moen_gu_k8_cb8");
+        assert_eq!(cb8_pipe("moen_gu", 8, 8, true), "moen_gu_k8_cb8");
+        assert_eq!(cb8_pipe("moen_down", 8, 3, true), "moen_down_k8_cb8_m4");
+        assert_eq!(cb8_pipe("moen_down", 8, 5, true), "moen_down_k8_cb8");
+        assert_eq!(cb8_pipe("moe_gu", 8, 4, true), "");
+        assert_eq!(cb8_pipe("moen_gu", 9, 4, true), "");
+        assert_eq!(cb8_pipe("moen_gu", 8, 9, true), "");
     }
 }
 

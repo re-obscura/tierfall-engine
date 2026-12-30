@@ -66,6 +66,10 @@ void main() {
     U32 dw = U32(uvec2(p.tab.v[tb + 4u], p.tab.v[tb + 5u]));
     uint ps = p.tab.v[tb + 6u];
     uint pc = min(p.tab.v[tb + 7u] & 0xFFFFu, MAXPC);
+#ifdef CB8
+    for (uint ci = gl_LocalInvocationID.x; ci < 512u; ci += gl_WorkGroupSize.x) cb8[ci] = p.grid.v[G3S + ci];
+    barrier();
+#endif
     if (pc == 0u) return;
     uint ex = p.tab.v[tb + 7u] >> 16;
     uint bb = (p.lne + ex) * (2u * p.cols + p.rows) + 2u * p.cols;

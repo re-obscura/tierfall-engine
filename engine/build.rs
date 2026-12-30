@@ -81,6 +81,20 @@ fn main() {
                 compile_defs(&glslang, &src, &shaders, &dst, &m4refs);
                 list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", m4.to_uppercase(), dst.display()));
                 spec.push_str(&format!("(\"{m4}\", {}), ", m4.to_uppercase()));
+                if k == 8 {
+                    let cb8 = format!("{name}_cb8");
+                    let dst = out.join(format!("{cb8}.spv"));
+                    let cb8defs = ["KIND_FIXED=8u", "CB8=1"];
+                    compile_defs(&glslang, &src, &shaders, &dst, &cb8defs);
+                    list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", cb8.to_uppercase(), dst.display()));
+                    spec.push_str(&format!("(\"{cb8}\", {}), ", cb8.to_uppercase()));
+                    let cb8m4 = format!("{cb8}_m4");
+                    let dst = out.join(format!("{cb8m4}.spv"));
+                    let cb8m4defs = ["KIND_FIXED=8u", "CB8=1", "MAXPC=4u"];
+                    compile_defs(&glslang, &src, &shaders, &dst, &cb8m4defs);
+                    list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", cb8m4.to_uppercase(), dst.display()));
+                    spec.push_str(&format!("(\"{cb8m4}\", {}), ", cb8m4.to_uppercase()));
+                }
             }
         }
     }

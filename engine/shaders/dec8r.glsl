@@ -2,6 +2,10 @@
 // Same math as dec8x() in tile.glsl, but with explicit constant indices so
 // the SPIR-V optimizer can promote every temporary to registers.
 
+#ifdef CB8
+shared uint cb8[512];
+#endif
+
 void dec8r(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, out float v[8]) {
     if (KIND_IS(3u)) {
         uint j = k0 >> 5;
@@ -217,8 +221,13 @@ void dec8r(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
     }
     if (KIND_IS(8u)) {
         uint h = rb(w, blk + 66u + ib);
+#ifdef CB8
+        uint lo = cb8[rb(w, blk + 2u + 8u * ib + 2u * l) | ((h << (8u - 2u * l)) & 256u)];
+        uint hi = cb8[rb(w, blk + 3u + 8u * ib + 2u * l) | ((h << (7u - 2u * l)) & 256u)];
+#else
         uint lo = grid.v[G3S + (rb(w, blk + 2u + 8u * ib + 2u * l) | ((h << (8u - 2u * l)) & 256u))];
         uint hi = grid.v[G3S + (rb(w, blk + 3u + 8u * ib + 2u * l) | ((h << (7u - 2u * l)) & 256u))];
+#endif
         uint s = rb(w, blk + 74u + 4u * ib + l);
         uint sc = rb(w, blk + 106u + ib / 2u);
         float db = d * float(1u + 2u * ((ib & 1u) == 0u ? (sc & 15u) : (sc >> 4u)));
