@@ -421,13 +421,12 @@ impl Gpu {
             for (n, spv) in MVIQ6_PIPES {
                 g.add_pipeline(n, spv)?;
             }
+        }
+        if g.dot8 && crate::kq::kq5_native() {
+            for (n, spv) in KQV.iter().copied() {
+                g.add_pipeline(n, spv)?;
+            }
             for (n, spv) in [
-                ("kqv_q5k", KQV_Q5K),
-                ("kqv_q5k_l64", KQV_Q5K_L64),
-                ("kqv_q5k_l128", KQV_Q5K_L128),
-                ("kqv_iq4xs", KQV_IQ4XS),
-                ("kqv_iq4xs_l64", KQV_IQ4XS_L64),
-                ("kqv_iq4xs_l128", KQV_IQ4XS_L128),
                 ("q8rows2s", Q8ROWS2S),
                 ("kqm8_32_q5k", KQM8_32_Q5K),
                 ("kqm8_64_q5k", KQM8_64_Q5K),
@@ -437,7 +436,7 @@ impl Gpu {
                 g.add_pipeline(n, spv)?;
             }
         }
-        if g.dot8 && (std::env::var("LMX_NOMVI").is_err() || kq_native()) {
+        if g.dot8 && (std::env::var("LMX_NOMVI").is_err() || kq_native() || crate::kq::kq5_native()) {
             g.mvi_q = g.buffer(MVI_RING * MVI_SLOT)?.0;
             g.mvi_d = g.buffer(MVI_RING * MVI_YSLOT)?.0;
             g.mvi_s = g.buffer(MVI_RING * MVI_YSLOT)?.0;
@@ -1198,7 +1197,7 @@ pub struct GpuWeight {
 pub use crate::kq::kq_native;
 
 pub fn upload_weight(g: &mut Gpu, ty: u32, rows: usize, cols: usize, row_bytes: usize, data: &[u8]) -> Result<GpuWeight, String> {
-    if kq_native() && matches!(ty, 13 | 23) && cols % 256 == 0 && data.len() >= rows * row_bytes {
+    if crate::kq::kq5_native() && matches!(ty, 13 | 23) && cols % 256 == 0 && cols <= 8192 && data.len() >= rows * row_bytes {
         let (a, b, o) = g.arena_alloc(data.len() as u64)?;
         g.upload(b, o, data)?;
         return Ok(GpuWeight { kind: if ty == 13 { "mv_q5k" } else { "mv_iq4xs" }, qs: a, sc: 0, rows, cols });
@@ -1684,21 +1683,16 @@ pub fn mm_q4k(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: us
 
 pub fn mm_kq(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize, first_row: usize, rows: usize, accumulate: bool, alpha: f32) -> bool {
     static MVIG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    if !kq_native() || !g.dot8 || g.mvi_q == 0 || !crate::kq::is_native(w.kind)
-        || n == 0 || n > 8 || x_stride % 4 != 0 || w.cols % 256 != 0
+    if !crate::kq::kq5_native() || !g.dot8 || g.mvi_q == 0 || !crate::kq::is_native(w.kind)
+        || n == 0 || n > 8 || x_stride % 4 != 0 || w.cols % 256 != 0 || w.cols > 8192
     {
         return false;
     }
     let nb = w.cols / 32;
     let lpr = if nb <= 64 { 64u32 } else if nb <= 128 { 128u32 } else { 256u32 };
-    let pipe = match (w.kind, lpr) {
-        ("mv_q5k", 64) => "kqv_q5k_l64",
-        ("mv_q5k", 128) => "kqv_q5k_l128",
-        ("mv_q5k", _) => "kqv_q5k",
-        ("mv_iq4xs", 64) => "kqv_iq4xs_l64",
-        ("mv_iq4xs", 128) => "kqv_iq4xs_l128",
-        _ => "kqv_iq4xs",
-    };
+    let li = match lpr { 64 => 0usize, 128 => 1, _ => 2 };
+    let fi = if w.kind == "mv_q5k" { 0usize } else { 1 };
+    let pipe = KQV[(fi * 3 + li) * 8 + (n - 1)].0;
     let use_cache = std::env::var("LMX_NOQ8C").is_err();
     let hit = if use_cache { g.mvi_cache.filter(|c| c.0 == x && c.1 == x_stride && c.2 == w.cols && c.3 == n) } else { None };
     let (q, d, s) = if let Some(c) = hit {
@@ -1736,7 +1730,7 @@ pub fn mm_kq(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usi
 }
 
 pub fn mm_kq_tiled(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize) -> bool {
-    if !kq_native() || !g.dot8 || !crate::kq::is_native(w.kind)
+    if !crate::kq::kq5_native() || !g.dot8 || !crate::kq::is_native(w.kind)
         || n <= 8 || x_stride % 4 != 0 || w.cols % 256 != 0
     {
         return false;
@@ -1746,16 +1740,18 @@ pub fn mm_kq_tiled(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_strid
         return false;
     }
     let nb = w.cols / 32;
-    let (q1, d1, q2, d2, s) = (g.mm8_q, g.mm8_d, g.mm8_q2, g.mm8_d2, g.mm8_s);
+    let (q1, d1, s) = (g.mm8_q, g.mm8_d, g.mm8_s);
     let use_cache = std::env::var("LMX_NOQ8C").is_err();
-    let hit = use_cache && g.mm8_s_valid && g.mm8_cache == Some((x, x_stride, w.cols, n));
+    const KQ8_TAG: u64 = 1 << 63;
+    let key = (x ^ KQ8_TAG, x_stride, w.cols, n);
+    let hit = use_cache && g.mm8_s_valid && g.mm8_cache == Some(key);
     if !hit {
-        let p = Push::new().addr(x).addr(q1).addr(d1).addr(q2).addr(d2).addr(s)
+        let p = Push::new().addr(x).addr(q1).addr(d1).addr(s)
             .u32(w.cols as u32).u32((n * nb) as u32).u32(x_stride as u32);
-        g.dispatch("q8rows2s", &p, (n * nb).div_ceil(64) as u32);
+        g.dispatch("q8rows", &p, (n * nb).div_ceil(32) as u32);
         g.barrier();
         if use_cache {
-            g.mm8_cache = Some((x, x_stride, w.cols, n));
+            g.mm8_cache = Some(key);
             g.mm8_s_valid = true;
         }
     }
@@ -1770,8 +1766,6 @@ pub fn mm_kq_tiled(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_strid
         .addr(w.qs)
         .addr(q1)
         .addr(d1)
-        .addr(q2)
-        .addr(d2)
         .addr(s)
         .addr(y)
         .u32(w.cols as u32)

@@ -760,7 +760,11 @@ fn gpu_mv_cli(path: &str, name: &str, nb: usize) -> Result<(), String> {
     let reps = 30;
     let t1 = std::time::Instant::now();
     for _ in 0..reps {
-        gpu::mv(&mut g, &w, xa, ya, 0, rows, false, 1.0);
+        if nb == 1 {
+            gpu::mv(&mut g, &w, xa, ya, 0, rows, false, 1.0);
+        } else {
+            gpu::mm(&mut g, &w, xa, ya, nb, cols);
+        }
         g.barrier();
     }
     g.submit_wait()?;

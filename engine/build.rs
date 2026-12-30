@@ -58,14 +58,21 @@ fn main() {
         compile_defs(&glslang, &src, &shaders, &dst, &["KVC_TPG=32u"]);
         list.push_str(&format!("pub const KVC_COPY_T32: &[u8] = include_bytes!(r\"{}\");\n", dst.display()));
     }
+    let mut kqv = String::new();
     for base in ["kqv_q5k", "kqv_iq4xs"] {
-        for lpr in [64u32, 128u32] {
-            let name = format!("{base}_l{lpr}");
-            let dst = out.join(format!("{name}.spv"));
-            compile_defs(&glslang, &shaders.join(format!("{base}.comp")), &shaders, &dst, &[&format!("LPR={lpr}u")]);
-            list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", name.to_uppercase(), dst.display()));
+        for lpr in [64u32, 128u32, 256u32] {
+            for nt in 1u32..=8 {
+                let name = format!("{base}_l{lpr}_n{nt}");
+                let dst = out.join(format!("{name}.spv"));
+                let defs = [format!("LPR={lpr}u"), format!("NTOK={nt}u")];
+                let drefs: Vec<&str> = defs.iter().map(|s| s.as_str()).collect();
+                compile_defs(&glslang, &shaders.join(format!("{base}.comp")), &shaders, &dst, &drefs);
+                list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", name.to_uppercase(), dst.display()));
+                kqv.push_str(&format!("(\"{name}\", {}), ", name.to_uppercase()));
+            }
         }
     }
+    list.push_str(&format!("pub const KQV: &[(&str, &[u8])] = &[{kqv}];\n"));
     for name in ["idx_blk", "idx_score", "idx_score2", "idx_score4", "idx_score8"] {
         let dst = out.join(format!("{name}_q8.spv"));
         let src = shaders.join(format!("{name}.comp"));

@@ -7,6 +7,13 @@ pub fn kq_native() -> bool {
     *ON.get_or_init(|| std::env::var("LMX_KQ_NATIVE").map(|v| v == "1").unwrap_or(false))
 }
 
+/// Native Q5_K / IQ4_XS storage and kernels (LMX_KQ5_NATIVE=1), separate from
+/// the Q6_K output-head switch so the two can be validated independently.
+pub fn kq5_native() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LMX_KQ5_NATIVE").map(|v| v == "1").unwrap_or(false))
+}
+
 pub fn kind(ty: u32) -> Option<&'static str> {
     match ty {
         13 => Some("mv_q5k"),

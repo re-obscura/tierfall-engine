@@ -5,7 +5,7 @@
 
 // Tiled q8-activation GEMM for native Q5_K (13) / IQ4_XS (23) weights.
 // Structure mirrors mm8s32.comp / mm8s.comp: R=16 rows, T=32 or 64 tokens,
-// two-pass int8 x (q8rows2s), DP4A, with weight sub-blocks unpacked on the fly.
+// single-pass int8 x (q8rows), DP4A, with weight sub-blocks unpacked on the fly.
 layout(local_size_x = 256) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U8 { uint v[]; };
@@ -17,8 +17,6 @@ layout(push_constant) uniform P {
     U8 w;
     U32 xq1;
     F32R xd1;
-    U32 xq2;
-    F32R xd2;
     F32R xs;
     F32 y;
     uint cols;
@@ -45,14 +43,27 @@ const uint NTT = T / 32u;
 const uint Bsz = KQFORMAT == 13 ? 176u : 136u;
 
 const int KV[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+shared int klut[16];
+
+uint uexp(uint q, uint h, bool odd, uint bp) {
+    uint nib = odd ? ((q >> 4u) & 0x0F0F0F0Fu) : (q & 0x0F0F0F0Fu);
+    uint hi = ((h >> bp) & 0x01010101u) << 4u;
+    return nib + hi;
+}
+
+uint code4(uint n) {
+    uint v = uint(klut[n & 15u]) & 255u;
+    v |= (uint(klut[(n >> 8u) & 15u]) & 255u) << 8u;
+    v |= (uint(klut[(n >> 16u) & 15u]) & 255u) << 16u;
+    v |= (uint(klut[(n >> 24u) & 15u]) & 255u) << 24u;
+    return v;
+}
 
 shared uint ws[R * STRIDE];
 shared uint xs1[T * STRIDE];
-shared uint xs2[T * STRIDE];
 shared float wd[4u * R];
 shared float wo[4u * R];
 shared float xd1[4u * T];
-shared float xd2[4u * T];
 shared float xs[4u * T];
 
 uint b8(U8 buf, uint i) {
@@ -130,7 +141,7 @@ uint wword23(U8 raw, uint off, uint bi, uint k) {
         uint l = 4u * k + i;
         uint qb = b8(raw, base + (l & 15u));
         uint nib = l < 16u ? (qb & 15u) : (qb >> 4u);
-        v |= uint(KV[int(nib)]) << (8u * i);
+        v |= (uint(KV[int(nib)]) & 255u) << (8u * i);
     }
     return v;
 }
@@ -148,6 +159,8 @@ void main() {
     uint tk = tid & 7u;
     uint tsb = (tid >> 3u) & 3u;
     uint trow = tid >> 5u;
+    if (tid < 16u) klut[tid] = KV[int(tid)];
+    barrier();
 
     float cA[NTT];
     float cB[NTT];
@@ -165,9 +178,14 @@ void main() {
                 uint off = gr * p.row_bytes + off256;
                 uint bi = base_bi | tsb;
                 #if KQFORMAT == 13
-                v = wword13(p.w, off, bi, tk);
+                uint j = bi >> 1u;
+                uint qw = p.w.v[((off + 48u + 32u * j) >> 2u) + tk];
+                uint hw = p.w.v[((off + 16u) >> 2u) + tk];
+                v = uexp(qw, hw, (bi & 1u) != 0u, 2u * j + (bi & 1u));
                 #else
-                v = wword23(p.w, off, bi, tk);
+                uint nibw = p.w.v[((off + 8u + 16u * bi) >> 2u) + (tk & 3u)];
+                uint n4 = tk < 4u ? (nibw & 0x0F0F0F0Fu) : ((nibw >> 4u) & 0x0F0F0F0Fu);
+                v = code4(n4);
                 #endif
             }
             ws[lr * STRIDE + tsb * WB + tk] = v;
@@ -176,13 +194,10 @@ void main() {
             uint lt = ly + 8u * it;
             uint gt = t0 + lt;
             uint v1 = 0u;
-            uint v2 = 0u;
             if (gt < p.n_tok) {
                 v1 = p.xq1.v[gt * cols_w + kw0 + lx];
-                v2 = p.xq2.v[gt * cols_w + kw0 + lx];
             }
             xs1[lt * STRIDE + lx] = v1;
-            xs2[lt * STRIDE + lx] = v2;
         }
         if (tk == 0u) {
             [[unroll]] for (uint it = 0u; it < 2u; it++) {
@@ -209,17 +224,14 @@ void main() {
             uint sblk = tid & 3u;
             if (srow < T) {
                 float v1 = 0.0;
-                float v2 = 0.0;
                 float vs = 0.0;
                 if (t0 + srow < p.n_tok) {
                     v1 = p.xd1.v[(t0 + srow) * nb + b0 + sblk];
-                    v2 = p.xd2.v[(t0 + srow) * nb + b0 + sblk];
                     #if KQFORMAT == 13
                     vs = p.xs.v[(t0 + srow) * nb + b0 + sblk];
                     #endif
                 }
                 xd1[sblk * T + srow] = v1;
-                xd2[sblk * T + srow] = v2;
                 #if KQFORMAT == 13
                 xs[sblk * T + srow] = vs;
                 #endif
@@ -229,8 +241,8 @@ void main() {
         for (uint b = 0u; b < 4u; b++) {
             float wrA = wd[b * R + rp];
             float wrB = wd[b * R + rp + 8u];
-            int aA[NTT], bA[NTT], aB[NTT], bB[NTT];
-            [[unroll]] for (uint ti = 0u; ti < NTT; ti++) { aA[ti] = 0; bA[ti] = 0; aB[ti] = 0; bB[ti] = 0; }
+            int dA[NTT], dB[NTT];
+            [[unroll]] for (uint ti = 0u; ti < NTT; ti++) { dA[ti] = 0; dB[ti] = 0; }
             for (uint k = 0u; k < 8u; k++) {
                 uint off = b * WB + k;
                 uint wA = ws[rp * STRIDE + off];
@@ -238,19 +250,15 @@ void main() {
                 [[unroll]] for (uint ti = 0u; ti < NTT; ti++) {
                     uint tt = tp + 32u * ti;
                     uint v1 = xs1[tt * STRIDE + off];
-                    uint v2 = xs2[tt * STRIDE + off];
-                    aA[ti] += dotPacked4x8EXT(int(wA), int(v1));
-                    bA[ti] += dotPacked4x8EXT(int(wA), int(v2));
-                    aB[ti] += dotPacked4x8EXT(int(wB), int(v1));
-                    bB[ti] += dotPacked4x8EXT(int(wB), int(v2));
+                    dA[ti] += dotPacked4x8EXT(int(wA), int(v1));
+                    dB[ti] += dotPacked4x8EXT(int(wB), int(v1));
                 }
             }
             [[unroll]] for (uint ti = 0u; ti < NTT; ti++) {
                 uint tt = tp + 32u * ti;
                 float x1 = xd1[b * T + tt];
-                float x2 = xd2[b * T + tt];
-                cA[ti] += wrA * (float(aA[ti]) * x1 + float(bA[ti]) * x2);
-                cB[ti] += wrB * (float(aB[ti]) * x1 + float(bB[ti]) * x2);
+                cA[ti] += wrA * float(dA[ti]) * x1;
+                cB[ti] += wrB * float(dB[ti]) * x1;
                 #if KQFORMAT == 13
                 float xo = xs[b * T + tt];
                 cA[ti] += wo[b * R + rp] * xo;
