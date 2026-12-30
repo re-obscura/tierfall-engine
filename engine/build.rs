@@ -94,6 +94,36 @@ fn main() {
                     compile_defs(&glslang, &src, &shaders, &dst, &cb8m4defs);
                     list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", cb8m4.to_uppercase(), dst.display()));
                     spec.push_str(&format!("(\"{cb8m4}\", {}), ", cb8m4.to_uppercase()));
+                    let cbh = format!("{base}_k8_cbh");
+                    let dst = out.join(format!("{cbh}.spv"));
+                    let cbhdefs = ["KIND_FIXED=8u", "CB8=1", "CBH=1"];
+                    compile_defs(&glslang, &src, &shaders, &dst, &cbhdefs);
+                    list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", cbh.to_uppercase(), dst.display()));
+                    spec.push_str(&format!("(\"{cbh}\", {}), ", cbh.to_uppercase()));
+                    let cbhm4 = format!("{cbh}_m4");
+                    let dst = out.join(format!("{cbhm4}.spv"));
+                    let cbhm4defs = ["KIND_FIXED=8u", "CB8=1", "CBH=1", "MAXPC=4u"];
+                    compile_defs(&glslang, &src, &shaders, &dst, &cbhm4defs);
+                    list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", cbhm4.to_uppercase(), dst.display()));
+                    spec.push_str(&format!("(\"{cbhm4}\", {}), ", cbhm4.to_uppercase()));
+                }
+                if k != 8 && (base == "moen_gu" || k != 17) {
+                    let cb = format!("{name}_cb");
+                    let dst = out.join(format!("{cb}.spv"));
+                    let mut cbdefs = defs.clone();
+                    cbdefs.push("CBK=1".to_string());
+                    let cbrefs: Vec<&str> = cbdefs.iter().map(|s| s.as_str()).collect();
+                    compile_defs(&glslang, &src, &shaders, &dst, &cbrefs);
+                    list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", cb.to_uppercase(), dst.display()));
+                    spec.push_str(&format!("(\"{cb}\", {}), ", cb.to_uppercase()));
+                    let cbm4 = format!("{cb}_m4");
+                    let dst = out.join(format!("{cbm4}.spv"));
+                    let mut cbm4defs = cbdefs;
+                    cbm4defs.push("MAXPC=4u".to_string());
+                    let cbm4refs: Vec<&str> = cbm4defs.iter().map(|s| s.as_str()).collect();
+                    compile_defs(&glslang, &src, &shaders, &dst, &cbm4refs);
+                    list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", cbm4.to_uppercase(), dst.display()));
+                    spec.push_str(&format!("(\"{cbm4}\", {}), ", cbm4.to_uppercase()));
                 }
             }
         }

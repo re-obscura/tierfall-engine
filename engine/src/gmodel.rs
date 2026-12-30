@@ -370,6 +370,28 @@ pub fn moe_cb8() -> bool {
     *CB8.get_or_init(|| cb8_parse(std::env::var("LMX_MOE_CB8").ok().as_deref()))
 }
 
+static CBK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn cbk_parse(v: Option<&str>) -> bool {
+    matches!(v.unwrap_or_default().trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
+}
+
+pub fn moe_cbk() -> bool {
+    *CBK.get_or_init(|| cbk_parse(std::env::var("LMX_MOE_CBK").ok().as_deref()))
+}
+
+const CBK_PIPES: &[(u32, &str, &str, &str)] = &[
+    (4, "moen_gu", "moen_gu_k4_cb", "moen_gu_k4_cb_m4"),
+    (5, "moen_gu", "moen_gu_k5_cb", "moen_gu_k5_cb_m4"),
+    (6, "moen_gu", "moen_gu_k6_cb", "moen_gu_k6_cb_m4"),
+    (7, "moen_gu", "moen_gu_k7_cb", "moen_gu_k7_cb_m4"),
+    (17, "moen_gu", "moen_gu_k17_cb", "moen_gu_k17_cb_m4"),
+    (4, "moen_down", "moen_down_k4_cb", "moen_down_k4_cb_m4"),
+    (5, "moen_down", "moen_down_k5_cb", "moen_down_k5_cb_m4"),
+    (6, "moen_down", "moen_down_k6_cb", "moen_down_k6_cb_m4"),
+    (7, "moen_down", "moen_down_k7_cb", "moen_down_k7_cb_m4"),
+];
+
 pub fn expert_pipe_for(name: &'static str, kind: u32, spec_on: bool) -> &'static str {
     if name == "moen_down" && kind == 3 {
         return "moen_down_k3";
@@ -425,11 +447,28 @@ fn cb8_pipe(name: &'static str, kind: u32, n: usize, m4: bool) -> &'static str {
     }
 }
 
+fn cbk_pipe(name: &'static str, kind: u32, n: usize, m4: bool) -> &'static str {
+    if n > 8 {
+        return "";
+    }
+    CBK_PIPES
+        .iter()
+        .find(|&&(k, nm, _, _)| k == kind && nm == name)
+        .map(|&(_, _, cb, cbm4)| if m4 && n <= 4 { cbm4 } else { cb })
+        .unwrap_or("")
+}
+
 pub fn expert_pipe_n(name: &'static str, kind: u32, n: usize) -> &'static str {
     if moe_cb8() && expec_on() {
         let cb8 = cb8_pipe(name, kind, n, m4_on());
         if !cb8.is_empty() && gpu::SPEC.iter().any(|&(p, _)| p == cb8) {
             return cb8;
+        }
+    }
+    if moe_cbk() && expec_on() {
+        let cb = cbk_pipe(name, kind, n, m4_on());
+        if !cb.is_empty() && gpu::SPEC.iter().any(|&(p, _)| p == cb) {
+            return cb;
         }
     }
     if m4_on() && n <= 4 && expec_on() {
@@ -4938,7 +4977,7 @@ mod expec_tests {
             assert_eq!(expert_pipe_for("moe_down", k, true), format!("moe_down_k{k}"));
         }
         // Every specialized name must have a compiled SPIR-V pipeline.
-        assert_eq!(gpu::SPEC.len(), 37);
+        assert_eq!(gpu::SPEC.len(), 59);
         for &(name, k, want) in &[
             ("moen_gu", 4u32, "moen_gu_k4"),
             ("moe_gu", 17u32, "moe_gu_k17"),
@@ -5033,6 +5072,35 @@ mod expec_tests {
         assert_eq!(cb8_pipe("moe_gu", 8, 4, true), "");
         assert_eq!(cb8_pipe("moen_gu", 9, 4, true), "");
         assert_eq!(cb8_pipe("moen_gu", 8, 9, true), "");
+    }
+
+    #[test]
+    fn lmx_moe_cbk_switch_parsing() {
+        assert!(!cbk_parse(None));
+        assert!(cbk_parse(Some("1")));
+        assert!(cbk_parse(Some("true")));
+        assert!(cbk_parse(Some("ON")));
+        assert!(!cbk_parse(Some("0")));
+        assert!(!cbk_parse(Some("false")));
+        assert!(!cbk_parse(Some("off")));
+    }
+
+    #[test]
+    fn cbk_pipe_names_exist_in_spec() {
+        for &(k, name, cb, cbm4) in CBK_PIPES {
+            assert!(gpu::SPEC.iter().any(|&(n, _)| n == cb), "{cb} missing from SPEC");
+            assert!(gpu::SPEC.iter().any(|&(n, _)| n == cbm4), "{cbm4} missing from SPEC");
+            assert_eq!(cbk_pipe(name, k, 4, true), cbm4);
+            assert_eq!(cbk_pipe(name, k, 4, false), cb);
+            assert_eq!(cbk_pipe(name, k, 8, true), cb);
+            assert_eq!(cbk_pipe(name, k, 9, true), "");
+        }
+        for p in ["moen_gu_k8_cbh", "moen_gu_k8_cbh_m4", "moen_down_k8_cbh", "moen_down_k8_cbh_m4"] {
+            assert!(gpu::SPEC.iter().any(|&(n, _)| n == p), "{p} missing from SPEC");
+        }
+        assert_eq!(cbk_pipe("moe_gu", 8, 4, true), "");
+        assert_eq!(cbk_pipe("moen_down", 17, 4, true), "");
+        assert_eq!(cbk_pipe("moen_gu", 8, 4, true), "");
     }
 }
 
