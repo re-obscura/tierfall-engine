@@ -26,7 +26,7 @@ void main() {
     uint lim = spent < p.max_total ? min(p.max_iter, p.max_total - spent) : 0u;
     uint i = 0u;
     for (; i < lim; i++) {
-        if (p.mail.v[64] == p.seq) break;
+        if (atomicAdd(p.mail.v[64], 0u) == p.seq) break;
     }
     memoryBarrierBuffer();
     if (i >= lim) {

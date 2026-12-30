@@ -1669,7 +1669,7 @@ impl GpuModel {
         if gpu_exp && n > 0 {
             gm.pick_moe()?;
         }
-        if gpu_exp && n > 0 && std::env::var("LMX_NOZS").is_err() {
+        if gpu_exp && n > 0 && !std::env::var("LMX_NOZS").map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")).unwrap_or(false) {
             let stride = (128 + 2 * dm.h + 63) & !63;
             let mail = gm.g.mailbox_buffer(((c.n_layer * ZT * stride + 64 + dm.pe) * 4) as u64)?;
             unsafe { std::ptr::write_bytes(mail.2, 0, (c.n_layer * ZT * stride + 64 + dm.pe) * 4) };
@@ -3431,6 +3431,15 @@ impl GpuModel {
         y
     }
 
+    #[inline]
+    fn host_release() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::x86_64::_mm_sfence();
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+    }
+
     fn serve_zs(&mut self, n: usize) -> Result<(), String> {
         let cpu = Arc::clone(&self.cpu);
         let (h, ne, nl, nu) = (self.dm.h, self.dm.ne, cpu.cfg.n_layer, self.dm.nu);
@@ -3447,7 +3456,7 @@ impl GpuModel {
             for (i, v) in e.iter().enumerate() {
                 unsafe { std::ptr::write_volatile(pb.add(64 + i), v.to_bits()) };
             }
-            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            Self::host_release();
             unsafe { std::ptr::write_volatile(pb, seq) };
             self.t_host += th.elapsed().as_secs_f64();
         }
@@ -3457,7 +3466,7 @@ impl GpuModel {
                 unsafe { std::ptr::copy_nonoverlapping(y[t * h..].as_ptr() as *const u32, p.add(LATE_HEAD + t * h), h) };
             }
             unsafe { std::ptr::write_volatile(p.add(1), mask) };
-            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            Self::host_release();
             unsafe { std::ptr::write_volatile(p, seq) };
         };
         let mut later: std::collections::VecDeque<Later> = std::collections::VecDeque::new();
@@ -3571,7 +3580,7 @@ impl GpuModel {
                 for t in 0..n {
                     unsafe { std::ptr::copy_nonoverlapping(y[t * h..].as_ptr() as *const u32, lp.add(t * stride + 128 + h), h) };
                 }
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                Self::host_release();
                 unsafe { std::ptr::write_volatile(lp.add(64), seq) };
             }
             if let Some(m) = self.marks.get(l) {
