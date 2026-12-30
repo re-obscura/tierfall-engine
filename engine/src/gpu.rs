@@ -309,6 +309,8 @@ impl Gpu {
             ("kv_dedup_copy", KV_DEDUP_COPY),
             ("kvc_lookup", KVC_LOOKUP),
             ("kvc_copy", KVC_COPY),
+            ("kvc_copy_t64", KVC_COPY_NEW),
+            ("kvc_copy_t32", KVC_COPY_T32),
             ("attn_comb", ATTN_COMB),
             ("idx_prep", IDX_PREP),
             ("idx_pool", IDX_POOL),

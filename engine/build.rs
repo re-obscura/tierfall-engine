@@ -51,6 +51,13 @@ fn main() {
         compile_defs(&glslang, &src, &shaders, &dst, &["K3ONLY"]);
         list.push_str(&format!("pub const MOEN_DOWN_K3: &[u8] = include_bytes!(r\"{}\");\n", dst.display()));
     }
+    {
+        // Alternate threads-per-task variant of the persistent kvc_copy shader.
+        let dst = out.join("kvc_copy_t32.spv");
+        let src = shaders.join("kvc_copy_new.comp");
+        compile_defs(&glslang, &src, &shaders, &dst, &["KVC_TPG=32u"]);
+        list.push_str(&format!("pub const KVC_COPY_T32: &[u8] = include_bytes!(r\"{}\");\n", dst.display()));
+    }
     for name in ["idx_blk", "idx_score", "idx_score2", "idx_score4", "idx_score8"] {
         let dst = out.join(format!("{name}_q8.spv"));
         let src = shaders.join(format!("{name}.comp"));

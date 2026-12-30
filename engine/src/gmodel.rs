@@ -338,6 +338,20 @@ fn kvc_blocks_spec(v: Option<&str>) -> usize {
     v.and_then(|s| s.parse::<usize>().ok()).filter(|p| *p >= 1024 && p.is_power_of_two()).unwrap_or(8192)
 }
 
+static KVC_COPY_CFG: std::sync::OnceLock<(bool, u32, u32)> = std::sync::OnceLock::new();
+
+/// kvc_copy dispatch tuning: LMX_KVC_OLD=1 restores the original 512-WG shader;
+/// LMX_KVC_WGS sets the persistent grid (default 128); LMX_KVC_TPG picks 32 or 64
+/// threads per task (default 64, 4 tasks per 256-thread workgroup).
+fn kvc_copy_cfg() -> (bool, u32, u32) {
+    *KVC_COPY_CFG.get_or_init(|| {
+        let old = matches!(std::env::var("LMX_KVC_OLD").ok().as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(), Some("1" | "true" | "on"));
+        let wgs = std::env::var("LMX_KVC_WGS").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(128).clamp(1, 1024);
+        let tpg = if std::env::var("LMX_KVC_TPG").ok().as_deref() == Some("32") { 32 } else { 64 };
+        (old, wgs, tpg)
+    })
+}
+
 pub fn gpu_kind(ty: u32) -> Option<u32> {
     match ty {
         12 => Some(3),
@@ -2419,7 +2433,13 @@ impl GpuModel {
                 let cp = Push::new()
                     .addr(kc).addr(vc).addr(kg.a).addr(vg.a).addr(tasks.a).addr(cnt.a)
                     .u32(self.kv_pt as u32).u32(dm.nkv as u32).u32(hw);
-                self.g.dispatch("kvc_copy", &cp, (KV_DEDUP_SLOTS as u32).min(512));
+                let (kvc_old, kvc_wgs, kvc_tpg) = kvc_copy_cfg();
+                if kvc_old {
+                    self.g.dispatch("kvc_copy", &cp, (KV_DEDUP_SLOTS as u32).min(512));
+                } else {
+                    let pipe = if kvc_tpg == 32 { "kvc_copy_t32" } else { "kvc_copy_t64" };
+                    self.g.dispatch(pipe, &cp, kvc_wgs);
+                }
                 self.g.barrier();
                 (remap.a, kg.a, vg.a, 1u32)
             } else if dedup_old {
@@ -4968,6 +4988,92 @@ mod kvc_tests {
         c.lookup(0, nblk, &[l0[0]], &gen, 4, 4);
         let invalids_after = c.tag[base..base + 4].iter().filter(|&&t| t == 0).count();
         assert_eq!(invalids_after, invalids_before - 1);
+    }
+
+    /// CPU mirror of the index sequence produced by kvc_copy_new.comp for one
+    /// task of `len` uvec4 (or uint) elements with `tpg` threads per task.
+    fn kvc_copy_indices(tpg: u32, len: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        for lane in 0..tpg {
+            let mut i = lane;
+            while i + tpg < len {
+                out.push(i);
+                out.push(i + tpg);
+                i += 2u32 * tpg;
+            }
+            while i < len {
+                out.push(i);
+                i += tpg;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn kvc_copy_new_indexing_and_bit_exact() {
+        for tpg in [32u32, 64] {
+            assert_eq!(256u32 % tpg, 0);
+            let groups = 256u32 / tpg;
+            // Every element of a task is visited exactly once, in ascending order
+            // within each thread; the concatenation is a permutation of 0..len.
+            for len in [1u32, 7, 8, 31, 32, 33, 64, 68, 127, 128, 136, 256, 544, 1088, 4096] {
+                let mut idx = kvc_copy_indices(tpg, len);
+                idx.sort_unstable();
+                assert_eq!(idx, (0..len).collect::<Vec<u32>>(), "tpg={tpg} len={len}");
+            }
+            // Workgroup/task mapping visits every task exactly once (including MAX_TASKS).
+            for n in [1u32, 7, 63, 512, 4104, 2 * KV_DEDUP_SLOTS as u32] {
+                for wgs in [1u32, 8, 64, 128, 256] {
+                    let mut seen = vec![0u32; n as usize];
+                    for wg in 0..wgs {
+                        for gi in 0..groups {
+                            let mut t = wg * groups + gi;
+                            while t < n {
+                                seen[t as usize] += 1;
+                                t += wgs * groups;
+                            }
+                        }
+                    }
+                    assert!(seen.iter().all(|&c| c == 1), "tpg={tpg} wgs={wgs} n={n}");
+                }
+            }
+            // End-to-end CPU mirror: 4 rows * (K+V) * n_kv * hw words -> uvec4.
+            let (n_kv, hw, pt) = (2u32, 68u32, 64u32);
+            let rw = n_kv * hw;
+            let total = 4u32 * rw;
+            assert_eq!(rw % 4, 0);
+            let nv = total >> 2;
+            assert_eq!(nv, 136);
+            let mut kc = vec![0u32; ((pt + 8) * rw) as usize];
+            let mut vc = vec![0u32; ((pt + 8) * rw) as usize];
+            for w in 0..kc.len() {
+                kc[w] = (w as u32).wrapping_mul(747796405) ^ 0x1234_5678;
+                vc[w] = (w as u32).wrapping_mul(2891336453) ^ 0x9abc_def0;
+            }
+            let mut kg_old = vec![0u32; (4 * total) as usize];
+            let mut vg_old = vec![0u32; (4 * total) as usize];
+            let mut kg_new = vec![0u32; (4 * total) as usize];
+            let mut vg_new = vec![0u32; (4 * total) as usize];
+            for (slot, b) in [(0u32, 5u32), (1, 13), (2, 1), (3, 9)] {
+                let kpos = b * 4;
+                let s = (kpos % pt) * rw;
+                let d = slot * total;
+                for ix in 0..total {
+                    kg_old[d as usize + ix as usize] = kc[s as usize + ix as usize];
+                    vg_old[d as usize + ix as usize] = vc[s as usize + ix as usize];
+                }
+                let s4 = s >> 2;
+                let d4 = d >> 2;
+                for ix in kvc_copy_indices(tpg, nv) {
+                    let so = (s4 + ix) as usize * 4;
+                    let doff = (d4 + ix) as usize * 4;
+                    kg_new[doff..doff + 4].copy_from_slice(&kc[so..so + 4]);
+                    vg_new[doff..doff + 4].copy_from_slice(&vc[so..so + 4]);
+                }
+            }
+            assert_eq!(kg_new, kg_old);
+            assert_eq!(vg_new, vg_old);
+        }
     }
 }
 
