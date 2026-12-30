@@ -368,6 +368,7 @@ impl Gpu {
             ("attn_gqa_g", ATTN_GQA_G),
             ("attn_gqa_g256", ATTN_GQA_G256),
             ("attn_gqa_g256f", ATTN_GQA_G256F),
+            ("attn_batch_part", ATTN_BATCH_PART),
             ("copy_plan", COPY_PLAN),
             ("moen_gu", MOEN_GU),
             ("moen_down", MOEN_DOWN),

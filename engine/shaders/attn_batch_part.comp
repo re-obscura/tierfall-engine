@@ -1,0 +1,165 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+#include "kvpage.glsl"
+
+// Reference to a K/V row already gathered into the VRAM scratch buffer.
+KVP kv_scr(U32 buf, uint row, uint hw) {
+    uvec2 a = uvec2(buf);
+    uint boff = row * hw * 4u;
+    uint lo = a.x + boff;
+    a.y += lo < a.x ? 1u : 0u;
+    a.x = lo;
+    return KVP(a);
+}
+
+layout(push_constant) uniform P {
+    F32 q;
+    F32 part;
+    U32 kg;
+    U32 vg;
+    U32 remap;
+    uint pos0;
+    uint n_kv;
+    uint hd;
+    uint group;
+    uint nsel;
+    float scale;
+    uint kvq;
+    uint split;
+    uint ns;
+    uint n_head;
+} p;
+
+const uint G = 8u;
+const uint TK = 64u;
+const uint QS = 256u;
+shared float qs[G * QS];
+shared float ps[G * TK];
+shared float mrun[G];
+shared float lrun[G];
+
+void main() {
+    uint tk = gl_WorkGroupID.y;
+    uint kvh = gl_WorkGroupID.x / p.ns;
+    uint sp = gl_WorkGroupID.x % p.ns;
+    uint tid = gl_LocalInvocationID.x;
+    uint pos = p.pos0 + tk;
+    uint nk = p.nsel * 4u + (pos & 3u) + 1u;
+    uint k0 = sp * p.split;
+    uint k1 = min(k0 + p.split, nk);
+    uint cnt = k1 > k0 ? k1 - k0 : 0u;
+    uint hw = kv_words(p.hd, p.kvq);
+    uint h0 = kvh * p.group;
+    for (uint i = tid; i < G * p.hd; i += 256u) {
+        uint h = i / p.hd;
+        uint d = i % p.hd;
+        qs[h * QS + d] = h < p.group ? p.q.v[(tk * p.n_head + h0 + h) * p.hd + d] : 0.0;
+    }
+    if (tid < G) {
+        mrun[tid] = -3.0e38;
+        lrun[tid] = 0.0;
+    }
+    barrier();
+
+    uint jj = tid % TK;
+    uint hp = tid / TK;
+    uint ha = 2u * hp;
+    float s0 = -3.0e38;
+    float s1 = -3.0e38;
+    if (jj < cnt) {
+        uint jx = k0 + jj;
+        uint rb = tk * (p.nsel + 1u);
+        uint slot = jx < p.nsel * 4u ? p.remap.v[rb + (jx >> 2u)] : p.remap.v[rb + p.nsel];
+        uint r = jx < p.nsel * 4u ? (jx & 3u) : (jx - p.nsel * 4u);
+        uint krw = (slot * 4u + r) * p.n_kv + kvh;
+        KVP kr = kv_scr(p.kg, krw, hw);
+        float a0 = 0.0;
+        float a1 = 0.0;
+        if (p.kvq == 0u) {
+            for (uint i = 0u; i < hw; i++) {
+                vec2 kk = unpackHalf2x16(kr.v[i]);
+                a0 += qs[ha * QS + 2u * i] * kk.x + qs[ha * QS + 2u * i + 1u] * kk.y;
+                a1 += qs[(ha + 1u) * QS + 2u * i] * kk.x + qs[(ha + 1u) * QS + 2u * i + 1u] * kk.y;
+            }
+        } else {
+            for (uint blk = 0u; blk < p.hd / 32u; blk++) {
+                float b0 = 0.0;
+                float b1 = 0.0;
+                for (uint w8 = 0u; w8 < 8u; w8++) {
+                    uint qi = blk * 32u + w8 * 4u;
+                    uint kw = blk * 8u + w8;
+                    vec4 kq = kv_q4(kr.v[kw]);
+                    b0 += dot(kq, vec4(qs[ha * QS + qi], qs[ha * QS + qi + 1u], qs[ha * QS + qi + 2u], qs[ha * QS + qi + 3u]));
+                    b1 += dot(kq, vec4(qs[(ha + 1u) * QS + qi], qs[(ha + 1u) * QS + qi + 1u], qs[(ha + 1u) * QS + qi + 2u], qs[(ha + 1u) * QS + qi + 3u]));
+                }
+                float ksc = kv_scale(kr, 0u, p.hd, blk);
+                a0 += ksc * b0;
+                a1 += ksc * b1;
+            }
+        }
+        s0 = a0 * p.scale;
+        s1 = a1 * p.scale;
+    }
+    ps[ha * TK + jj] = s0;
+    ps[(ha + 1u) * TK + jj] = s1;
+    barrier();
+
+    // Softmax max: 8 warps (warp = head), 2 entries per lane + subgroupMax.
+    uint warp = tid >> 5;
+    uint lane = tid & 31u;
+    float mx = max(ps[warp * TK + lane], lane + 32u < TK ? ps[warp * TK + lane + 32u] : -3.0e38);
+    mx = subgroupMax(mx);
+    if (lane == 0u) mrun[warp] = mx;
+    barrier();
+
+    for (uint i = tid; i < G * TK; i += 256u) {
+        uint h = i / TK;
+        uint k = i % TK;
+        ps[i] = k < cnt ? exp(ps[i] - mrun[h]) : 0.0;
+    }
+    barrier();
+
+    // Softmax sum: same 8 warps, 2 exp entries per lane + subgroupAdd.
+    float s = ps[warp * TK + lane] + (lane + 32u < TK ? ps[warp * TK + lane + 32u] : 0.0);
+    s = subgroupAdd(s);
+    if (lane == 0u) lrun[warp] = s;
+    barrier();
+
+    float acc[G];
+    for (uint h = 0u; h < G; h++) acc[h] = 0.0;
+    if (tid < p.hd) {
+        for (uint k = 0u; k < cnt; k++) {
+            uint jx = k0 + k;
+            uint rb = tk * (p.nsel + 1u);
+            uint slot = jx < p.nsel * 4u ? p.remap.v[rb + (jx >> 2u)] : p.remap.v[rb + p.nsel];
+            uint r = jx < p.nsel * 4u ? (jx & 3u) : (jx - p.nsel * 4u);
+            uint vrw = (slot * 4u + r) * p.n_kv + kvh;
+            KVP vr = kv_scr(p.vg, vrw, hw);
+            float v = kv_val(vr, 0u, tid, p.hd, p.kvq);
+            for (uint h = 0u; h < G; h++) acc[h] += ps[h * TK + k] * v;
+        }
+    }
+
+    uint stride = p.hd + 2u;
+    uint token_base = tk * (p.n_head * p.ns * stride);
+    for (uint h = 0u; h < G; h++) {
+        if (h < p.group) {
+            uint pb = token_base + ((kvh * p.group + h) * p.ns + sp) * stride;
+            if (tid == 0u) {
+                p.part.v[pb] = mrun[h];
+                p.part.v[pb + 1u] = lrun[h];
+            }
+            if (tid < p.hd) p.part.v[pb + 2u + tid] = acc[h];
+        }
+    }
+}

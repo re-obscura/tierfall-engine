@@ -2342,6 +2342,19 @@ impl GpuModel {
                 self.g.barrier();
                 let p = Push::new().addr(part.a).addr(ggate).addr(go).u32(dm.hd as u32).u32(ns as u32).addr(sinks.unwrap_or(part.a)).u32(sinks.is_some() as u32);
                 self.g.dispatch("attn_comb", &p, dm.nh as u32);
+            } else if std::env::var("LMX_ATTN_BATCH").as_deref() == Ok("1") && self.kv_q8 && dm.hd <= 256 && group <= 8 && sparse_sub {
+                let ns = (NSEL * 4 + 4).div_ceil(ATTN_SPLIT);
+                let p = Push::new().addr(gq).addr(part.a).addr(kg_a).addr(vg_a).addr(remap_a)
+                    .u32((pos0 + t0) as u32).u32(dm.nkv as u32).u32(dm.hd as u32).u32(group).u32(NSEL as u32)
+                    .f32(scale).u32(self.kv_q8 as u32).u32(ATTN_SPLIT as u32).u32(ns as u32).u32(dm.nh as u32);
+                self.g.dispatch2("attn_batch_part", &p, (dm.nkv * ns) as u32, sub as u32);
+                self.g.barrier();
+                let toff = dm.nh * dm.hd * 4;
+                let poff = dm.nh * ns * (dm.hd + 2) * 4;
+                for tk in 0..sub {
+                    let q = Push::new().addr(part.a + (tk * poff) as u64).addr(ggate + (tk * toff) as u64).addr(go + (tk * toff) as u64).u32(dm.hd as u32).u32(ns as u32).addr(sinks.unwrap_or(part.a)).u32(sinks.is_some() as u32);
+                    self.g.dispatch("attn_comb", &q, dm.nh as u32);
+                }
             } else {
                 let p = Push::new()
                     .addr(gq).addr(ggate).addr(kg_a).addr(vg_a).addr(go).addr(sinks.unwrap_or(go))
