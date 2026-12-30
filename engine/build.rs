@@ -4,6 +4,8 @@ use std::process::Command;
 const SHARED: [&str; 5] = ["mm", "moe1_gux", "moe1_dnx", "moen_gu", "moen_down"];
 const IQ1: [&str; 8] = ["moe1_down", "moe1_dnx", "moe1_gu", "moe1_gux", "moe_down", "moe_gu", "moen_down", "moen_gu"];
 const DEEP: [&str; 7] = ["e_dn", "e_gu", "pre8", "q8", "v4", "v4gu", "v8"];
+const SPEC_GU: [u32; 6] = [4, 5, 6, 7, 8, 17];
+const SPEC_DOWN: [u32; 3] = [6, 7, 8];
 
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -16,6 +18,7 @@ fn main() {
     let mut list = String::new();
     let mut deep = String::new();
     let mut iq1 = String::new();
+    let mut spec = String::new();
     let mut entries: Vec<PathBuf> = std::fs::read_dir(&shaders).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().map(|e| e == "comp").unwrap_or(false)).collect()).unwrap_or_default();
     entries.sort();
     let mut add = |src: &Path, name: &str, with: &str, only: bool| {
@@ -48,8 +51,26 @@ fn main() {
         compile_defs(&glslang, &src, &shaders, &dst, &["K3ONLY"]);
         list.push_str(&format!("pub const MOEN_DOWN_K3: &[u8] = include_bytes!(r\"{}\");\n", dst.display()));
     }
+    for (base, kinds) in [("moen_gu", &SPEC_GU[..]), ("moe_gu", &SPEC_GU[..]), ("moen_down", &SPEC_DOWN[..]), ("moe_down", &SPEC_DOWN[..])] {
+        for &k in kinds {
+            let name = format!("{base}_k{k}");
+            let src = shaders.join(format!("{base}.comp"));
+            let own = shaders.join("apple").join(format!("{base}.comp"));
+            let src = if apple && own.exists() { own } else { src };
+            let dst = out.join(format!("{name}.spv"));
+            let mut defs = vec![format!("KIND_FIXED={k}u")];
+            if k == 17 {
+                defs.push("IQ1=1".to_string());
+            }
+            let drefs: Vec<&str> = defs.iter().map(|s| s.as_str()).collect();
+            compile_defs(&glslang, &src, &shaders, &dst, &drefs);
+            list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", name.to_uppercase(), dst.display()));
+            spec.push_str(&format!("(\"{name}\", {}), ", name.to_uppercase()));
+        }
+    }
     list.push_str(&format!("pub const DEEP: &[(&str, &[u8])] = &[{deep}];\n"));
     list.push_str(&format!("pub const IQ1: &[(&str, &[u8])] = &[{iq1}];\n"));
+    list.push_str(&format!("pub const SPEC: &[(&str, &[u8])] = &[{spec}];\n"));
     std::fs::write(out.join("shaders.rs"), list).unwrap();
 }
 
@@ -76,7 +97,11 @@ fn compile_defs(glslang: &Path, src: &Path, shaders: &Path, dst: &Path, defs: &[
         cmd.arg(format!("-I{}", shaders.display()));
     }
     for d in defs {
-        cmd.arg(format!("-D{d}=1"));
+        if d.contains('=') {
+            cmd.arg(format!("-D{d}"));
+        } else {
+            cmd.arg(format!("-D{d}=1"));
+        }
     }
     match cmd.arg("-o").arg(dst).arg(src).status() {
         Ok(s) if s.success() => {}

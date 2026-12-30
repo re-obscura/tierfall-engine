@@ -82,7 +82,7 @@ void main() {
 #ifdef K3ONLY
         if (live) {
 #else
-        if (p.kind == 3u && live) {
+        if (PKIND_IS(3u) && live) {
 #endif
             uint sb = j >> 3;
             uint ss = j & 7u;
@@ -118,7 +118,7 @@ void main() {
                 uint b = part == 0u ? q1 : (part == 1u ? q3 : (part == 2u ? q5 : q7));
                 dec3_words(a, b, 4u * (j & 1u), dq, mq, v);
 #else
-                if (p.kind == 3u) {
+                if (PKIND_IS(3u)) {
                     uint a = part == 0u ? q0 : (part == 1u ? q2 : (part == 2u ? q4 : q6));
                     uint b = part == 0u ? q1 : (part == 1u ? q3 : (part == 2u ? q5 : q7));
                     dec3_words(a, b, 4u * (j & 1u), dq, mq, v);

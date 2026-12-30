@@ -3,7 +3,7 @@
 // the SPIR-V optimizer can promote every temporary to registers.
 
 void dec8r(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, out float v[8]) {
-    if (kind == 3u) {
+    if (KIND_IS(3u)) {
         uint j = k0 >> 5;
         uint sb = j >> 3;
         uint s = j & 7u;
@@ -34,7 +34,7 @@ void dec8r(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
         v[7] = d * float((b >> 24u) & 0xFu) - m;
         return;
     }
-    if (kind >= 10u && kind <= 12u) {
+    if (KIND_RANGE(10u, 12u)) {
         float sc;
         float mn;
         uint q0;
@@ -53,11 +53,11 @@ void dec8r(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
         return;
     }
 #if defined(IQ1)
-    if (kind >= 10u && kind != 15u && kind != 17u) {
+    if (KIND_GE(10u) && KIND_NE(15u) && KIND_NE(17u)) {
 #elif defined(DS)
-    if (kind >= 10u && kind != 15u) {
+    if (KIND_GE(10u) && KIND_NE(15u)) {
 #else
-    if (kind >= 10u) {
+    if (KIND_GE(10u)) {
 #endif
         uint jj = k0 >> 5;
         uint kb = kq_blk(kind, row, cols, jj);
@@ -80,7 +80,7 @@ void dec8r(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
     uint l = part;
     float d = unpackHalf2x16(rh(w, blk)).x;
 #ifdef IQ1
-    if (kind == 17u) {
+    if (KIND_IS(17u)) {
         uint h = rb(w, blk + 32u + 2u * ib + (l >> 1)) >> (4u * (l & 1u));
         uint g = g1s(grid, rb(w, blk + 4u * ib + l) | ((h & 7u) << 8));
         float dl = iq1m_d(w, blk) * float(2u * ((iq1m_sc(w, blk, ib) >> (3u * (l >> 1))) & 7u) + 1u);
@@ -97,7 +97,7 @@ void dec8r(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
     }
 #endif
 #if defined(DS) || defined(IQ1)
-    if (kind == 15u) {
+    if (KIND_IS(15u)) {
         uint h = rh(w, blk + 34u + 2u * ib);
         uint g = g1s(grid, rb(w, blk + 2u + 4u * ib + l) | (((h >> (3u * l)) & 7u) << 8));
         float dl = d * float(2u * ((h >> 12) & 7u) + 1u);
@@ -113,7 +113,7 @@ void dec8r(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
         return;
     }
 #endif
-    if (kind == 4u) {
+    if (KIND_IS(4u)) {
         uint q = blk + 2u + 8u * ib;
         uint ss = rw(w, q + 4u);
         uint gi = 2u * rb(w, q + l);
@@ -139,7 +139,7 @@ void dec8r(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
         v[7] = (s & 128u) != 0u ? -g7 : g7;
         return;
     }
-    if (kind == 5u) {
+    if (KIND_IS(5u)) {
         uint q = rh(w, blk + 2u + 2u * (4u * ib + l));
         uint gi = G2XS + 2u * (q & 511u);
         uint lo = grid.v[gi];
@@ -165,7 +165,7 @@ void dec8r(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
         v[7] = (s & 128u) != 0u ? -g7 : g7;
         return;
     }
-    if (kind == 6u) {
+    if (KIND_IS(6u)) {
         uint h = rb(w, blk + 66u + ib);
         uint gi = G2S + 2u * (rb(w, blk + 2u + 4u * ib + l) | ((h << (8u - 2u * l)) & 0x300u));
         uint lo = grid.v[gi];
@@ -191,7 +191,7 @@ void dec8r(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
         v[7] = (s & 128u) != 0u ? -g7 : g7;
         return;
     }
-    if (kind == 7u) {
+    if (KIND_IS(7u)) {
         uint aux = rw(w, blk + 66u + 4u * ib);
         uint lo = grid.v[G3XXS + rb(w, blk + 2u + 8u * ib + 2u * l)];
         uint hi = grid.v[G3XXS + rb(w, blk + 3u + 8u * ib + 2u * l)];
@@ -215,7 +215,7 @@ void dec8r(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
         v[7] = (s & 128u) != 0u ? -g7 : g7;
         return;
     }
-    if (kind == 8u) {
+    if (KIND_IS(8u)) {
         uint h = rb(w, blk + 66u + ib);
         uint lo = grid.v[G3S + (rb(w, blk + 2u + 8u * ib + 2u * l) | ((h << (8u - 2u * l)) & 256u))];
         uint hi = grid.v[G3S + (rb(w, blk + 3u + 8u * ib + 2u * l) | ((h << (7u - 2u * l)) & 256u))];
@@ -308,7 +308,7 @@ void dec9r(U32 w, uint cols, uint row, uint k0, uint part,
 
 void dec8rcb(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part,
              uint c0, uint c1, uint c2, uint c3, out float v[8]) {
-    if (kind == 9u) {
+    if (KIND_IS(9u)) {
         dec9r(w, cols, row, k0, part, c0, c1, c2, c3, v);
         return;
     }
