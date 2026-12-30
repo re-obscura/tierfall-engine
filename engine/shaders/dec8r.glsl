@@ -5,6 +5,58 @@
 #ifdef CB8
 shared uint cb8[512];
 #endif
+#ifdef CBK
+#ifdef IQ1
+const uint CBK_G1 = G1S;
+#else
+const uint CBK_G1 = 0u;
+#endif
+const uint CBK_OFF = KIND_IS(4u) ? 0u : KIND_IS(5u) ? G2XS : KIND_IS(6u) ? G2S
+                   : KIND_IS(7u) ? G3XXS : KIND_IS(8u) ? G3S : KIND_IS(17u) ? CBK_G1 : 0u;
+const uint CBK_N = KIND_IS(4u) ? 512u : KIND_IS(5u) ? 1024u : KIND_IS(6u) ? 2048u
+                 : KIND_IS(7u) ? 256u : KIND_IS(8u) ? 512u : KIND_IS(17u) ? 512u : 0u;
+shared uint cbk[CBK_N];
+void cbk_load(U32 grid) {
+    for (uint ci = gl_LocalInvocationID.x; ci < CBK_N; ci += gl_WorkGroupSize.x) cbk[ci] = grid.v[CBK_OFF + ci];
+}
+#endif
+#ifdef CBH
+void cb8_header(U32 w, uint cols, uint row, uint k0, out float d, out uint h, out uint sc) {
+    uint j = k0 >> 5;
+    uint blk = row * ((cols >> 8) * 110u) + (j >> 3) * 110u;
+    uint ib = j & 7u;
+    d = unpackHalf2x16(rh(w, blk)).x;
+    h = rb(w, blk + 66u + ib);
+    sc = rb(w, blk + 106u + ib / 2u);
+}
+
+void dec8r_k8_h(U32 w, uint cols, uint row, uint k0, uint part, float d, uint h, uint sc, out float v[8]) {
+    uint j = k0 >> 5;
+    uint blk = row * ((cols >> 8) * 110u) + (j >> 3) * 110u;
+    uint ib = j & 7u;
+    uint l = part;
+    uint lo = cb8[rb(w, blk + 2u + 8u * ib + 2u * l) | ((h << (8u - 2u * l)) & 256u)];
+    uint hi = cb8[rb(w, blk + 3u + 8u * ib + 2u * l) | ((h << (7u - 2u * l)) & 256u)];
+    uint s = rb(w, blk + 74u + 4u * ib + l);
+    float db = d * float(1u + 2u * ((ib & 1u) == 0u ? (sc & 15u) : (sc >> 4u)));
+    float g0 = db * float(lo & 0xFFu);
+    float g1 = db * float((lo >> 8u) & 0xFFu);
+    float g2 = db * float((lo >> 16u) & 0xFFu);
+    float g3 = db * float(lo >> 24u);
+    float g4 = db * float(hi & 0xFFu);
+    float g5 = db * float((hi >> 8u) & 0xFFu);
+    float g6 = db * float((hi >> 16u) & 0xFFu);
+    float g7 = db * float(hi >> 24u);
+    v[0] = (s & 1u) != 0u ? -g0 : g0;
+    v[1] = (s & 2u) != 0u ? -g1 : g1;
+    v[2] = (s & 4u) != 0u ? -g2 : g2;
+    v[3] = (s & 8u) != 0u ? -g3 : g3;
+    v[4] = (s & 16u) != 0u ? -g4 : g4;
+    v[5] = (s & 32u) != 0u ? -g5 : g5;
+    v[6] = (s & 64u) != 0u ? -g6 : g6;
+    v[7] = (s & 128u) != 0u ? -g7 : g7;
+}
+#endif
 
 void dec8r(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, out float v[8]) {
     if (KIND_IS(3u)) {
@@ -86,7 +138,12 @@ void dec8r(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
 #ifdef IQ1
     if (KIND_IS(17u)) {
         uint h = rb(w, blk + 32u + 2u * ib + (l >> 1)) >> (4u * (l & 1u));
+#ifdef CBK
+        uint gi = rb(w, blk + 4u * ib + l) | ((h & 7u) << 8);
+        uint g = (cbk[gi >> 1u] >> (16u * (gi & 1u))) & 0xFFFFu;
+#else
         uint g = g1s(grid, rb(w, blk + 4u * ib + l) | ((h & 7u) << 8));
+#endif
         float dl = iq1m_d(w, blk) * float(2u * ((iq1m_sc(w, blk, ib) >> (3u * (l >> 1))) & 7u) + 1u);
         float sh = (h & 8u) != 0u ? -1.125 : -0.875;
         v[0] = dl * (float(g & 3u) + sh);
@@ -121,8 +178,13 @@ void dec8r(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
         uint q = blk + 2u + 8u * ib;
         uint ss = rw(w, q + 4u);
         uint gi = 2u * rb(w, q + l);
+#ifdef CBK
+        uint lo = cbk[gi];
+        uint hi = cbk[gi + 1u];
+#else
         uint lo = grid.v[gi];
         uint hi = grid.v[gi + 1u];
+#endif
         uint s = ks((ss >> (7u * l)) & 127u);
         float db = d * (0.5 + float(ss >> 28)) * 0.25;
         float g0 = db * float(lo & 0xFFu);
@@ -145,9 +207,18 @@ void dec8r(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
     }
     if (KIND_IS(5u)) {
         uint q = rh(w, blk + 2u + 2u * (4u * ib + l));
+#ifdef CBK
+        uint gi = 2u * (q & 511u);
+#else
         uint gi = G2XS + 2u * (q & 511u);
+#endif
+#ifdef CBK
+        uint lo = cbk[gi];
+        uint hi = cbk[gi + 1u];
+#else
         uint lo = grid.v[gi];
         uint hi = grid.v[gi + 1u];
+#endif
         uint s = ks(q >> 9);
         uint sc = rb(w, blk + 66u + ib);
         float db = d * (0.5 + float(l < 2u ? (sc & 15u) : (sc >> 4u))) * 0.25;
@@ -171,9 +242,18 @@ void dec8r(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
     }
     if (KIND_IS(6u)) {
         uint h = rb(w, blk + 66u + ib);
+#ifdef CBK
+        uint gi = 2u * (rb(w, blk + 2u + 4u * ib + l) | ((h << (8u - 2u * l)) & 0x300u));
+#else
         uint gi = G2S + 2u * (rb(w, blk + 2u + 4u * ib + l) | ((h << (8u - 2u * l)) & 0x300u));
+#endif
+#ifdef CBK
+        uint lo = cbk[gi];
+        uint hi = cbk[gi + 1u];
+#else
         uint lo = grid.v[gi];
         uint hi = grid.v[gi + 1u];
+#endif
         uint s = rb(w, blk + 34u + 4u * ib + l);
         uint sc = rb(w, blk + 74u + ib);
         float db = d * (0.5 + float(l < 2u ? (sc & 15u) : (sc >> 4u))) * 0.25;
@@ -197,8 +277,13 @@ void dec8r(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
     }
     if (KIND_IS(7u)) {
         uint aux = rw(w, blk + 66u + 4u * ib);
+#ifdef CBK
+        uint lo = cbk[rb(w, blk + 2u + 8u * ib + 2u * l)];
+        uint hi = cbk[rb(w, blk + 3u + 8u * ib + 2u * l)];
+#else
         uint lo = grid.v[G3XXS + rb(w, blk + 2u + 8u * ib + 2u * l)];
         uint hi = grid.v[G3XXS + rb(w, blk + 3u + 8u * ib + 2u * l)];
+#endif
         uint s = ks((aux >> (7u * l)) & 127u);
         float db = d * (0.5 + float(aux >> 28)) * 0.5;
         float g0 = db * float(lo & 0xFFu);

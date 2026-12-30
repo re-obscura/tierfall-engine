@@ -87,6 +87,10 @@ void main() {
     for (uint ci = gl_LocalInvocationID.x; ci < 512u; ci += gl_WorkGroupSize.x) cb8[ci] = p.grid.v[G3S + ci];
     barrier();
 #endif
+#ifdef CBK
+    cbk_load(p.grid);
+    barrier();
+#endif
     if (pc == 0u) return;
     uint ex = p.tab.v[tb + 7u] >> 16;
     uint bb = (p.lne + ex) * (2u * p.rows + p.cols);
@@ -126,6 +130,19 @@ void main() {
         uint pic = nsub * 2u;
         bool live = lane < nsub;
         uint sj = live ? lane : 0u;
+#ifdef CBH
+        float d_g = 0.0;
+        float d_u = 0.0;
+        uint h_g = 0u;
+        uint h_u = 0u;
+        uint sc_g = 0u;
+        uint sc_u = 0u;
+        if (KIND_IS(8u) && live) {
+            uint k0 = lane << 5;
+            cb8_header(gw, p.cols, r, k0, d_g, h_g, sc_g);
+            cb8_header(uw, p.cols, r, k0, d_u, h_u, sc_u);
+        }
+#endif
         for (uint part = 0u; part < 4u; part++) {
             float vg[8];
             float vu[8];
@@ -133,11 +150,19 @@ void main() {
                 vg[e] = 0.0;
                 vu[e] = 0.0;
             }
+#ifdef CBH
+            if (live) {
+                uint k0 = lane << 5;
+                dec8r_k8_h(gw, p.cols, r, k0, part, d_g, h_g, sc_g, vg);
+                dec8r_k8_h(uw, p.cols, r, k0, part, d_u, h_u, sc_u, vu);
+            }
+#else
             if (live) {
                 uint k0 = lane << 5;
                 dec8rcb(gw, p.grid, p.kind, p.cols, r, k0, part, cb0, cb1, cb2, cb3, vg);
                 dec8rcb(uw, p.grid, p.kind, p.cols, r, k0, part, cb0, cb1, cb2, cb3, vu);
             }
+#endif
             uint nv = pc * pic;
             for (uint i = tid; i < nv; i += 512u) {
                 uint t = i / pic;
@@ -193,11 +218,28 @@ void main() {
         if (r < p.rows) {
             for (uint jj = lane; jj < nsub; jj += 64u) {
                 uint k0 = jj << 5;
+#ifdef CBH
+                float d_g = 0.0;
+                float d_u = 0.0;
+                uint h_g = 0u;
+                uint h_u = 0u;
+                uint sc_g = 0u;
+                uint sc_u = 0u;
+                if (KIND_IS(8u)) {
+                    cb8_header(gw, p.cols, r, k0, d_g, h_g, sc_g);
+                    cb8_header(uw, p.cols, r, k0, d_u, h_u, sc_u);
+                }
+#endif
                 for (uint part = 0u; part < 4u; part++) {
                     float vg[8];
                     float vu[8];
+#ifdef CBH
+                    dec8r_k8_h(gw, p.cols, r, k0, part, d_g, h_g, sc_g, vg);
+                    dec8r_k8_h(uw, p.cols, r, k0, part, d_u, h_u, sc_u, vu);
+#else
                     dec8rcb(gw, p.grid, p.kind, p.cols, r, k0, part, cb0, cb1, cb2, cb3, vg);
                     dec8rcb(uw, p.grid, p.kind, p.cols, r, k0, part, cb0, cb1, cb2, cb3, vu);
+#endif
                     uint jv = jj * 8u + part * 2u;
                     TOKV(0, xv0, ag0, au0)
                     TOKV(1, xv1, ag1, au1)

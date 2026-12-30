@@ -70,6 +70,10 @@ void main() {
     for (uint ci = gl_LocalInvocationID.x; ci < 512u; ci += gl_WorkGroupSize.x) cb8[ci] = p.grid.v[G3S + ci];
     barrier();
 #endif
+#ifdef CBK
+    cbk_load(p.grid);
+    barrier();
+#endif
     if (pc == 0u) return;
     uint ex = p.tab.v[tb + 7u] >> 16;
     uint bb = (p.lne + ex) * (2u * p.cols + p.rows) + 2u * p.cols;
@@ -122,6 +126,12 @@ void main() {
             q6 = dw.v[qb + 6u];
             q7 = dw.v[qb + 7u];
         }
+#ifdef CBH
+        float d_q = 0.0;
+        uint h_q = 0u;
+        uint sc_q = 0u;
+        if (KIND_IS(8u) && live) cb8_header(dw, p.cols, r, j << 5, d_q, h_q, sc_q);
+#endif
         for (uint part = 0u; part < 4u; part++) {
             float v[8];
             [[unroll]] for (uint e = 0u; e < 8u; e++) v[e] = 0.0;
@@ -137,6 +147,11 @@ void main() {
                     dec3_words(a, b, 4u * (j & 1u), dq, mq, v);
                 } else {
                     uint k0 = j << 5;
+#ifdef CBH
+                    if (KIND_IS(8u)) {
+                        dec8r_k8_h(dw, p.cols, r, k0, part, d_q, h_q, sc_q, v);
+                    } else
+#endif
                     dec8r(dw, p.grid, p.kind, p.cols, r, k0, part, v);
                 }
 #endif
@@ -179,11 +194,21 @@ void main() {
         if (r < p.rows) {
             for (uint jj = j; jj < nsub; jj += 16u) {
                 uint k0 = jj << 5;
+#ifdef CBH
+                float d_q = 0.0;
+                uint h_q = 0u;
+                uint sc_q = 0u;
+                if (KIND_IS(8u)) cb8_header(dw, p.cols, r, k0, d_q, h_q, sc_q);
+#endif
                 for (uint part = 0u; part < 4u; part++) {
                     float v[8];
 #ifdef K3ONLY
                     dec3r_k(dw, p.cols, r, k0, part, v);
 #else
+#ifdef CBH
+                    if (KIND_IS(8u)) dec8r_k8_h(dw, p.cols, r, k0, part, d_q, h_q, sc_q, v);
+                    else
+#endif
                     dec8r(dw, p.grid, p.kind, p.cols, r, k0, part, v);
 #endif
                     uint jv = jj * 8u + part * 2u;
