@@ -824,13 +824,16 @@ fn generate_cli(path: &str, msg: &str, max_new: usize, effort: &str) -> Result<(
         eprintln!("expert types gate/up/down at layers 0,1,20,39: {:?}", tys);
         let pool = pool::get();
         for pass in 0..3 {
-            let (mut secs, mut rsecs, mut bytes) = (0f64, 0f64, 0usize);
+            let (mut secs, mut rsecs, mut bytes, mut hash) = (0f64, 0f64, 0usize, 0xcbf29ce484222325u64);
             for (l, groups) in &plan {
                 let parts: Vec<&[u8]> = groups.iter().flat_map(|g| model.expert_bytes(*l, g.0)).collect();
                 bytes += parts.iter().map(|p| p.len()).sum::<usize>();
                 let t = std::time::Instant::now();
                 let y = model.experts_batch(*l, &ms, ntok, groups);
                 secs += t.elapsed().as_secs_f64();
+                for &v in &y {
+                    hash = (hash ^ v.to_bits() as u64).wrapping_mul(0x100000001b3);
+                }
                 std::hint::black_box(y);
                 let chunks: Vec<&[u8]> = parts.iter().flat_map(|p| p.chunks(64 * 1024)).collect();
                 let sink = std::sync::atomic::AtomicU64::new(0);
@@ -848,7 +851,7 @@ fn generate_cli(path: &str, msg: &str, max_new: usize, effort: &str) -> Result<(
                 rsecs += t.elapsed().as_secs_f64();
                 std::hint::black_box(sink.load(std::sync::atomic::Ordering::Relaxed));
             }
-            eprintln!("expert bench pass {pass} ({} threads): {ntok} tokens x {nexp} experts · experts {:.2} ms/layer = {:.1} GB/s · raw read {:.1} GB/s", pool.size(), secs * 1e3 / plan.len() as f64, bytes as f64 / secs / 1e9, bytes as f64 / rsecs / 1e9);
+            eprintln!("expert bench pass {pass} ({} threads): {ntok} tokens x {nexp} experts · experts {:.2} ms/layer = {:.1} GB/s · raw read {:.1} GB/s · hash {hash:016x}", pool.size(), secs * 1e3 / plan.len() as f64, bytes as f64 / secs / 1e9, bytes as f64 / rsecs / 1e9);
         }
         return Ok(());
     }    let use_gpu = std::env::var("LMX_CPU").is_err();
@@ -1097,18 +1100,25 @@ fn bench_experts(path: &str) -> Result<(), String> {
             std::hint::black_box(model.expert_bytes(l, e).iter().map(|b| b.iter().step_by(4096).fold(0u8, |a, x| a ^ x)).fold(0u8, |a, x| a ^ x));
         }
     }
+    let verify = std::env::var("LMX_EXPHASH").is_ok();
     for k in [1usize, 2, 4, 8, 1, 2] {
         let reps = 800 / k;
+        let mut hash = 0xcbf29ce484222325u64;
         let t0 = std::time::Instant::now();
         for _ in 0..reps {
             let l = next(nl);
             let idx: Vec<usize> = (0..k).map(|_| next(c.n_expert)).collect();
             let w = vec![1.0 / k as f32; k];
-            let _ = model.experts_weighted(l, &m, &idx, &w);
+            let y = model.experts_weighted(l, &m, &idx, &w);
+            if verify {
+                for &v in &y {
+                    hash = (hash ^ v.to_bits() as u64).wrapping_mul(0x100000001b3);
+                }
+            }
         }
         let dt = t0.elapsed().as_secs_f64();
         let gb = (reps * k * bytes) as f64 / 1e9;
-        eprintln!("{k} experts per call: {:.3} ms per call, {:.1} GB/s ({} threads)", dt * 1e3 / reps as f64, gb / dt, threads);
+        eprintln!("{k} experts per call: {:.3} ms per call, {:.1} GB/s ({} threads){}", dt * 1e3 / reps as f64, gb / dt, threads, if verify { format!(" hash {hash:016x}") } else { String::new() });
     }
     Ok(())
 }

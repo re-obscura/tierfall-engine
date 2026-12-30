@@ -2,6 +2,7 @@ use crate::gguf;
 use crate::kernels;
 use crate::pool;
 use crate::quant;
+use std::cell::RefCell;
 use std::sync::Mutex;
 
 struct OutPtr(*mut f32);
@@ -12,10 +13,47 @@ impl OutPtr {
     unsafe fn write(&self, k: usize, v: f32) {
         *self.0.add(k) = v;
     }
+}
 
-    unsafe fn ptr(&self) -> *mut f32 {
-        self.0
+/// Reusable per-caller buffers for the CPU expert paths. `Model` is shared via
+/// `Arc`, so thread-local storage keeps every scratch buffer private to the
+/// submitting thread while pool workers read it during a synchronous `run`.
+struct ExpScratch {
+    used: Vec<u8>,
+    offs: Vec<usize>,
+    order: Vec<usize>,
+    chunks: Vec<usize>,
+    qx: Vec<Option<kernels::Q8Act>>,
+    qxk: Vec<kernels::Q8K>,
+    qm: Option<kernels::Q8Act>,
+    qk: Option<kernels::Q8K>,
+    qmid: Vec<Option<kernels::Q8Act>>,
+    qmidk: Vec<kernels::Q8K>,
+    mid: Vec<f32>,
+    outs: Vec<f32>,
+    eb: Vec<Option<[Vec<f32>; 3]>>,
+}
+
+impl ExpScratch {
+    fn new() -> Self {
+        ExpScratch {
+            used: Vec::new(), offs: Vec::new(), order: Vec::new(), chunks: Vec::new(),
+            qx: Vec::new(), qxk: Vec::new(),
+            qm: Some(kernels::Q8Act { q: Vec::new(), d: Vec::new(), sum: Vec::new() }),
+            qk: Some(kernels::Q8K { q: Vec::new(), d: Vec::new(), bsum: Vec::new() }),
+            qmid: Vec::new(), qmidk: Vec::new(),
+            mid: Vec::new(), outs: Vec::new(), eb: Vec::new(),
+        }
     }
+}
+
+thread_local! {
+    static EXP_SCRATCH: RefCell<ExpScratch> = RefCell::new(ExpScratch::new());
+    static DOT_SCRATCH: RefCell<Vec<f32>> = RefCell::new(Vec::new());
+}
+
+fn dot_scratch<R>(f: impl FnOnce(&mut Vec<f32>) -> R) -> R {
+    DOT_SCRATCH.with(|cell| f(&mut cell.borrow_mut()))
 }
 use crate::os::MappedFile;
 use std::collections::HashMap;
@@ -583,63 +621,97 @@ impl Model {
         if ne == 0 {
             return vec![0f32; hid];
         }
-        let pool = pool::get();
-        let qm = if kernels::needs_q8(gate_w.ty) && !kernels::k_path(gate_w.ty, hid) { Some(kernels::quantize(m)) } else { None };
-        let qk = if kernels::k_path(gate_w.ty, hid) && kernels::k_path(up_w.ty, hid) { Some(kernels::quantize_k(m)) } else { None };
-        let eb = self.expert_biases(l, idx);
-        let mut mid = vec![0f32; ne * ff];
-        let chunk1 = 32usize;
-        let per1 = ff.div_ceil(chunk1);
-        let mid_ptr = OutPtr(mid.as_mut_ptr());
-        pool.run(ne * per1, |t| {
-            let k = t / per1;
-            let e = idx[k];
-            let start = (t % per1) * chunk1;
-            let end = (start + chunk1).min(ff);
-            let mut scratch = Vec::new();
-            for r in start..end {
-                let (g, u) = match qk.as_ref() {
-                    Some(q) => (kernels::dot_k(gate_w.ty, gate_w.row(e * ff + r), q), kernels::dot_k(up_w.ty, up_w.row(e * ff + r), q)),
-                    None => (kernels::dot_row(gate_w.ty, gate_w.row(e * ff + r), m, qm.as_ref(), &mut scratch), kernels::dot_row(up_w.ty, up_w.row(e * ff + r), m, qm.as_ref(), &mut scratch)),
-                };
-                let (g, u) = match &eb[k] {
-                    Some(b) => (g + b[0][r], u + b[1][r]),
-                    None => (g, u),
-                };
-                unsafe { mid_ptr.write(k * ff + r, self.act(g, u)) };
+        EXP_SCRATCH.with(|cell| {
+            let s = &mut *cell.borrow_mut();
+            let pool = pool::get();
+            let kp = kernels::k_path(gate_w.ty, hid) && kernels::k_path(up_w.ty, hid);
+            let qm = if !kp && kernels::needs_q8(gate_w.ty) {
+                kernels::quantize_into(m, s.qm.as_mut().unwrap());
+                s.qm.as_ref()
+            } else { None };
+            let qk = if kp {
+                kernels::quantize_k_into(m, s.qk.as_mut().unwrap());
+                s.qk.as_ref()
+            } else { None };
+            s.eb.clear();
+            if self.has_expert_bias(l) {
+                s.eb.extend(idx.iter().map(|&e| self.bias3(l, e)));
             }
-        });
-        let dk = kernels::k_path(down_w.ty, ff);
-        let qmid: Vec<Option<kernels::Q8Act>> = (0..ne).map(|k| if kernels::needs_q8(down_w.ty) && !dk { Some(kernels::quantize(&mid[k * ff..(k + 1) * ff])) } else { None }).collect();
-        let qmidk: Vec<Option<kernels::Q8K>> = (0..ne).map(|k| if dk { Some(kernels::quantize_k(&mid[k * ff..(k + 1) * ff])) } else { None }).collect();
-        let mut outs = vec![0f32; ne * hid];
-        let chunk2 = 64usize;
-        let per2 = hid.div_ceil(chunk2);
-        let out_ptr = OutPtr(outs.as_mut_ptr());
-        pool.run(ne * per2, |t| {
-            let k = t / per2;
-            let e = idx[k];
-            let start = (t % per2) * chunk2;
-            let end = (start + chunk2).min(hid);
-            let x = &mid[k * ff..(k + 1) * ff];
-            let mut scratch = Vec::new();
-            for r in start..end {
-                let v = match qmidk[k].as_ref() {
-                    Some(q) => kernels::dot_k(down_w.ty, down_w.row(e * hid + r), q),
-                    None => kernels::dot_row(down_w.ty, down_w.row(e * hid + r), x, qmid[k].as_ref(), &mut scratch),
-                };
-                let v = v + eb[k].as_ref().map(|b| b[2][r]).unwrap_or(0.0);
-                unsafe { out_ptr.write(k * hid + r, v) };
+            let eb = &s.eb;
+            s.mid.resize(ne * ff, 0.0);
+            let chunk1 = 32usize;
+            let per1 = ff.div_ceil(chunk1);
+            let mid_ptr = OutPtr(s.mid.as_mut_ptr());
+            pool.run(ne * per1, |t| {
+                let k = t / per1;
+                let e = idx[k];
+                let start = (t % per1) * chunk1;
+                let end = (start + chunk1).min(ff);
+                let bias = eb.get(k).and_then(|o| o.as_ref());
+                dot_scratch(|scratch| {
+                    for r in start..end {
+                        let (g, u) = match qk {
+                            Some(q) => (kernels::dot_k(gate_w.ty, gate_w.row(e * ff + r), q), kernels::dot_k(up_w.ty, up_w.row(e * ff + r), q)),
+                            None => (kernels::dot_row(gate_w.ty, gate_w.row(e * ff + r), m, qm, scratch), kernels::dot_row(up_w.ty, up_w.row(e * ff + r), m, qm, scratch)),
+                        };
+                        let (g, u) = match bias {
+                            Some(b) => (g + b[0][r], u + b[1][r]),
+                            None => (g, u),
+                        };
+                        unsafe { mid_ptr.write(k * ff + r, self.act(g, u)) };
+                    }
+                });
+            });
+            let dk = kernels::k_path(down_w.ty, ff);
+            s.qmid.clear();
+            s.qmidk.clear();
+            if dk {
+                s.qmidk.resize_with(ne, || kernels::Q8K { q: Vec::new(), d: Vec::new(), bsum: Vec::new() });
+                for k in 0..ne {
+                    kernels::quantize_k_into(&s.mid[k * ff..(k + 1) * ff], &mut s.qmidk[k]);
+                }
+            } else if kernels::needs_q8(down_w.ty) {
+                s.qmid.resize_with(ne, || None);
+                for k in 0..ne {
+                    let slot = s.qmid[k].get_or_insert_with(|| kernels::Q8Act { q: Vec::new(), d: Vec::new(), sum: Vec::new() });
+                    kernels::quantize_into(&s.mid[k * ff..(k + 1) * ff], slot);
+                }
             }
-        });
-        let mut y = vec![0f32; hid];
-        for k in 0..ne {
-            let w = weights[k];
-            for i in 0..hid {
-                y[i] += w * outs[k * hid + i];
+            let mid = &s.mid;
+            let qmid = &s.qmid;
+            let qmidk = &s.qmidk;
+            s.outs.resize(ne * hid, 0.0);
+            let chunk2 = 64usize;
+            let per2 = hid.div_ceil(chunk2);
+            let out_ptr = OutPtr(s.outs.as_mut_ptr());
+            pool.run(ne * per2, |t| {
+                let k = t / per2;
+                let e = idx[k];
+                let start = (t % per2) * chunk2;
+                let end = (start + chunk2).min(hid);
+                let x = &mid[k * ff..(k + 1) * ff];
+                let bias = eb.get(k).and_then(|o| o.as_ref());
+                dot_scratch(|scratch| {
+                    for r in start..end {
+                        let v = if dk {
+                            kernels::dot_k(down_w.ty, down_w.row(e * hid + r), &qmidk[k])
+                        } else {
+                            kernels::dot_row(down_w.ty, down_w.row(e * hid + r), x, qmid[k].as_ref(), scratch)
+                        };
+                        let v = v + bias.map(|b| b[2][r]).unwrap_or(0.0);
+                        unsafe { out_ptr.write(k * hid + r, v) };
+                    }
+                });
+            });
+            let mut y = vec![0f32; hid];
+            for k in 0..ne {
+                let w = weights[k];
+                for i in 0..hid {
+                    y[i] += w * s.outs[k * hid + i];
+                }
             }
-        }
-        y
+            y
+        })
     }
 
     pub fn experts_batch(&self, l: usize, ms: &[f32], n_tok: usize, groups: &[(usize, Vec<(usize, f32)>)]) -> Vec<f32> {
@@ -649,194 +721,219 @@ impl Model {
         if groups.is_empty() {
             return y;
         }
-        let gate_w = self.wl(l, "ffn_gate_exps.weight");
-        let up_w = self.wl(l, "ffn_up_exps.weight");
-        let down_w = self.wl(l, "ffn_down_exps.weight");
-        let pool = pool::get();
-        let mut used = vec![false; n_tok];
-        for (_, list) in groups {
-            for &(t, _) in list {
-                used[t] = true;
-            }
-        }
-        let kp = kernels::k_path(gate_w.ty, hid) && kernels::k_path(up_w.ty, hid);
-        let qx: Vec<Option<kernels::Q8Act>> = (0..n_tok).map(|t| if used[t] && !kp && kernels::needs_q8(gate_w.ty) { Some(kernels::quantize(&ms[t * hid..(t + 1) * hid])) } else { None }).collect();
-        let qxk: Vec<Option<kernels::Q8K>> = (0..n_tok).map(|t| if used[t] && kp { Some(kernels::quantize_k(&ms[t * hid..(t + 1) * hid])) } else { None }).collect();
-        let mut offs = Vec::with_capacity(groups.len());
-        let mut np = 0usize;
-        for (_, list) in groups {
-            offs.push(np);
-            np += list.len();
-        }
-        let es: Vec<usize> = groups.iter().map(|(e, _)| *e).collect();
-        let eb = self.expert_biases(l, &es);
-        let mut mid = vec![0f32; np * ff];
-        let mid_ptr = OutPtr(mid.as_mut_ptr());
-        let mut order: Vec<usize> = (0..groups.len()).collect();
-        if std::env::var("LMX_NOSORT").is_err() {
-            order.sort_by(|&a, &b| groups[b].1.len().cmp(&groups[a].1.len()).then(a.cmp(&b)));
-        }
-        // One task = (expert, ≤8 tokens) covering the whole row range. The
-        // activation lists are built once per task on the stack and the weight
-        // rows stream in order, so the ~16x smaller task count removes the
-        // per-task heap traffic without changing what any (pair, row) computes.
-        const TG: usize = 8;
-        let mut tok_tasks: Vec<(usize, usize, usize)> = Vec::new();
-        for &gi in &order {
-            let n = groups[gi].1.len();
-            let mut s = 0;
-            while s < n {
-                let e = (s + TG).min(n);
-                tok_tasks.push((gi, s, e));
-                s = e;
-            }
-        }
-        // Small batches (a one-token GPU-miss pass) would otherwise leave most
-        // threads idle: split every token task into `npart` contiguous row
-        // ranges until there are ~4 tasks per worker. Rows are independent, so
-        // this only changes who computes which (pair, row), never the result.
-        let target = (pool.size() * 4).max(tok_tasks.len());
-        let npart = (target.div_ceil(tok_tasks.len().max(1))).clamp(1, ff.min(hid));
-        let tasks: Vec<(usize, usize, usize, usize, usize)> = tok_tasks
-            .iter()
-            .flat_map(|&(gi, ts, te)| (0..npart).map(move |p| (gi, ts, te, p, npart)))
-            .collect();
-        pool.run(tasks.len(), |task| {
-            let (gi, ts, te, part, parts) = tasks[task];
-            let (ex, list) = &groups[gi];
-            let nt = te - ts;
-            let bias = eb[gi].as_ref();
-            let r0 = ff * part / parts;
-            let r1 = ff * (part + 1) / parts;
-            if kp {
-                let qks: [&kernels::Q8K; TG] = std::array::from_fn(|i| qxk[list[ts + i % nt].0].as_ref().unwrap());
-                let mut gv = [0f32; TG];
-                let mut uv = [0f32; TG];
-                for r in r0..r1 {
-                    kernels::dot_k_multi(gate_w.ty, gate_w.row(ex * ff + r), &qks[..nt], &mut gv[..nt]);
-                    kernels::dot_k_multi(up_w.ty, up_w.row(ex * ff + r), &qks[..nt], &mut uv[..nt]);
-                    let (bg, bu) = match bias {
-                        Some(b) => (b[0][r], b[1][r]),
-                        None => (0.0, 0.0),
-                    };
-                    for i in 0..nt {
-                        let v = self.act(gv[i] + bg, uv[i] + bu);
-                        unsafe { mid_ptr.write((offs[gi] + ts + i) * ff + r, v) };
-                    }
-                }
-            } else {
-                let xs: [&[f32]; TG] = std::array::from_fn(|i| {
-                    let t = list[ts + i % nt].0;
-                    &ms[t * hid..(t + 1) * hid]
-                });
-                let qs: [Option<&kernels::Q8Act>; TG] = std::array::from_fn(|i| qx[list[ts + i % nt].0].as_ref());
-                let mut gv = [0f32; TG];
-                let mut uv = [0f32; TG];
-                let mut scratch = Vec::new();
-                for r in r0..r1 {
-                    kernels::dot_rows_multi(gate_w.ty, gate_w.row(ex * ff + r), &xs[..nt], &qs[..nt], &mut gv[..nt], &mut scratch);
-                    kernels::dot_rows_multi(up_w.ty, up_w.row(ex * ff + r), &xs[..nt], &qs[..nt], &mut uv[..nt], &mut scratch);
-                    let (bg, bu) = match bias {
-                        Some(b) => (b[0][r], b[1][r]),
-                        None => (0.0, 0.0),
-                    };
-                    for i in 0..nt {
-                        let v = self.act(gv[i] + bg, uv[i] + bu);
-                        unsafe { mid_ptr.write((offs[gi] + ts + i) * ff + r, v) };
-                    }
+        EXP_SCRATCH.with(|cell| {
+            let s = &mut *cell.borrow_mut();
+            let gate_w = self.wl(l, "ffn_gate_exps.weight");
+            let up_w = self.wl(l, "ffn_up_exps.weight");
+            let down_w = self.wl(l, "ffn_down_exps.weight");
+            let pool = pool::get();
+            let ng = groups.len();
+            s.used.clear();
+            s.used.resize(n_tok, 0);
+            for (_, list) in groups {
+                for &(t, _) in list {
+                    s.used[t] = 1;
                 }
             }
-        });
-        let dkp = kernels::k_path(down_w.ty, ff);
-        let qmid: Vec<Option<kernels::Q8Act>> = if !dkp && kernels::needs_q8(down_w.ty) {
-            (0..np).map(|p| Some(kernels::quantize(&mid[p * ff..(p + 1) * ff]))).collect()
-        } else {
-            Vec::new()
-        };
-        let qmidk: Vec<kernels::Q8K> = if dkp {
-            (0..np).map(|p| kernels::quantize_k(&mid[p * ff..(p + 1) * ff])).collect()
-        } else {
-            Vec::new()
-        };
-        let mut outs = vec![0f32; np * hid];
-        let out_ptr = OutPtr(outs.as_mut_ptr());
-        pool.run(tasks.len(), |task| {
-            let (gi, ts, te, part, parts) = tasks[task];
-            let (ex, _) = &groups[gi];
-            let nt = te - ts;
-            let base = offs[gi] + ts;
-            let bias = eb[gi].as_ref();
-            let r0 = hid * part / parts;
-            let r1 = hid * (part + 1) / parts;
+            let kp = kernels::k_path(gate_w.ty, hid) && kernels::k_path(up_w.ty, hid);
+            let qx: &[Option<kernels::Q8Act>] = if !kp && kernels::needs_q8(gate_w.ty) {
+                s.qx.clear();
+                s.qx.resize_with(n_tok, || None);
+                for t in 0..n_tok {
+                    if s.used[t] != 0 {
+                        let slot = s.qx[t].get_or_insert_with(|| kernels::Q8Act { q: Vec::new(), d: Vec::new(), sum: Vec::new() });
+                        kernels::quantize_into(&ms[t * hid..(t + 1) * hid], slot);
+                    }
+                }
+                &s.qx
+            } else { &[] };
+            let qxk: &[kernels::Q8K] = if kp {
+                s.qxk.clear();
+                s.qxk.resize_with(n_tok, || kernels::Q8K { q: Vec::new(), d: Vec::new(), bsum: Vec::new() });
+                for t in 0..n_tok {
+                    if s.used[t] != 0 {
+                        kernels::quantize_k_into(&ms[t * hid..(t + 1) * hid], &mut s.qxk[t]);
+                    }
+                }
+                &s.qxk
+            } else { &[] };
+            s.offs.clear();
+            s.offs.resize(ng + 1, 0);
+            for gi in 0..ng {
+                s.offs[gi + 1] = s.offs[gi] + groups[gi].1.len();
+            }
+            let np = s.offs[ng];
+            s.eb.clear();
+            if self.has_expert_bias(l) {
+                s.eb.extend(groups.iter().map(|&(e, _)| self.bias3(l, e)));
+            }
+            let eb = &s.eb;
+            s.mid.resize(np * ff, 0.0);
+            s.order.clear();
+            s.order.extend(0..ng);
+            if std::env::var("LMX_NOSORT").is_err() {
+                s.order.sort_by(|&a, &b| groups[b].1.len().cmp(&groups[a].1.len()).then(a.cmp(&b)));
+            }
+            // One task = (expert, ≤8 tokens) covering `npart` contiguous row
+            // ranges. Task indices map to (group, token chunk, row part)
+            // arithmetically instead of building `tok_tasks`/`tasks` Vecs;
+            // `(gi, ts, te, part)` for each index is unchanged.
+            const TG: usize = 8;
+            s.chunks.clear();
+            s.chunks.resize(ng + 1, 0);
+            for j in 0..ng {
+                s.chunks[j + 1] = s.chunks[j] + groups[s.order[j]].1.len().div_ceil(TG);
+            }
+            let ntasks0 = s.chunks[ng];
+            // Small batches (a one-token GPU-miss pass) would otherwise leave
+            // most threads idle: split every token task until there are ~8 tasks
+            // per worker. Rows are independent, so this only changes who
+            // computes which (pair, row), never the result.
+            let np_mul = std::env::var("LMX_EXPNP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).max(1);
+            let target = (pool.size() * np_mul).max(ntasks0);
+            let npart = target.div_ceil(ntasks0.max(1)).clamp(1, ff.min(hid));
+            let ntasks = ntasks0 * npart;
+            let mid_ptr = OutPtr(s.mid.as_mut_ptr());
+            let offs = &s.offs;
+            let order = &s.order;
+            let chunks = &s.chunks;
+            pool.run(ntasks, |task| {
+                let ti = task / npart;
+                let part = task % npart;
+                let mut j = 0;
+                while chunks[j + 1] <= ti {
+                    j += 1;
+                }
+                let gi = order[j];
+                let (ex, list) = &groups[gi];
+                let ts = (ti - chunks[j]) * TG;
+                let te = (ts + TG).min(list.len());
+                let nt = te - ts;
+                let bias = eb.get(gi).and_then(|o| o.as_ref());
+                let r0 = ff * part / npart;
+                let r1 = ff * (part + 1) / npart;
+                if kp {
+                    let qks: [&kernels::Q8K; TG] = std::array::from_fn(|i| &qxk[list[ts + i % nt].0]);
+                    let mut gv = [0f32; TG];
+                    let mut uv = [0f32; TG];
+                    for r in r0..r1 {
+                        kernels::dot_k_multi(gate_w.ty, gate_w.row(ex * ff + r), &qks[..nt], &mut gv[..nt]);
+                        kernels::dot_k_multi(up_w.ty, up_w.row(ex * ff + r), &qks[..nt], &mut uv[..nt]);
+                        let (bg, bu) = match bias {
+                            Some(b) => (b[0][r], b[1][r]),
+                            None => (0.0, 0.0),
+                        };
+                        for i in 0..nt {
+                            let v = self.act(gv[i] + bg, uv[i] + bu);
+                            unsafe { mid_ptr.write((offs[gi] + ts + i) * ff + r, v) };
+                        }
+                    }
+                } else {
+                    let xs: [&[f32]; TG] = std::array::from_fn(|i| {
+                        let t = list[ts + i % nt].0;
+                        &ms[t * hid..(t + 1) * hid]
+                    });
+                    let qs: [Option<&kernels::Q8Act>; TG] = std::array::from_fn(|i| qx[list[ts + i % nt].0].as_ref());
+                    let mut gv = [0f32; TG];
+                    let mut uv = [0f32; TG];
+                    dot_scratch(|scratch| {
+                        for r in r0..r1 {
+                            kernels::dot_rows_multi(gate_w.ty, gate_w.row(ex * ff + r), &xs[..nt], &qs[..nt], &mut gv[..nt], scratch);
+                            kernels::dot_rows_multi(up_w.ty, up_w.row(ex * ff + r), &xs[..nt], &qs[..nt], &mut uv[..nt], scratch);
+                            let (bg, bu) = match bias {
+                                Some(b) => (b[0][r], b[1][r]),
+                                None => (0.0, 0.0),
+                            };
+                            for i in 0..nt {
+                                let v = self.act(gv[i] + bg, uv[i] + bu);
+                                unsafe { mid_ptr.write((offs[gi] + ts + i) * ff + r, v) };
+                            }
+                        }
+                    });
+                }
+            });
+            let dkp = kernels::k_path(down_w.ty, ff);
+            s.qmid.clear();
+            s.qmidk.clear();
             if dkp {
-                let qks: [&kernels::Q8K; TG] = std::array::from_fn(|i| &qmidk[base + i % nt]);
-                let mut dv = [0f32; TG];
-                for r in r0..r1 {
-                    kernels::dot_k_multi(down_w.ty, down_w.row(ex * hid + r), &qks[..nt], &mut dv[..nt]);
-                    let bd = match bias {
-                        Some(b) => b[2][r],
-                        None => 0.0,
-                    };
-                    for i in 0..nt {
-                        unsafe { out_ptr.write((base + i) * hid + r, dv[i] + bd) };
+                s.qmidk.resize_with(np, || kernels::Q8K { q: Vec::new(), d: Vec::new(), bsum: Vec::new() });
+                for p in 0..np {
+                    kernels::quantize_k_into(&s.mid[p * ff..(p + 1) * ff], &mut s.qmidk[p]);
+                }
+            } else if kernels::needs_q8(down_w.ty) {
+                s.qmid.resize_with(np, || None);
+                for p in 0..np {
+                    let slot = s.qmid[p].get_or_insert_with(|| kernels::Q8Act { q: Vec::new(), d: Vec::new(), sum: Vec::new() });
+                    kernels::quantize_into(&s.mid[p * ff..(p + 1) * ff], slot);
+                }
+            }
+            let mid = &s.mid;
+            let qmid = &s.qmid;
+            let qmidk = &s.qmidk;
+            s.outs.resize(np * hid, 0.0);
+            let out_ptr = OutPtr(s.outs.as_mut_ptr());
+            pool.run(ntasks, |task| {
+                let ti = task / npart;
+                let part = task % npart;
+                let mut j = 0;
+                while chunks[j + 1] <= ti {
+                    j += 1;
+                }
+                let gi = order[j];
+                let (ex, _) = &groups[gi];
+                let ts = (ti - chunks[j]) * TG;
+                let te = (ts + TG).min(groups[gi].1.len());
+                let nt = te - ts;
+                let base = offs[gi] + ts;
+                let bias = eb.get(gi).and_then(|o| o.as_ref());
+                let r0 = hid * part / npart;
+                let r1 = hid * (part + 1) / npart;
+                if dkp {
+                    let qks: [&kernels::Q8K; TG] = std::array::from_fn(|i| &qmidk[base + i % nt]);
+                    let mut dv = [0f32; TG];
+                    for r in r0..r1 {
+                        kernels::dot_k_multi(down_w.ty, down_w.row(ex * hid + r), &qks[..nt], &mut dv[..nt]);
+                        let bd = match bias {
+                            Some(b) => b[2][r],
+                            None => 0.0,
+                        };
+                        for i in 0..nt {
+                            unsafe { out_ptr.write((base + i) * hid + r, dv[i] + bd) };
+                        }
+                    }
+                } else {
+                    let xs: [&[f32]; TG] = std::array::from_fn(|i| &mid[(base + i % nt) * ff..(base + i % nt + 1) * ff]);
+                    let qs: [Option<&kernels::Q8Act>; TG] = std::array::from_fn(|i| qmid.get(base + i % nt).and_then(|o| o.as_ref()));
+                    let mut dv = [0f32; TG];
+                    dot_scratch(|scratch| {
+                        for r in r0..r1 {
+                            kernels::dot_rows_multi(down_w.ty, down_w.row(ex * hid + r), &xs[..nt], &qs[..nt], &mut dv[..nt], scratch);
+                            let bd = match bias {
+                                Some(b) => b[2][r],
+                                None => 0.0,
+                            };
+                            for i in 0..nt {
+                                unsafe { out_ptr.write((base + i) * hid + r, dv[i] + bd) };
+                            }
+                        }
+                    });
+                }
+            });
+            // Combine inline in group order, then token order: every y[t]
+            // accumulates in exactly the sequence of the old `ent` list
+            // (bit-identical), without a third pool.run or its index arrays.
+            for (gi, (_, list)) in groups.iter().enumerate() {
+                let base = offs[gi];
+                for (pi, &(t, w)) in list.iter().enumerate() {
+                    let src = &s.outs[(base + pi) * hid..(base + pi + 1) * hid];
+                    let dst = &mut y[t * hid..(t + 1) * hid];
+                    for i in 0..hid {
+                        dst[i] += w * src[i];
                     }
                 }
-            } else {
-                let xs: [&[f32]; TG] = std::array::from_fn(|i| &mid[(base + i % nt) * ff..(base + i % nt + 1) * ff]);
-                let qs: [Option<&kernels::Q8Act>; TG] = std::array::from_fn(|i| qmid.get(base + i % nt).and_then(|o| o.as_ref()));
-                let mut dv = [0f32; TG];
-                let mut scratch = Vec::new();
-                for r in r0..r1 {
-                    kernels::dot_rows_multi(down_w.ty, down_w.row(ex * hid + r), &xs[..nt], &qs[..nt], &mut dv[..nt], &mut scratch);
-                    let bd = match bias {
-                        Some(b) => b[2][r],
-                        None => 0.0,
-                    };
-                    for i in 0..nt {
-                        unsafe { out_ptr.write((base + i) * hid + r, dv[i] + bd) };
-                    }
-                }
             }
-        });
-        // Combine with one task per token. The per-token entries are collected
-        // in group order, so each y[t] accumulates in exactly the same sequence
-        // as the old serial loop (bit-identical) while the outs stream is read
-        // on all threads instead of by the submitter alone.
-        let mut starts = vec![0usize; n_tok + 1];
-        for (_, list) in groups {
-            for &(t, _) in list {
-                starts[t + 1] += 1;
-            }
-        }
-        for t in 0..n_tok {
-            starts[t + 1] += starts[t];
-        }
-        let mut cursor = starts[..n_tok].to_vec();
-        let mut ent: Vec<(u32, f32)> = vec![(0u32, 0.0); np];
-        for (gi, (_, list)) in groups.iter().enumerate() {
-            for (pi, &(t, w)) in list.iter().enumerate() {
-                ent[cursor[t]] = ((offs[gi] + pi) as u32, w);
-                cursor[t] += 1;
-            }
-        }
-        let y_ptr = OutPtr(y.as_mut_ptr());
-        let starts_ref = &starts;
-        let ent_ref = &ent;
-        pool.run(n_tok, |t| {
-            let (s0, s1) = (starts_ref[t], starts_ref[t + 1]);
-            if s0 == s1 {
-                return;
-            }
-            let dst = unsafe { y_ptr.ptr().add(t * hid) };
-            for k in s0..s1 {
-                let (p, w) = ent_ref[k];
-                let src = unsafe { outs.as_ptr().add(p as usize * hid) };
-                for i in 0..hid {
-                    unsafe { *dst.add(i) += w * *src.add(i) };
-                }
-            }
-        });
-        y
+            y
+        })
     }
     fn wl(&self, l: usize, name: &str) -> &W {
         self.w(&format!("blk.{l}.{name}"))
@@ -1184,17 +1281,20 @@ impl Model {
         Some([self.exp_bias_row(l, "ffn_gate_exps.bias", e)?, self.exp_bias_row(l, "ffn_up_exps.bias", e)?, self.exp_bias_row(l, "ffn_down_exps.bias", e)?])
     }
 
-    /// Per-expert biases for one layer. Most models carry no `ffn_*_exps.bias`
-    /// tensors at all, so probe the three keys once instead of formatting and
-    /// hashing them three times per expert on every call.
-    fn expert_biases(&self, l: usize, es: &[usize]) -> Vec<Option<[Vec<f32>; 3]>> {
-        let any = self.has(&format!("blk.{l}.ffn_gate_exps.bias"))
+    /// Most models carry no `ffn_*_exps.bias` tensors at all; callers use this
+    /// to skip building the expert index and bias vectors completely.
+    fn has_expert_bias(&self, l: usize) -> bool {
+        self.has(&format!("blk.{l}.ffn_gate_exps.bias"))
             || self.has(&format!("blk.{l}.ffn_up_exps.bias"))
-            || self.has(&format!("blk.{l}.ffn_down_exps.bias"));
-        if any {
+            || self.has(&format!("blk.{l}.ffn_down_exps.bias"))
+    }
+
+    /// Per-expert biases for one layer. See `has_expert_bias`.
+    fn expert_biases(&self, l: usize, es: &[usize]) -> Vec<Option<[Vec<f32>; 3]>> {
+        if self.has_expert_bias(l) {
             es.iter().map(|&e| self.bias3(l, e)).collect()
         } else {
-            es.iter().map(|_| None).collect()
+            vec![None; es.len()]
         }
     }
 

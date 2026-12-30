@@ -9,10 +9,18 @@ pub struct Q8Act {
 }
 
 pub fn quantize(x: &[f32]) -> Q8Act {
+    let mut dst = Q8Act { q: Vec::new(), d: Vec::new(), sum: Vec::new() };
+    quantize_into(x, &mut dst);
+    dst
+}
+
+/// Same quantization into caller-owned buffers, so repeated calls reuse the
+/// allocations instead of growing the heap on every expert batch.
+pub fn quantize_into(x: &[f32], dst: &mut Q8Act) {
     let nb = x.len() / 32;
-    let mut q = vec![0i8; nb * 32];
-    let mut d = vec![0f32; nb];
-    let mut sum = vec![0i32; nb];
+    dst.q.resize(nb * 32, 0);
+    dst.d.resize(nb, 0.0);
+    dst.sum.resize(nb, 0);
     for b in 0..nb {
         let blk = &x[b * 32..b * 32 + 32];
         let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
@@ -21,13 +29,12 @@ pub fn quantize(x: &[f32]) -> Q8Act {
         let mut s = 0i32;
         for i in 0..32 {
             let v = (blk[i] * inv).round().clamp(-127.0, 127.0) as i8;
-            q[b * 32 + i] = v;
+            dst.q[b * 32 + i] = v;
             s += v as i32;
         }
-        d[b] = scale;
-        sum[b] = s;
+        dst.d[b] = scale;
+        dst.sum[b] = s;
     }
-    Q8Act { q, d, sum }
 }
 
 pub struct Q8K {
@@ -37,13 +44,20 @@ pub struct Q8K {
 }
 
 pub fn quantize_k(x: &[f32]) -> Q8K {
+    let mut dst = Q8K { q: Vec::new(), d: Vec::new(), bsum: Vec::new() };
+    quantize_k_into(x, &mut dst);
+    dst
+}
+
+/// Same quantization into caller-owned buffers (see `quantize_into`).
+pub fn quantize_k_into(x: &[f32], dst: &mut Q8K) {
     if has_avx2() {
-        return unsafe { quantize_k_avx2(x) };
+        return unsafe { quantize_k_avx2_into(x, dst) };
     }
     let nsb = x.len() / 256;
-    let mut q = vec![0i8; nsb * 256];
-    let mut d = vec![0f32; nsb];
-    let mut bsum = vec![0i16; nsb * 8];
+    dst.q.resize(nsb * 256, 0);
+    dst.d.resize(nsb, 0.0);
+    dst.bsum.resize(nsb * 8, 0);
     for sb in 0..nsb {
         let blk = &x[sb * 256..sb * 256 + 256];
         let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
@@ -53,22 +67,24 @@ pub fn quantize_k(x: &[f32]) -> Q8K {
             let mut s = 0i32;
             for i in 0..32 {
                 let v = (blk[j * 32 + i] * inv).round().clamp(-127.0, 127.0) as i8;
-                q[sb * 256 + j * 32 + i] = v;
+                dst.q[sb * 256 + j * 32 + i] = v;
                 s += v as i32;
             }
-            bsum[sb * 8 + j] = s as i16;
+            dst.bsum[sb * 8 + j] = s as i16;
         }
-        d[sb] = scale;
+        dst.d[sb] = scale;
     }
-    Q8K { q, d, bsum }
 }
 
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
-unsafe fn quantize_k_avx2(x: &[f32]) -> Q8K {
+unsafe fn quantize_k_avx2_into(x: &[f32], dst: &mut Q8K) {
     let nsb = x.len() / 256;
-    let mut q = vec![0i8; nsb * 256];
-    let mut d = vec![0f32; nsb];
-    let mut bsum = vec![0i16; nsb * 8];
+    let q = &mut dst.q;
+    let d = &mut dst.d;
+    let bsum = &mut dst.bsum;
+    q.resize(nsb * 256, 0);
+    d.resize(nsb, 0.0);
+    bsum.resize(nsb * 8, 0);
     let abs = _mm256_set1_ps(-0.0);
     let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     for sb in 0..nsb {
@@ -98,7 +114,6 @@ unsafe fn quantize_k_avx2(x: &[f32]) -> Q8K {
         }
         d[sb] = scale;
     }
-    Q8K { q, d, bsum }
 }
 
 pub fn k_path(ty: u32, cols: usize) -> bool {
