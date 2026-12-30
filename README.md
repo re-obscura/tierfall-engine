@@ -4,7 +4,7 @@
 
 <p align="center">
   <sub>
-    <a href="#topology">TOPOLOGY</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;<a href="#indexer">INDEXER</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;<a href="#mtp">MTP</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;<a href="#performance">PERFORMANCE</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;<a href="#quick-start">QUICK START</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;<a href="#reference">REFERENCE</a>
+    <a href="#topology">TOPOLOGY</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;<a href="#zero-stall">ZERO-STALL</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;<a href="#indexer">INDEXER</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;<a href="#mtp">MTP</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;<a href="#performance">PERFORMANCE</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;<a href="#quick-start">QUICK START</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;<a href="#reference">REFERENCE</a>
   </sub>
 </p>
 
@@ -17,7 +17,7 @@
 Tierfall runs **Qwen4-35B-A3B** (`qwen4exp` — 30 Gated DeltaNet + 10 QSA full-attention layers, native `blk.40` MTP head) with a **512K-token context** on a **6–8 GB GPU**. It keeps hot experts and attention metadata in VRAM, executes cold experts on the CPU in parallel, and stores the long-context KV cache in host RAM — exposed through an OpenAI-compatible HTTP API with no CUDA, no ROCm, and no Python runtime.
 
 > [!NOTE]
-> **Status:** experimental research engine, actively tuned for Qwen4-35B-A3B on RTX 2060/3070-class hardware. The primary target is **50 tok/s decode at 200–256K context on RTX 2060 6 GB** — not reached yet (31.4 tok/s at 220–253K; see [Performance](#performance)). 384–512K remains supported as a stretch mode.
+> **Status:** experimental research engine, actively tuned for Qwen4-35B-A3B on RTX 2060/3070-class hardware. The primary target is **50 tok/s decode at 200–256K context on RTX 2060 6 GB** — not reached yet (**38.9 tok/s at 253K** with the env-gated zero-stall path; 31.4 tok/s on the synchronous baseline; see [Performance](#performance)). 384–512K remains supported as a stretch mode.
 
 <br />
 
@@ -36,6 +36,22 @@ Q8 KV pages reside permanently in system memory (`LMX_KV_HOST=1`). Dedicated Vul
 <p align="center">
   <img src="assets/divider-cloud.svg" width="100%" alt="" />
 </p>
+
+<a id="zero-stall"></a>
+
+### Zero-Stall CPU Experts
+
+**CPU misses hide behind the GPU, not in front of it.**
+
+By default (`LMX_NOZS=1` in `run-api.sh`) every layer waits synchronously for its cold experts. With `LMX_NOZS=0 LMX_ZS_BAR=1`, the GPU records per-layer routing into a BAR mailbox, launches `wait2` polling, and keeps issuing later layers while a CPU service loop parses routes, runs AVX2 experts, and posts results back. `LMX_LATE_SHARE=0.2` defers a share of miss experts so they execute during otherwise idle CPU slots; hidden states `m` travel through a dedicated sysmem buffer (`zsm`), while flags, headers, and `y` stay in BAR. The path's VRAM footprint (guard snapshots, mail, late, zsm) is reserved before expert-slot planning, so the cache never falls into VRAM pressure.
+
+In local tests the path is deterministic across runs, matches the synchronous path at KL 1.8e-5–1.9e-4 with identical top-1, and recovers cleanly from forced `doom/redo` stress (201 redos, 0 errors). It remains env-gated and off by default. Measured warm-decode gain over the synchronous path: **+24% at 253K** (38.9 vs 31.4 tok/s), **+31% at 37.5K** (44.9 vs 34.3), **+35% at 12.7K** (60.2 vs 44.6).
+
+<p align="center">
+  <img src="assets/zero-stall.svg" width="100%" alt="Tierfall — Zero-Stall CPU Experts" />
+</p>
+
+<br />
 
 <a id="indexer"></a>
 
@@ -57,7 +73,7 @@ Two env-gated kernels strip out the dominant QSA bottlenecks while keeping basel
 
 **Verify two tokens in the time it takes to decode one.**
 
-With `LMX_MTP_API=1`, Tierfall activates Qwen4's built-in `blk.40` multi-token prediction head (`LMX_MTP_N=1` measured best on long context). On each forward pass, the draft head predicts ahead and the main 40-block model verifies the pair in parallel. Sampled generation (`temperature > 0`) remains exact through residual rejection sampling — rejected drafts are cleanly resampled rather than degrading output quality.
+With `LMX_MTP_API=1`, Tierfall activates Qwen4's built-in `blk.40` multi-token prediction head (`LMX_MTP_N=2` measured best — 2.33–2.67 tokens/verify; `N=1` remains available). On each forward pass, the draft head predicts ahead and the main 40-block model verifies the drafts in parallel. Greedy verification reads only each row's argmax token from the GPU (`LMX_VERIFY_ARGMAX=0` restores the full-logits scan), and batched `eh_proj` projects the draft hidden states in one pass. Sampled generation (`temperature > 0`) remains exact through residual rejection sampling — rejected drafts are cleanly resampled rather than degrading output quality.
 
 <p align="center">
   <img src="assets/mtp.svg" width="100%" alt="Tierfall — Native blk.40 MTP Speculative Decoding" />
@@ -73,7 +89,7 @@ With `LMX_MTP_API=1`, Tierfall activates Qwen4's built-in `blk.40` multi-token p
 
 **Real end-to-end HTTP numbers from OpenCode-shaped requests on a 6 GB card.**
 
-Measured on the development box: **Ryzen 7 5700G (8C/16T, AVX2), 30 GiB RAM, RTX 2060 6 GB (Vulkan)**, Qwen4-35B-A3B `sc117-gsq-iq3_s`, `LMX_KV_HOST=1`, native MTP (`LMX_MTP_API=1 LMX_MTP_N=1`), `LMX_TOPK_COMPACT=1 LMX_KBLK_SOA=1`. Short/medium contexts use `CTX=524288`; the 220–253K row uses the 256K profile (`CTX=262144`, `LMX_IDX_CTX=262144`, `LMX_MARGIN_MB=120`, `LMX_KVC_BLOCKS=16384`, `LMX_PREFILL_SWAPS=0.5`, 2 003–2 109 expert slots). The dashed amber ceiling marks the RTX 2060 6 GB goal at 200K — not a claim of current throughput.
+Measured on the development box: **Ryzen 7 5700G (8C/16T, AVX2), 30 GiB RAM, RTX 2060 6 GB (Vulkan)**, Qwen4-35B-A3B `sc117-gsq-iq3_s`, `LMX_KV_HOST=1`, native MTP (`LMX_MTP_API=1 LMX_MTP_N=2`), `LMX_TOPK_COMPACT=1 LMX_KBLK_SOA=1`, zero-stall CPU experts (`LMX_NOZS=0 LMX_ZS_BAR=1 LMX_LATE_SHARE=0.2`). Short/medium contexts use `CTX=524288`; the 220–253K row uses the 256K profile (`CTX=262144`, `LMX_IDX_CTX=262144`, `LMX_MARGIN_MB=160`, `LMX_KVC_BLOCKS=16384`, `LMX_PREFILL_SWAPS=0.5`, 1 951 expert slots including the ZS VRAM reserve). The dashed amber ceiling marks the RTX 2060 6 GB goal at 200K — not a claim of current throughput.
 
 <p align="center">
   <img src="assets/telemetry.svg" width="100%" alt="Tierfall — Measured Decode and Prefill Throughput" />
@@ -81,11 +97,11 @@ Measured on the development box: **Ryzen 7 5700G (8C/16T, AVX2), 30 GiB RAM, RTX
 
 | Context | Warm decode | Cold prefill | Notes |
 |---:|---:|---:|---|
-| 12.7K | ~41–44 tok/s | ~215–230 tok/s | 128-token completions |
-| 37.5K | ~34–40 tok/s | ~230–255 tok/s | 2 000+ expert slots in VRAM |
-| 220–253K | ~31 tok/s | ~230 tok/s | 2 003–2 109 slots, 83–85% hit rate, 1.73–1.79 tok/verify, 128-token completions |
+| 12.7K | 58–60 tok/s | ~230–250 tok/s | 64–256-token completions, 2.4–2.7 tok/verify |
+| 37.5K | ~45 tok/s | ~250–257 tok/s | 1 951 slots, 2.56 tok/verify |
+| 220–253K | ~39 tok/s | ~227 tok/s | 253 360 prompt tokens, 128-token completion, 1 951 slots, 83% hit rate, 2.33 tok/verify |
 
-At 253 360 prompt tokens the cold prefill takes 1 099.5 s (230.4 tok/s), warm decode is 31.4 tok/s (forward 28.2 ms/token: GPU wait 12.1, CPU experts 9.9, host/other 6.0), cold decode is 18.7 tok/s. Run-to-run variance is a few tok/s. Full harness: [`scripts/bench_opencode.py`](scripts/bench_opencode.py).
+At 253 360 prompt tokens the cold prefill takes 1 117.7 s (228 tok/s), warm decode is 38.9 tok/s (forward 21.7 ms/token: fence 2.6, GPU wait 7.4, CPU experts 9.7, host/other 4.6), cold decode is 17.9 tok/s. On the synchronous path (`LMX_NOZS=1`, default in `run-api.sh`) the same profile gives 31.4 tok/s at 220–253K (forward 28.2 ms/token) and 44.6 / 34.3 tok/s at 12.7K / 37.5K; the zero-stall path adds +24–35% warm decode across 12.7–253K. Run-to-run variance is a few tok/s. Full harness: [`scripts/bench_opencode.py`](scripts/bench_opencode.py).
 
 <p align="center">
   <img src="assets/divider-cloud.svg" width="100%" alt="" />
@@ -111,7 +127,7 @@ cd ..
 LMX_MODELS="$HOME/.local/share/tierfall/models" ./scripts/run-api.sh
 ```
 
-For the 256K working profile set `CTX=262144 LMX_IDX_CTX=262144 LMX_MARGIN_MB=120 LMX_KVC_BLOCKS=16384 LMX_PREFILL_SWAPS=0.5`; for native MTP also set `LMX_MTP_API=1 LMX_MTP=<path-to-main-GGUF> LMX_MTP_N=1 LMX_TOPK_COMPACT=1 LMX_KBLK_SOA=1` (the Turbo drafter is skipped automatically when `LMX_MTP` is set).
+For the 256K working profile set `CTX=262144 LMX_IDX_CTX=262144 LMX_MARGIN_MB=160 LMX_KVC_BLOCKS=16384 LMX_PREFILL_SWAPS=0.5`; for native MTP also set `LMX_MTP_API=1 LMX_MTP=<path-to-main-GGUF> LMX_MTP_N=2 LMX_TOPK_COMPACT=1 LMX_KBLK_SOA=1` (the Turbo drafter is skipped automatically when `LMX_MTP` is set). For the experimental zero-stall CPU-expert overlap add `LMX_NOZS=0 LMX_ZS_BAR=1 LMX_LATE_SHARE=0.2` (off by default).
 
 Verify the endpoint with a standard OpenAI-compatible request (streaming, non-streaming, tool calls, `/v1/models`, `/stats`, and idle-load control are built in):
 
@@ -164,17 +180,18 @@ Point coding agents such as **OpenCode** directly at the local endpoint:
 
 - **Qwen4-35B-A3B (`qwen4exp`)** — 40 blocks (30 Gated DeltaNet + 10 QSA full-attention layers), native `blk.40` MTP head support.
 - **Host-RAM KV cache** — Q8 KV pages live in system memory; GPU gathers the small working set with dedicated Vulkan compute shaders, allowing **512K context on 6 GB VRAM**.
-- **Expert cache in VRAM** — per-layer hot-expert slots sized to available VRAM, with usage-based residency, hysteresis, and parallel CPU execution for cold experts.
-- **Native MTP speculative decoding** — `LMX_MTP_API=1` uses the model's built-in multi-token-prediction head, including sampled decoding for `temperature > 0` with residual rejection sampling.
+- **Expert cache in VRAM** — per-layer hot-expert slots sized to available VRAM, with usage-based residency, hysteresis (`LMX_DECAY`, default 0.995), optional nested slot classes (`LMX_NESTED`), and parallel CPU execution for cold experts.
+- **Zero-stall CPU experts (experimental)** — `LMX_NOZS=0 LMX_ZS_BAR=1 LMX_LATE_SHARE=0.2` overlaps cold-expert execution with GPU layers through a BAR mailbox plus sysmem hidden-state buffer, with ZS VRAM reserved before slot planning (+24–35% warm decode; deterministic, KL 1.8e-5–1.9e-4 vs the synchronous path).
+- **Native MTP speculative decoding** — `LMX_MTP_API=1` uses the model's built-in multi-token-prediction head (`LMX_MTP_N=2` measured best), with a greedy argmax-verify fast path, batched `eh_proj`, and sampled decoding for `temperature > 0` via residual rejection sampling.
 - **Long-context indexer optimizations** — `LMX_KBLK_SOA=1` transposes indexer K-blocks to SoA (~9× faster score on 500K-scale microbench); `LMX_TOPK_COMPACT=1` uses exact top-k compaction with overflow fallback.
-- **Engine tuning** — paged KV cache, `kvc_copy` kernels, batched prefill, fused MoE paths, and env-gated knobs for every experiment (old behavior remains byte-identical with flags off).
+- **Engine tuning** — paged KV cache with monotonic per-layer LRU steps, `kvc_copy` kernels, batched prefill, fused `attn_comb` and MoE paths, bit-exact SIMD CPU expert combine, and env-gated knobs for every experiment (old behavior remains byte-identical with flags off).
 - **OpenAI-compatible headless API** — streaming/non-streaming chat completions, tool calls, `/v1/models`, `/stats`, and an idle-load control; no Electron/GUI dependency.
 - **Rust + Vulkan only** — no CUDA, no ROCm, no Python runtime.
 
 </details>
 
 <details>
-  <summary><strong>Configuration (21 environment variables)</strong></summary>
+  <summary><strong>Configuration (29 environment variables)</strong></summary>
 
   <br />
 
@@ -188,19 +205,27 @@ All environment variables keep the `LMX_` prefix for compatibility with existing
 | `CTX` | `524288` | Context window |
 | `LMX_MODELS` | `~/.local/share/tierfall/models` | Model root directory |
 | `LMX_KV_HOST` | `1` in `run-api.sh` | Keep long-context KV in host RAM |
-| `LMX_MARGIN_MB` | `200` | VRAM safety margin (tuned `120` on RTX 2060 for more expert slots) |
-| `LMX_KVC_BLOCKS` | `32768` | KV page table capacity (tuned `16384` with the 120 MB margin) |
+| `LMX_MARGIN_MB` | `200` | VRAM safety margin (`160` tuned for the 256K profile with the ZS reserve; `120` only with headroom for external GPU apps) |
+| `LMX_KVC_BLOCKS` | `32768` | KV page table capacity (tuned `16384` for the 256K profile) |
 | `LMX_IDX_CTX` | `524288` | Indexer/scratch token cap (set `262144` with `CTX` for the 256K profile; frees ~185 MB VRAM) |
 | `LMX_STREAM` | `0` | `0` = cold experts on CPU; >0 streams experts over PCIe (slow) |
 | `LMX_MTP_API` | off | `1` = use the model's native MTP head for speculation (needs `LMX_MTP`) |
 | `LMX_MTP` | unset | Path to the main GGUF that contains `blk.40.*` MTP tensors |
-| `LMX_MTP_N` | `2` | MTP draft depth; `1` measured best on long context |
+| `LMX_MTP_N` | `2` | MTP draft depth; `2` measured best (2.3–2.7 tokens/verify), `1` remains available |
 | `LMX_TOPK_COMPACT` | off | `1` = exact compact top-k on GPU |
 | `LMX_KBLK_SOA` | off | `1` = SoA K-block layout for the QSA indexer |
 | `LMX_DRAFTER` | auto | Turbo drafter directory (`turbo-universal`, `turbo-dari`, `turbo`) |
 | `LMX_DVOCAB` | target vocab | Drafter head rows (`248320` for full-vocab Qwen4) |
 | `LMX_PREFILL_SWAPS` | `4` | Expert-cache swaps per prefill token (`0.5` tuned for the 256K profile) |
 | `LMX_NOTURBO` | unset | `1` = do not load the Turbo drafter |
+| `LMX_NOZS` | `1` in `run-api.sh` | `1` = synchronous cold-expert path; `0` enables zero-stall CPU experts (use with `LMX_ZS_BAR=1`) |
+| `LMX_ZS_BAR` | off | `1` = place zero-stall mailboxes in BAR (host-visible device-local memory) |
+| `LMX_LATE_SHARE` | `0.2` | Share of miss experts deferred to the ZS late queue while the GPU keeps running |
+| `LMX_LAG` | `3` | Layer lag for late-expert handoff |
+| `LMX_DECAY` | `0.995` | Per-token decay of expert residency counts (clamped 0.9–1.0) |
+| `LMX_NESTED` | off | `1` = nested slot classes packed by physical bytes |
+| `LMX_VERIFY_ARGMAX` | on | `0` = restore full-logits greedy verify (default reads only per-row argmax from the GPU) |
+| `LMX_MTP_STATS` | off | `1` = per-phase native-MTP timing stats |
 | `LMX_LCNU` | off | Experimental LCNU expert residency priority; not recommended yet |
 | `LMX_LCNU_SCALE` | `64.0` | LCNU probability scale (when `LMX_LCNU=1`) |
 
