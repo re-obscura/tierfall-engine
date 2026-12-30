@@ -29,14 +29,14 @@
     <rect x="330" y="106" width="16" height="36" fill="#3CA887" fill-opacity="0.14" stroke="#3CA887" stroke-width="0.9"><animate attributeName="x" values="330;506;330" dur="1.8s" repeatCount="indefinite"/></rect>
 
     <g class="mono" font-size="9.5" letter-spacing="1.4">
-      <text x="68" y="66" fill="#F1F5F4">LMX_KBLK_SOA=1</text>
-      <text x="518" y="66" text-anchor="end" fill="#3CA887">~9&#215; FASTER</text>
+      <text x="68" y="66" fill="#F1F5F4">LMX_KBLK_SOA=1 &#183; IDX_DP4A=1</text>
+      <text x="518" y="66" text-anchor="end" fill="#3CA887">~9&#215; + INT8</text>
       <text x="291" y="142" text-anchor="middle" fill="#3CA887" font-size="7.5">TRANSPOSE</text>
       <polyline points="313,150 320,154 313,158" fill="none" stroke="#3CA887" stroke-width="1"/>
       <text x="154" y="226" text-anchor="middle" fill="#D99B26" font-size="8.5">AOS &#183; INTERLEAVED</text>
       <text x="154" y="242" text-anchor="middle" fill="#5F6E68" font-size="7.8">STRIDED READS / CACHE MISS</text>
       <text x="422" y="226" text-anchor="middle" fill="#3CA887" font-size="8.5">SOA &#183; CONTIGUOUS</text>
-      <text x="422" y="242" text-anchor="middle" fill="#5F6E68" font-size="7.8">1 COALESCED SWEEP</text>
+      <text x="422" y="242" text-anchor="middle" fill="#5F6E68" font-size="7.8">1 COALESCED DP4A SWEEP</text>
       <text x="294" y="294" text-anchor="middle" fill="#5F6E68" font-size="8.2">GREEN = K0 &#183; WHITE = K1 &#183; AMBER = K2</text>
     </g>
 
