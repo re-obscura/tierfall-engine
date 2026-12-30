@@ -23,7 +23,7 @@ mod tests;
 #[allow(unused_imports)]
 pub use cache::{warm_report_at, warm_report_begin, warm_report_end};
 #[allow(unused_imports)]
-pub use config::{expert_grid, expert_pipe, expert_pipe_for, expert_pipe_n, gpu_kind, moe_cb8, moe_cbk};
+pub use config::{dp4a_pipe, expert_grid, expert_pipe, expert_pipe_for, expert_pipe_n, gpu_kind, moe_cb8, moe_cbk};
 use config::*;
 use cache::*;
 #[cfg(test)]

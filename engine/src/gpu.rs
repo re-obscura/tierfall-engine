@@ -55,6 +55,7 @@ pub struct Gpu {
     sync_all: bool,
     pub coherent_amd: bool,
     pub dot8: bool,
+    pub moe_dp4a: bool,
     prof: Option<Prof>,
     pub mm_part: u64,
     pub mvi_q: u64,
@@ -243,7 +244,7 @@ impl Gpu {
         let share = vec![qfam];
         let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 128 }];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }.map_err(|e| e.to_string())?;
-        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), forms: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, vram_used: 0, chunk: ARENA_CHUNK, held: None, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, mm8_q: 0, mm8_d: 0, mm8_q2: 0, mm8_d2: 0, mm8_cap: 0, mm8_s: 0, mm8_s_cap: 0, mm8_s_valid: false, mvi_cache: None, mm8_cache: None, tag: None, porter, relay, share, _vkc: vkc };
+        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), forms: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, vram_used: 0, chunk: ARENA_CHUNK, held: None, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, moe_dp4a: false, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, mm8_q: 0, mm8_d: 0, mm8_q2: 0, mm8_d2: 0, mm8_cap: 0, mm8_s: 0, mm8_s_cap: 0, mm8_s_valid: false, mvi_cache: None, mm8_cache: None, tag: None, porter, relay, share, _vkc: vkc };
         g.staging = Some(g.alloc_raw(STAGING, Mem::Upload)?);
         g.mm_part = g.buffer(MM_PART)?.0;
         if std::env::var("LMX_PROF").is_ok() && fams[qfam as usize].timestamp_valid_bits > 0 {
@@ -387,6 +388,9 @@ impl Gpu {
         }
         if g.dot8 && g.add_pipeline("moe_q8", MOE_Q8).is_err() {
             g.dot8 = false;
+        }
+        if g.dot8 {
+            g.moe_dp4a = MOE_DP4A.iter().all(|&(n, spv)| g.add_pipeline(n, spv).is_ok());
         }
         if g.dot8 && !nomvi() {
             for (n, spv) in MVI_PIPES {

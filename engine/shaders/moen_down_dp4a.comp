@@ -1,0 +1,206 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_integer_dot_product : require
+
+layout(local_size_x = 256) in;
+
+#include "tile.glsl"
+#include "iq3s_dp4a.glsl"
+
+#ifndef MAXPC
+#define MAXPC 8u
+#define MAXPC_PP 8
+#else
+#ifndef MAXPC_PP
+#define MAXPC_PP 4
+#endif
+#endif
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    U32 tab;
+    V4 hh;
+    F32 o;
+    F32 pw;
+    uint cols;
+    uint rows;
+    U32 grid;
+    uint kind;
+    F32 eb;
+    uint oai;
+    uint lne;
+} p;
+
+const uint DSTRIDE = 20u;
+shared uint xq[MAXPC * 8u * DSTRIDE];
+shared float xd[MAXPC * 16u];
+shared float red[16u * MAXPC * 16u];
+
+#define DTOK_DP4A(N, ACC) \
+    if (pc > uint(N)) { \
+        int x0 = int(xq[(uint(N) * 8u + 2u * l) * DSTRIDE + sj]); \
+        int x1 = int(xq[(uint(N) * 8u + 2u * l + 1u) * DSTRIDE + sj]); \
+        ACC += dotPacked4x8EXT(sq0, x0) + dotPacked4x8EXT(sq1, x1); \
+    }
+
+#define DSCALE_DP4A(N, ACC, OUT) \
+    if (pc > uint(N)) { \
+        OUT = (float(ACC) * xd[uint(N) * 16u + sj]) * db; \
+    }
+
+#define DRED(N, ACC) red[(lr * MAXPC + uint(N)) * 16u + j] = ACC;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lr = tid >> 4;
+    uint j = tid & 15u;
+    uint r = gl_WorkGroupID.x * 16u + lr;
+    uint tb = gl_WorkGroupID.y * 8u;
+    U32 dw = U32(uvec2(p.tab.v[tb + 4u], p.tab.v[tb + 5u]));
+    uint ps = p.tab.v[tb + 6u];
+    uint pc = min(p.tab.v[tb + 7u] & 0xFFFFu, MAXPC);
+    if (pc == 0u) return;
+
+    for (uint ci = tid; ci < 512u; ci += 256u) cb8[ci] = p.grid.v[G3S + ci];
+
+    uint ex = p.tab.v[tb + 7u] >> 16;
+    uint bb = (p.lne + ex) * (2u * p.cols + p.rows) + 2u * p.cols;
+    uint vc = p.cols >> 2;
+    uint nsub = p.cols >> 5;
+    uint nq_w = pc * nsub * 8u;
+    for (uint base = 0u; base < nq_w; base += 256u) {
+        uint i = base + tid;
+        bool act = i < nq_w;
+        uint t = act ? i / (nsub * 8u) : 0u;
+        uint rem = act ? i - t * (nsub * 8u) : 0u;
+        uint jj = rem >> 3;
+        uint w = rem & 7u;
+        vec4 a = act ? p.hh.v[(ps + t) * vc + rem] : vec4(0.0);
+        float am = max(max(abs(a.x), abs(a.y)), max(abs(a.z), abs(a.w)));
+        am = max(am, subgroupShuffleXor(am, 4u));
+        am = max(am, subgroupShuffleXor(am, 2u));
+        am = max(am, subgroupShuffleXor(am, 1u));
+        float dd = am / 127.0;
+        float inv = dd > 0.0 ? 1.0 / dd : 0.0;
+        if (act) {
+            ivec4 q = clamp(ivec4(round(a * inv)), ivec4(-127), ivec4(127));
+            xq[(t * 8u + w) * DSTRIDE + jj] = (uint(q.x) & 255u) | ((uint(q.y) & 255u) << 8u)
+                                            | ((uint(q.z) & 255u) << 16u) | ((uint(q.w) & 255u) << 24u);
+            if (w == 0u) xd[t * 16u + jj] = dd;
+        }
+    }
+    barrier();
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0;
+#if MAXPC_PP > 3
+    float a3 = 0.0;
+#endif
+#if MAXPC_PP > 4
+    float a4 = 0.0;
+#endif
+#if MAXPC_PP > 5
+    float a5 = 0.0;
+#endif
+#if MAXPC_PP > 6
+    float a6 = 0.0;
+#endif
+#if MAXPC_PP > 7
+    float a7 = 0.0;
+#endif
+
+    bool live = j < nsub;
+    if (live && r < p.rows) {
+        uint sj = j;
+        float db;
+        uint h, q01, q23, sw;
+        iq3s_load_sub(dw, p.cols, r, j, db, h, q01, q23, sw);
+        int i0 = 0, i1 = 0, i2 = 0;
+#if MAXPC_PP > 3
+        int i3 = 0;
+#endif
+#if MAXPC_PP > 4
+        int i4 = 0;
+#endif
+#if MAXPC_PP > 5
+        int i5 = 0;
+#endif
+#if MAXPC_PP > 6
+        int i6 = 0;
+#endif
+#if MAXPC_PP > 7
+        int i7 = 0;
+#endif
+        [[unroll]] for (uint l = 0u; l < 4u; l++) {
+            int sq0, sq1;
+            iq3s_part_q(l, h, q01, q23, sw, sq0, sq1);
+            DTOK_DP4A(0, i0)
+            DTOK_DP4A(1, i1)
+            DTOK_DP4A(2, i2)
+#if MAXPC_PP > 3
+            DTOK_DP4A(3, i3)
+#endif
+#if MAXPC_PP > 4
+            DTOK_DP4A(4, i4)
+#endif
+#if MAXPC_PP > 5
+            DTOK_DP4A(5, i5)
+#endif
+#if MAXPC_PP > 6
+            DTOK_DP4A(6, i6)
+#endif
+#if MAXPC_PP > 7
+            DTOK_DP4A(7, i7)
+#endif
+        }
+        DSCALE_DP4A(0, i0, a0)
+        DSCALE_DP4A(1, i1, a1)
+        DSCALE_DP4A(2, i2, a2)
+#if MAXPC_PP > 3
+        DSCALE_DP4A(3, i3, a3)
+#endif
+#if MAXPC_PP > 4
+        DSCALE_DP4A(4, i4, a4)
+#endif
+#if MAXPC_PP > 5
+        DSCALE_DP4A(5, i5, a5)
+#endif
+#if MAXPC_PP > 6
+        DSCALE_DP4A(6, i6, a6)
+#endif
+#if MAXPC_PP > 7
+        DSCALE_DP4A(7, i7, a7)
+#endif
+    }
+
+    DRED(0, a0)
+    DRED(1, a1)
+    DRED(2, a2)
+#if MAXPC_PP > 3
+    DRED(3, a3)
+#endif
+#if MAXPC_PP > 4
+    DRED(4, a4)
+#endif
+#if MAXPC_PP > 5
+    DRED(5, a5)
+#endif
+#if MAXPC_PP > 6
+    DRED(6, a6)
+#endif
+#if MAXPC_PP > 7
+    DRED(7, a7)
+#endif
+    barrier();
+    if (j < pc && r < p.rows) {
+        uint t = j;
+        float s = 0.0;
+        for (uint i = 0u; i < 16u; i++) s += red[(lr * MAXPC + t) * 16u + i];
+        uint pi = ps + t;
+        p.o.v[pi * p.rows + r] = p.pw.v[pi] * (s + (p.oai == 1u ? p.eb.v[bb + r] : 0.0));
+    }
+}

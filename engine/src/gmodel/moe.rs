@@ -153,14 +153,30 @@ impl GpuModel {
         let ts = 8 + 8 * dm.nu;
         let tab = self.zs.as_ref().unwrap().tab;
         if let Some(o) = both {
+            let dp4a_on = self.g.moe_dp4a && crate::config::moe_dp4a();
+            let use_dp4a_gu = dp4a_on && kg == 8 && n <= 8 && dm.h % 256 == 0 && dm.h <= 16384;
+            let use_dp4a_dn = dp4a_on && kd == 8 && n <= 8 && dm.ff % 256 == 0 && dm.ff <= 512;
             let p = Push::new().addr(tab.a).addr(o.a).u32(n as u32).u32(dm.nu as u32).u32(ts as u32);
             self.g.dispatch("share1", &p, 1);
+            if use_dp4a_gu {
+                let (mq, md, ms) = (self.s("mq"), self.s("md"), self.s("ms"));
+                let total = n * dm.h / 32;
+                let pq = Push::new().addr(m.a).addr(mq.a).addr(md.a).addr(ms.a).u32(dm.h as u32).u32(total as u32).u32(dm.h as u32);
+                self.g.dispatch("q8rows", &pq, groups(total, 32));
+            }
             self.g.barrier();
-            let p = Push::new().addr(o.a).addr(m.a).addr(o.at(512)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(grid).u32(kg).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-            self.g.dispatch2(expert_pipe_n("moen_gu", kg, n), &p, groups(dm.ff, 8), (n * dm.nu) as u32);
+            if use_dp4a_gu {
+                let (mq, md) = (self.s("mq"), self.s("md"));
+                let p = Push::new().addr(o.a).addr(mq.a).addr(md.a).addr(o.at(512)).addr(bh.a).addr(grid).addr(self.ebias).u32(dm.h as u32).u32(dm.ff as u32).u32(self.act_mode()).u32((l * dm.ne) as u32);
+                self.g.dispatch2(dp4a_pipe("moen_gu", kg, n), &p, groups(dm.ff, 8), (n * dm.nu) as u32);
+            } else {
+                let p = Push::new().addr(o.a).addr(m.a).addr(o.at(512)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(grid).u32(kg).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
+                self.g.dispatch2(expert_pipe_n("moen_gu", kg, n), &p, groups(dm.ff, 8), (n * dm.nu) as u32);
+            }
             self.g.barrier();
             let p = Push::new().addr(o.a).addr(bh.a).addr(yx.a).addr(o.at(576)).u32(dm.ff as u32).u32(dm.h as u32).addr(grid).u32(kd).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-            self.g.dispatch2(expert_pipe_n("moen_down", kd, n), &p, groups(dm.h, 16), (n * dm.nu) as u32);
+            let dn_pipe = if use_dp4a_dn { dp4a_pipe("moen_down", kd, n) } else { expert_pipe_n("moen_down", kd, n) };
+            self.g.dispatch2(dn_pipe, &p, groups(dm.h, 16), (n * dm.nu) as u32);
         }
         let alone = if both.is_some() { 0 } else { n };
         for t in 0..alone {
@@ -353,13 +369,22 @@ impl GpuModel {
         }
         let (m, meta, bh, yexp) = (self.s("m"), self.s("meta"), self.s("bh"), self.s("yexp"));
         if items > 0 {
+            let int8 = self.g.dot8 && crate::config::dot8() && n > 8 && kg == 3 && kd == 3 && dm.h % 256 == 0 && dm.ff % 256 == 0 && self.act_mode() != 1;
+            let dp4a_on = !int8 && self.g.moe_dp4a && crate::config::moe_dp4a();
+            let use_dp4a_gu = dp4a_on && kg == 8 && n <= 8 && dm.h % 256 == 0 && dm.h <= 16384;
+            let use_dp4a_dn = dp4a_on && kd == 8 && n <= 8 && dm.ff % 256 == 0 && dm.ff <= 512;
             self.g.update_u32(meta.b, 0, &self.moe_tab);
             self.g.update_u32(meta.b, (ho.pairs * 4) as u64, &self.moe_pairs);
             let pw_bytes: &[u8] = unsafe { std::slice::from_raw_parts(self.moe_pw.as_ptr() as *const u8, self.moe_pw.len() * 4) };
             self.g.update_bytes(meta.b, (ho.pw * 4) as u64, pw_bytes);
             self.g.update_u32(meta.b, (ho.tp * 4) as u64, &self.moe_tp);
+            if use_dp4a_gu {
+                let (mq, md, ms) = (self.s("mq"), self.s("md"), self.s("ms"));
+                let total = n * dm.h / 32;
+                let pq = Push::new().addr(m.a).addr(mq.a).addr(md.a).addr(ms.a).u32(dm.h as u32).u32(total as u32).u32(dm.h as u32);
+                self.g.dispatch("q8rows", &pq, groups(total, 32));
+            }
             self.g.barrier();
-            let int8 = self.g.dot8 && crate::config::dot8() && n > 8 && kg == 3 && kd == 3 && dm.h % 256 == 0 && dm.ff % 256 == 0 && self.act_mode() != 1;
             if int8 {
                 let (mq, md, ms, hq, hd, hs) = (self.s("mq"), self.s("md"), self.s("ms"), self.s("hq"), self.s("hd"), self.s("hs"));
                 let total = n * dm.h / 32;
@@ -380,15 +405,23 @@ impl GpuModel {
                 }
             }
             if !int8 {
-                let p = Push::new().addr(meta.a).addr(m.a).addr(meta.at(ho.pairs)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(self.grid).u32(kg).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-                if n <= 8 {
-                    self.g.dispatch2(expert_pipe_n("moen_gu", kg, n), &p, groups(dm.ff, 8), items as u32);
+                if use_dp4a_gu {
+                    let (mq, md) = (self.s("mq"), self.s("md"));
+                    let p = Push::new().addr(meta.a).addr(mq.a).addr(md.a).addr(meta.at(ho.pairs)).addr(bh.a).addr(self.grid).addr(self.ebias).u32(dm.h as u32).u32(dm.ff as u32).u32(self.act_mode()).u32((l * dm.ne) as u32);
+                    self.g.dispatch2(dp4a_pipe("moen_gu", kg, n), &p, groups(dm.ff, 8), items as u32);
                 } else {
-                    self.g.dispatch2(expert_pipe("moe_gu", kg), &p, groups(dm.ff, 64), items as u32);
+                    let p = Push::new().addr(meta.a).addr(m.a).addr(meta.at(ho.pairs)).addr(bh.a).u32(dm.h as u32).u32(dm.ff as u32).addr(self.grid).u32(kg).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
+                    if n <= 8 {
+                        self.g.dispatch2(expert_pipe_n("moen_gu", kg, n), &p, groups(dm.ff, 8), items as u32);
+                    } else {
+                        self.g.dispatch2(expert_pipe("moe_gu", kg), &p, groups(dm.ff, 64), items as u32);
+                    }
                 }
                 self.g.barrier();
                 let p = Push::new().addr(meta.a).addr(bh.a).addr(yexp.a).addr(meta.at(ho.pw)).u32(dm.ff as u32).u32(dm.h as u32).addr(self.grid).u32(kd).addr(self.ebias).u32(self.act_mode()).u32((l * dm.ne) as u32);
-                if n <= 8 {
+                if use_dp4a_dn {
+                    self.g.dispatch2(dp4a_pipe("moen_down", kd, n), &p, groups(dm.h, 16), items as u32);
+                } else if n <= 8 {
                     self.g.dispatch2(expert_pipe_n("moen_down", kd, n), &p, groups(dm.h, 16), items as u32);
                 } else {
                     self.g.dispatch2(expert_pipe("moe_down", kd), &p, groups(dm.h, 64), items as u32);

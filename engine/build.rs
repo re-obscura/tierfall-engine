@@ -56,6 +56,7 @@ fn main() {
     let mut iq1 = String::new();
     let mut spec = String::new();
     let mut kqv = String::new();
+    let mut moe_dp4a = String::new();
     let mut jobs: Vec<Job> = Vec::new();
 
     let mut entries: Vec<PathBuf> = std::fs::read_dir(&shaders)
@@ -70,7 +71,8 @@ fn main() {
         println!("cargo:rerun-if-changed={}", active_src.display());
 
         // kqv_q5k and kqv_iq4xs are only used in parameterized LPR/NTOK variants below.
-        if stem == "kqv_q5k" || stem == "kqv_iq4xs" {
+        // moen_*_dp4a require GL_EXT_integer_dot_product and are loaded conditionally inside `if g.dot8`.
+        if stem == "kqv_q5k" || stem == "kqv_iq4xs" || stem == "moen_gu_dp4a" || stem == "moen_down_dp4a" {
             continue;
         }
 
@@ -124,6 +126,14 @@ fn main() {
     }
 
     push_job("idx_prep_dp".to_string(), shaders.join("idx_prep.comp"), vec!["IDX_DP4A=1".to_string()], None);
+
+    for base in ["moen_gu_dp4a", "moen_down_dp4a"] {
+        let src = shaders.join(format!("{base}.comp"));
+        push_job(base.to_string(), src.clone(), Vec::new(), Some(&mut moe_dp4a));
+        push_job(format!("{base}_m3"), src.clone(), vec!["MAXPC=3u".to_string(), "MAXPC_PP=3".to_string()], Some(&mut moe_dp4a));
+        push_job(format!("{base}_m4"), src.clone(), vec!["MAXPC=4u".to_string()], Some(&mut moe_dp4a));
+        push_job(format!("{base}_m5"), src, vec!["MAXPC=5u".to_string(), "MAXPC_PP=5".to_string()], Some(&mut moe_dp4a));
+    }
 
     for (base, kinds) in [("moen_gu", &SPEC_GU[..]), ("moe_gu", &SPEC_GU[..]), ("moen_down", &SPEC_DOWN[..]), ("moe_down", &SPEC_DOWN[..])] {
         let own = shaders.join("apple").join(format!("{base}.comp"));
@@ -194,6 +204,7 @@ fn main() {
     });
 
     list.push_str(&format!("pub const KQV: &[(&str, &[u8])] = &[{kqv}];\n"));
+    list.push_str(&format!("pub const MOE_DP4A: &[(&str, &[u8])] = &[{moe_dp4a}];\n"));
     list.push_str(&format!("pub const IQ1: &[(&str, &[u8])] = &[{iq1}];\n"));
     list.push_str(&format!("pub const SPEC: &[(&str, &[u8])] = &[{spec}];\n"));
     std::fs::write(out.join("shaders.rs"), list).unwrap();

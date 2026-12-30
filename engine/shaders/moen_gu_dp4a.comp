@@ -1,0 +1,306 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+
+layout(local_size_x = 512) in;
+
+#include "tile.glsl"
+#include "iq3s_dp4a.glsl"
+
+#ifndef MAXPC
+#define MAXPC 8u
+#define MAXPC_PP 8
+#else
+#ifndef MAXPC_PP
+#define MAXPC_PP 4
+#endif
+#endif
+
+layout(push_constant) uniform P {
+    U32 tab;
+    U32 xq;
+    F32 xd;
+    U32 pairs;
+    F32 hh;
+    U32 grid;
+    F32 eb;
+    uint cols;
+    uint rows;
+    uint oai;
+    uint lne;
+} p;
+
+const uint XSTRIDE = 68u;
+shared uint xq[MAXPC * 8u * XSTRIDE];
+shared float xd[MAXPC * 64u];
+shared float red[8u * MAXPC * 2u * 4u];
+
+#define DP4A_TOK_SHARED(N, IG, IU) \
+    if (pc > uint(N)) { \
+        int x0 = int(xq[(uint(N) * 8u + 2u * l) * XSTRIDE + sj]); \
+        int x1 = int(xq[(uint(N) * 8u + 2u * l + 1u) * XSTRIDE + sj]); \
+        IG += dotPacked4x8EXT(sqg0, x0) + dotPacked4x8EXT(sqg1, x1); \
+        IU += dotPacked4x8EXT(squ0, x0) + dotPacked4x8EXT(squ1, x1); \
+    }
+
+#define DP4A_TOK_GLOBAL(N, IG, IU) \
+    if (pc > uint(N)) { \
+        uint tok = p.pairs.v[ps + uint(N)]; \
+        uint qb = tok * qw + jj * 8u + 2u * l; \
+        int x0 = int(p.xq.v[qb]); \
+        int x1 = int(p.xq.v[qb + 1u]); \
+        IG += dotPacked4x8EXT(sqg0, x0) + dotPacked4x8EXT(sqg1, x1); \
+        IU += dotPacked4x8EXT(squ0, x0) + dotPacked4x8EXT(squ1, x1); \
+    }
+
+#define DP4A_SCALE_SHARED(N, IG, IU, AG, AU) \
+    if (pc > uint(N)) { \
+        float s = xd[uint(N) * 64u + sj]; \
+        AG = (float(IG) * s) * db_g; \
+        AU = (float(IU) * s) * db_u; \
+    }
+
+#define DP4A_SCALE_GLOBAL(N, IG, IU, AG, AU) \
+    if (pc > uint(N)) { \
+        float s = p.xd.v[p.pairs.v[ps + uint(N)] * nsub + jj]; \
+        AG += (float(IG) * s) * db_g; \
+        AU += (float(IU) * s) * db_u; \
+    }
+
+#define TOK_RED(N, AG, AU) \
+    if (pc > uint(N)) { \
+        float rg = subgroupAdd(AG); \
+        float ru = subgroupAdd(AU); \
+        if (gl_SubgroupInvocationID == 0u) { \
+            red[((group * MAXPC + uint(N)) * 2u + 0u) * 4u + sub] = rg; \
+            red[((group * MAXPC + uint(N)) * 2u + 1u) * 4u + sub] = ru; \
+        } \
+    }
+
+void main() {
+    uint tb = gl_WorkGroupID.y * 8u;
+    U32 gw = U32(uvec2(p.tab.v[tb], p.tab.v[tb + 1u]));
+    U32 uw = U32(uvec2(p.tab.v[tb + 2u], p.tab.v[tb + 3u]));
+    uint ps = p.tab.v[tb + 6u];
+    uint pc = min(p.tab.v[tb + 7u] & 0xFFFFu, MAXPC);
+    if (pc == 0u) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    cb8[tid] = p.grid.v[G3S + tid];
+
+    uint ex = p.tab.v[tb + 7u] >> 16;
+    uint bb = (p.lne + ex) * (2u * p.rows + p.cols);
+    uint group = tid >> 6;
+    uint lane = tid & 63u;
+    uint r = gl_WorkGroupID.x * 8u + group;
+    uint spg = gl_SubgroupSize >= 64u ? 1u : (64u / gl_SubgroupSize);
+    uint sub = gl_SubgroupID % spg;
+    uint nsub = p.cols >> 5;
+    uint qw = p.cols >> 2;
+
+    float ag0 = 0.0, ag1 = 0.0, ag2 = 0.0;
+    float au0 = 0.0, au1 = 0.0, au2 = 0.0;
+#if MAXPC_PP > 3
+    float ag3 = 0.0, au3 = 0.0;
+#endif
+#if MAXPC_PP > 4
+    float ag4 = 0.0, au4 = 0.0;
+#endif
+#if MAXPC_PP > 5
+    float ag5 = 0.0, au5 = 0.0;
+#endif
+#if MAXPC_PP > 6
+    float ag6 = 0.0, au6 = 0.0;
+#endif
+#if MAXPC_PP > 7
+    float ag7 = 0.0, au7 = 0.0;
+#endif
+
+    if (p.cols <= 2048u) {
+        uint pic = nsub * 8u;
+        uint nq_w = pc * pic;
+        for (uint i = tid; i < nq_w; i += 512u) {
+            uint t = i / pic;
+            uint rem = i - t * pic;
+            uint j = rem >> 3;
+            uint w = rem & 7u;
+            uint tok = p.pairs.v[ps + t];
+            xq[(t * 8u + w) * XSTRIDE + j] = p.xq.v[tok * qw + rem];
+            if (w == 0u) xd[t * 64u + j] = p.xd.v[tok * nsub + j];
+        }
+        barrier();
+
+        bool live = lane < nsub;
+        if (r < p.rows && live) {
+            uint sj = lane;
+            float db_g, db_u;
+            uint h_g, q01_g, q23_g, sw_g;
+            uint h_u, q01_u, q23_u, sw_u;
+            iq3s_load_sub(gw, p.cols, r, lane, db_g, h_g, q01_g, q23_g, sw_g);
+            iq3s_load_sub(uw, p.cols, r, lane, db_u, h_u, q01_u, q23_u, sw_u);
+            int ig0 = 0, ig1 = 0, ig2 = 0;
+            int iu0 = 0, iu1 = 0, iu2 = 0;
+#if MAXPC_PP > 3
+            int ig3 = 0, iu3 = 0;
+#endif
+#if MAXPC_PP > 4
+            int ig4 = 0, iu4 = 0;
+#endif
+#if MAXPC_PP > 5
+            int ig5 = 0, iu5 = 0;
+#endif
+#if MAXPC_PP > 6
+            int ig6 = 0, iu6 = 0;
+#endif
+#if MAXPC_PP > 7
+            int ig7 = 0, iu7 = 0;
+#endif
+            [[unroll]] for (uint l = 0u; l < 4u; l++) {
+                int sqg0, sqg1, squ0, squ1;
+                iq3s_part_q(l, h_g, q01_g, q23_g, sw_g, sqg0, sqg1);
+                iq3s_part_q(l, h_u, q01_u, q23_u, sw_u, squ0, squ1);
+                DP4A_TOK_SHARED(0, ig0, iu0)
+                DP4A_TOK_SHARED(1, ig1, iu1)
+                DP4A_TOK_SHARED(2, ig2, iu2)
+#if MAXPC_PP > 3
+                DP4A_TOK_SHARED(3, ig3, iu3)
+#endif
+#if MAXPC_PP > 4
+                DP4A_TOK_SHARED(4, ig4, iu4)
+#endif
+#if MAXPC_PP > 5
+                DP4A_TOK_SHARED(5, ig5, iu5)
+#endif
+#if MAXPC_PP > 6
+                DP4A_TOK_SHARED(6, ig6, iu6)
+#endif
+#if MAXPC_PP > 7
+                DP4A_TOK_SHARED(7, ig7, iu7)
+#endif
+            }
+            DP4A_SCALE_SHARED(0, ig0, iu0, ag0, au0)
+            DP4A_SCALE_SHARED(1, ig1, iu1, ag1, au1)
+            DP4A_SCALE_SHARED(2, ig2, iu2, ag2, au2)
+#if MAXPC_PP > 3
+            DP4A_SCALE_SHARED(3, ig3, iu3, ag3, au3)
+#endif
+#if MAXPC_PP > 4
+            DP4A_SCALE_SHARED(4, ig4, iu4, ag4, au4)
+#endif
+#if MAXPC_PP > 5
+            DP4A_SCALE_SHARED(5, ig5, iu5, ag5, au5)
+#endif
+#if MAXPC_PP > 6
+            DP4A_SCALE_SHARED(6, ig6, iu6, ag6, au6)
+#endif
+#if MAXPC_PP > 7
+            DP4A_SCALE_SHARED(7, ig7, iu7, ag7, au7)
+#endif
+        }
+    } else {
+        barrier();
+        if (r < p.rows) {
+            for (uint jj = lane; jj < nsub; jj += 64u) {
+                float db_g, db_u;
+                uint h_g, q01_g, q23_g, sw_g;
+                uint h_u, q01_u, q23_u, sw_u;
+                iq3s_load_sub(gw, p.cols, r, jj, db_g, h_g, q01_g, q23_g, sw_g);
+                iq3s_load_sub(uw, p.cols, r, jj, db_u, h_u, q01_u, q23_u, sw_u);
+                int ig0 = 0, ig1 = 0, ig2 = 0;
+                int iu0 = 0, iu1 = 0, iu2 = 0;
+#if MAXPC_PP > 3
+                int ig3 = 0, iu3 = 0;
+#endif
+#if MAXPC_PP > 4
+                int ig4 = 0, iu4 = 0;
+#endif
+#if MAXPC_PP > 5
+                int ig5 = 0, iu5 = 0;
+#endif
+#if MAXPC_PP > 6
+                int ig6 = 0, iu6 = 0;
+#endif
+#if MAXPC_PP > 7
+                int ig7 = 0, iu7 = 0;
+#endif
+                [[unroll]] for (uint l = 0u; l < 4u; l++) {
+                    int sqg0, sqg1, squ0, squ1;
+                    iq3s_part_q(l, h_g, q01_g, q23_g, sw_g, sqg0, sqg1);
+                    iq3s_part_q(l, h_u, q01_u, q23_u, sw_u, squ0, squ1);
+                    DP4A_TOK_GLOBAL(0, ig0, iu0)
+                    DP4A_TOK_GLOBAL(1, ig1, iu1)
+                    DP4A_TOK_GLOBAL(2, ig2, iu2)
+#if MAXPC_PP > 3
+                    DP4A_TOK_GLOBAL(3, ig3, iu3)
+#endif
+#if MAXPC_PP > 4
+                    DP4A_TOK_GLOBAL(4, ig4, iu4)
+#endif
+#if MAXPC_PP > 5
+                    DP4A_TOK_GLOBAL(5, ig5, iu5)
+#endif
+#if MAXPC_PP > 6
+                    DP4A_TOK_GLOBAL(6, ig6, iu6)
+#endif
+#if MAXPC_PP > 7
+                    DP4A_TOK_GLOBAL(7, ig7, iu7)
+#endif
+                }
+                DP4A_SCALE_GLOBAL(0, ig0, iu0, ag0, au0)
+                DP4A_SCALE_GLOBAL(1, ig1, iu1, ag1, au1)
+                DP4A_SCALE_GLOBAL(2, ig2, iu2, ag2, au2)
+#if MAXPC_PP > 3
+                DP4A_SCALE_GLOBAL(3, ig3, iu3, ag3, au3)
+#endif
+#if MAXPC_PP > 4
+                DP4A_SCALE_GLOBAL(4, ig4, iu4, ag4, au4)
+#endif
+#if MAXPC_PP > 5
+                DP4A_SCALE_GLOBAL(5, ig5, iu5, ag5, au5)
+#endif
+#if MAXPC_PP > 6
+                DP4A_SCALE_GLOBAL(6, ig6, iu6, ag6, au6)
+#endif
+#if MAXPC_PP > 7
+                DP4A_SCALE_GLOBAL(7, ig7, iu7, ag7, au7)
+#endif
+            }
+        }
+    }
+
+    TOK_RED(0, ag0, au0)
+    TOK_RED(1, ag1, au1)
+    TOK_RED(2, ag2, au2)
+#if MAXPC_PP > 3
+    TOK_RED(3, ag3, au3)
+#endif
+#if MAXPC_PP > 4
+    TOK_RED(4, ag4, au4)
+#endif
+#if MAXPC_PP > 5
+    TOK_RED(5, ag5, au5)
+#endif
+#if MAXPC_PP > 6
+    TOK_RED(6, ag6, au6)
+#endif
+#if MAXPC_PP > 7
+    TOK_RED(7, ag7, au7)
+#endif
+    barrier();
+    if (lane == 0u && r < p.rows) {
+        for (uint tl = 0u; tl < pc; tl++) {
+            float g = 0.0;
+            float u = 0.0;
+            for (uint s = 0u; s < spg; s++) {
+                g += red[((group * MAXPC + tl) * 2u + 0u) * 4u + s];
+                u += red[((group * MAXPC + tl) * 2u + 1u) * 4u + s];
+            }
+            p.hh.v[(ps + tl) * p.rows + r] = p.oai == 1u ? oai_act(g + p.eb.v[bb + r], u + p.eb.v[bb + p.rows + r]) : p.oai == 2u ? gelu_t(g) * u : g / (1.0 + exp(-g)) * u;
+        }
+    }
+}

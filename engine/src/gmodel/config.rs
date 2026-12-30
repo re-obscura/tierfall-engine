@@ -344,6 +344,21 @@ pub(super) fn cbk_pipe(name: &'static str, kind: u32, n: usize, m4: bool, m5: bo
         .unwrap_or("")
 }
 
+pub fn dp4a_pipe(name: &'static str, kind: u32, n: usize) -> &'static str {
+    if kind != 8u32 || n > 8 {
+        return "";
+    }
+    match (name, m4_on() && n <= 4, m5_on() && n == 5) {
+        ("moen_gu", true, _) => "moen_gu_dp4a_m4",
+        ("moen_gu", false, true) => "moen_gu_dp4a_m5",
+        ("moen_gu", false, false) => "moen_gu_dp4a",
+        ("moen_down", true, _) => "moen_down_dp4a_m4",
+        ("moen_down", false, true) => "moen_down_dp4a_m5",
+        ("moen_down", false, false) => "moen_down_dp4a",
+        _ => "",
+    }
+}
+
 pub fn expert_pipe_n(name: &'static str, kind: u32, n: usize) -> &'static str {
     if moe_cb8() && expec_on() {
         let cb8 = cb8_pipe(name, kind, n, m4_on(), m5_on());
