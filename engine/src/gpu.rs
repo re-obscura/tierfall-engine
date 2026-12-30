@@ -1159,7 +1159,17 @@ pub struct GpuWeight {
     pub cols: usize,
 }
 
+pub fn kq_native() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LMX_KQ_NATIVE").map(|v| v == "1").unwrap_or(false))
+}
+
 pub fn upload_weight(g: &mut Gpu, ty: u32, rows: usize, cols: usize, row_bytes: usize, data: &[u8]) -> Result<GpuWeight, String> {
+    if kq_native() && matches!(ty, 13 | 23) && cols % 256 == 0 && data.len() >= rows * row_bytes {
+        let (a, b, o) = g.arena_alloc(data.len() as u64)?;
+        g.upload(b, o, data)?;
+        return Ok(GpuWeight { kind: if ty == 13 { "mv_q5k" } else { "mv_iq4xs" }, qs: a, sc: 0, rows, cols });
+    }
     match ty {
         8 => {
             let nb = cols / 32;
