@@ -18,13 +18,12 @@ layout(push_constant) uniform P {
     uint q_stride;
 } p;
 
-shared float q[512];
-
 #ifdef KBLK_Q8
-float kblk_q8_val(uint kb, uint qw, uint d) {
-    uint w = p.kblk.v[kb + (d >> 2u)];
-    return float(int(w << (24u - 8u * (d & 3u))) >> 24) * uintBitsToFloat(p.kblk.v[kb + qw + (d >> 5u)]);
-}
+shared vec4 q4[128];
+#define Q8_K4(w, sc) (vec4(float(int((w) << 24u) >> 24), float(int((w) << 16u) >> 16), float(int((w) << 8u) >> 8), float(int(w) >> 24)) * (sc))
+#define Q8_ACC(qv, d, kk) { d += qv.x * kk.x + qv.y * kk.y; d += qv.z * kk.z + qv.w * kk.w; }
+#else
+shared float q[512];
 #endif
 
 void main() {
@@ -32,31 +31,71 @@ void main() {
     uint pos = p.pos0 + tk;
     uint cb = pos >> 2;
     uint b0 = gl_WorkGroupID.x * 256u;
+#ifdef KBLK_Q8
+    if (cb <= p.nsel || b0 * 2u >= cb) return;
+#else
     if (cb <= p.nsel || b0 >= cb) return;
+#endif
     uint lid = gl_LocalInvocationID.x;
     uint nq = p.heads * p.hd;
+#ifdef KBLK_Q8
+    uint nq4 = nq >> 2u;
+    for (uint i = lid; i < nq4; i += 256u) {
+        uint ib = tk * p.q_stride + 4u * i;
+        q4[i] = vec4(p.iq.v[ib], p.iq.v[ib + 1u], p.iq.v[ib + 2u], p.iq.v[ib + 3u]);
+    }
+#else
     for (uint i = lid; i < nq; i += 256u) q[i] = p.iq.v[tk * p.q_stride + i];
+#endif
     barrier();
+#ifdef KBLK_Q8
+    uint qw = p.hd / 4u;
+    uint nsc = p.hd / 32u;
+    uint nw = qw + nsc;
+    uint bb0 = b0 * 2u + lid;
+    uint bb1 = bb0 + 256u;
+    uint kb0 = bb0 * nw;
+    uint kb1 = bb1 * nw;
+    float s0 = 0.0;
+    float s1 = 0.0;
+    for (uint h = 0u; h < p.heads; h++) {
+        uint qo = h * p.hd;
+        float d0 = 0.0;
+        float d1 = 0.0;
+        for (uint si = 0u; si < nsc; si++) {
+            float sc0 = uintBitsToFloat(p.kblk.v[kb0 + qw + si]);
+            float sc1 = uintBitsToFloat(p.kblk.v[kb1 + qw + si]);
+            for (uint j8 = 0u; j8 < 8u; j8++) {
+                uint jw = si * 8u + j8;
+                vec4 qv = q4[(qo >> 2u) + jw];
+                uint w0 = p.kblk.v[kb0 + jw];
+                uint w1 = p.kblk.v[kb1 + jw];
+                vec4 k0 = Q8_K4(w0, sc0);
+                vec4 k1 = Q8_K4(w1, sc1);
+                Q8_ACC(qv, d0, k0);
+                Q8_ACC(qv, d1, k1);
+            }
+        }
+        s0 += max(d0, 0.0);
+        s1 += max(d1, 0.0);
+    }
+    float inv = inversesqrt(float(p.hd));
+    if (bb0 < cb) p.sc.v[tk * p.stride + bb0] = s0 * inv;
+    if (bb1 < cb) p.sc.v[tk * p.stride + bb1] = s1 * inv;
+#else
     uint b = b0 + lid;
     if (b >= cb) return;
     uint hw = p.hd / 2u;
-#ifdef KBLK_Q8
-    uint qw = p.hd / 4u;
-    uint kb = b * (qw + p.hd / 32u);
-#endif
     float s = 0.0;
     for (uint h = 0u; h < p.heads; h++) {
         float dot = 0.0;
         uint qo = h * p.hd;
         for (uint i = 0u; i < hw; i++) {
-#ifdef KBLK_Q8
-            vec2 k = vec2(kblk_q8_val(kb, qw, 2u * i), kblk_q8_val(kb, qw, 2u * i + 1u));
-#else
             vec2 k = unpackHalf2x16(p.kblk.v[b * hw + i]);
-#endif
             dot += q[qo + 2u * i] * k.x + q[qo + 2u * i + 1u] * k.y;
         }
         s += max(dot, 0.0);
     }
     p.sc.v[tk * p.stride + b] = s * inversesqrt(float(p.hd));
+#endif
 }
