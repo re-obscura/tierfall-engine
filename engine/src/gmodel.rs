@@ -236,6 +236,13 @@ pub struct GpuModel {
     kvc_pin: u32,
     layer_class: Vec<usize>,
     counts: Vec<f32>,
+    // LCNU residency state: empty when LMX_LCNU is off.
+    lcnu: bool,
+    lcnu_scale: f32,
+    lcnu_ema: Vec<f32>,
+    lcnu_freq: Vec<f32>,
+    lcnu_visits: Vec<f32>,
+    lcnu_once: Vec<bool>,
     warm_stop: Arc<std::sync::atomic::AtomicBool>,
     cold: u32,
     exp_sizes: Vec<[usize; 3]>,
@@ -482,6 +489,29 @@ pub fn moe_cbk() -> bool {
     *CBK.get_or_init(|| cbk_parse(std::env::var("LMX_MOE_CBK").ok().as_deref()))
 }
 
+static LCNU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// LMX_LCNU: default off (0/false/off/unset = old counts/MiB residency).
+fn lcnu_parse(v: Option<&str>) -> bool {
+    matches!(v.unwrap_or_default().trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
+}
+
+fn lcnu_on() -> bool {
+    *LCNU.get_or_init(|| lcnu_parse(std::env::var("LMX_LCNU").ok().as_deref()))
+}
+
+fn lcnu_scale_parse(v: Option<&str>) -> f32 {
+    v.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(64.0)
+}
+
+static LCNU_SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+
+fn lcnu_scale() -> f32 {
+    *LCNU_SCALE.get_or_init(|| lcnu_scale_parse(std::env::var("LMX_LCNU_SCALE").ok().as_deref()))
+}
+
 const CBK_PIPES: &[(u32, &str, &str, &str, &str)] = &[
     (4, "moen_gu", "moen_gu_k4_cb", "moen_gu_k4_cb_m4", "moen_gu_k4_cb_m5"),
     (5, "moen_gu", "moen_gu_k5_cb", "moen_gu_k5_cb_m4", "moen_gu_k5_cb_m5"),
@@ -630,17 +660,79 @@ fn expert_slot_bytes(exp_sizes: &[[usize; 3]], layer: usize) -> u64 {
         .max(1)
 }
 
+/// LCNU probability estimate for one (layer, expert): EMA of "routed on this
+/// layer visit" blended with smoothed visit frequency and prior nu/ne
+/// (α=0.3, β=0.5, prior weight 4).
+fn lcnu_prob(ema: f32, freq: f32, visits: f32, prior: f32) -> f32 {
+    0.5 * ema + 0.5 * (freq + 4.0 * prior) / (visits + 4.0)
+}
+
+/// One layer visit observation from the distinct routed experts (once per
+/// expert per visit, not per token). Updates every expert's EMA and frequency.
+fn lcnu_observe<I: IntoIterator<Item = usize>>(
+    ema: &mut [f32],
+    freq: &mut [f32],
+    visits: &mut [f32],
+    once: &mut [bool],
+    l: usize,
+    ne: usize,
+    routed: I,
+) {
+    if ema.is_empty() || l >= visits.len() || once.len() < ne {
+        return;
+    }
+    visits[l] += 1.0;
+    for b in once.iter_mut() {
+        *b = false;
+    }
+    for e in routed {
+        if e < ne {
+            once[e] = true;
+        }
+    }
+    let base = l * ne;
+    for e in 0..ne {
+        let k = base + e;
+        let hit = once[e];
+        ema[k] = 0.7 * ema[k] + if hit { 0.3 } else { 0.0 };
+        if hit {
+            freq[k] += 1.0;
+        }
+    }
+}
+
+/// Seed LCNU state from saved usage counts so warm-start ranks match prior heat.
+fn lcnu_seed(v: &[f32], ema: &mut [f32], freq: &mut [f32], visits: &mut [f32], nl: usize, ne: usize) {
+    if v.len() < nl * ne || ema.len() < nl * ne || freq.len() < nl * ne || visits.len() < nl {
+        return;
+    }
+    for l in 0..nl {
+        let sum: f32 = v[l * ne..(l + 1) * ne].iter().sum();
+        visits[l] = sum.max(1.0);
+        for e in 0..ne {
+            let k = l * ne + e;
+            freq[k] = v[k];
+            ema[k] = if sum > 0.0 { (v[k] / sum).clamp(0.0, 1.0) } else { 0.0 };
+        }
+    }
+}
+
 /// Expected hits per MiB of VRAM: a popular expert in a large slot must not
 /// crowd out a cheaper expert with a higher hit density (GSQ-RCO mixed sizes).
-fn expert_density(counts: &[f32], exp_sizes: &[[usize; 3]], ne: usize, key: usize) -> f32 {
+fn expert_density_w<W: Fn(usize) -> f32>(w: &W, exp_sizes: &[[usize; 3]], ne: usize, key: usize) -> f32 {
     let mib = expert_slot_bytes(exp_sizes, key / ne) as f32 / ((1u64 << 20) as f32);
-    counts[key] / mib
+    w(key) / mib
+}
+
+#[cfg(test)]
+fn expert_density(counts: &[f32], exp_sizes: &[[usize; 3]], ne: usize, key: usize) -> f32 {
+    expert_density_w(&|k| counts[k], exp_sizes, ne, key)
 }
 
 /// Candidates for `warm_step` ordered by hits/MiB; picks respect slot class,
 /// `ahead` keeps the prefetch order for the remaining dense candidates.
-fn warm_picks(
-    counts: &[f32],
+fn warm_picks_w<W: Fn(usize) -> f32>(
+    w: &W,
     exp_sizes: &[[usize; 3]],
     ne: usize,
     dense: &[bool],
@@ -649,10 +741,10 @@ fn warm_picks(
     max: usize,
     mut free: Vec<Vec<usize>>,
 ) -> (Vec<(usize, usize)>, Vec<usize>) {
-    let mut cand: Vec<usize> = (0..counts.len()).filter(|k| !slot_of.contains_key(k) && !dense[k / ne]).collect();
+    let mut cand: Vec<usize> = (0..dense.len() * ne).filter(|k| !slot_of.contains_key(k) && !dense[k / ne]).collect();
     cand.sort_by(|a, b| {
-        expert_density(counts, exp_sizes, ne, *b)
-            .total_cmp(&expert_density(counts, exp_sizes, ne, *a))
+        expert_density_w(w, exp_sizes, ne, *b)
+            .total_cmp(&expert_density_w(w, exp_sizes, ne, *a))
             .then((a % ne).cmp(&(b % ne)))
             .then(a.cmp(b))
     });
@@ -673,10 +765,24 @@ fn warm_picks(
     (picks, ahead)
 }
 
-/// Resident expert slot with the lowest hits/MiB among slots accepted by `eligible`.
-fn density_victim<F: Fn(usize, usize) -> bool>(
-    owner: &[Option<usize>],
+#[cfg(test)]
+fn warm_picks(
     counts: &[f32],
+    exp_sizes: &[[usize; 3]],
+    ne: usize,
+    dense: &[bool],
+    layer_class: &[usize],
+    slot_of: &HashMap<usize, usize>,
+    max: usize,
+    free: Vec<Vec<usize>>,
+) -> (Vec<(usize, usize)>, Vec<usize>) {
+    warm_picks_w(&|k| counts[k], exp_sizes, ne, dense, layer_class, slot_of, max, free)
+}
+
+/// Resident expert slot with the lowest hits/MiB among slots accepted by `eligible`.
+fn density_victim_w<W: Fn(usize) -> f32, F: Fn(usize, usize) -> bool>(
+    owner: &[Option<usize>],
+    w: &W,
     exp_sizes: &[[usize; 3]],
     ne: usize,
     eligible: F,
@@ -688,14 +794,25 @@ fn density_victim<F: Fn(usize, usize) -> bool>(
             Some(k) if *k != KV_OWN => eligible(*s, *k),
             _ => false,
         })
-        .map(|(s, o)| (s, expert_density(counts, exp_sizes, ne, o.unwrap())))
+        .map(|(s, o)| (s, expert_density_w(w, exp_sizes, ne, o.unwrap())))
         .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
+}
+
+fn density_victim<F: Fn(usize, usize) -> bool>(
+    owner: &[Option<usize>],
+    counts: &[f32],
+    exp_sizes: &[[usize; 3]],
+    ne: usize,
+    eligible: F,
+) -> Option<(usize, f32)> {
+    density_victim_w(owner, &|k| counts[k], exp_sizes, ne, eligible)
 }
 
 impl GpuModel {
     pub fn load(cpu: Arc<Model>, gpu_index: usize, max_t: usize, vram_budget: u64, draft: bool) -> Result<GpuModel, String> {
         let df_ck = df_ck_from_env();
         let dnb = dnb_from_env();
+        let lcnu = lcnu_on();
         if cpu.cfg.gemma && std::env::var("LMX_GEMMA_GPU").is_err() {
             return Err("Gemma 4 runs on the CPU until its GPU path is fixed".into());
         }
@@ -1342,6 +1459,12 @@ impl GpuModel {
             kvc_step: 0,
             kvc_pin: 0,
             counts: vec![0.0; c.n_layer * c.n_expert],
+            lcnu,
+            lcnu_scale: lcnu_scale(),
+            lcnu_ema: if lcnu { vec![0.0; c.n_layer * c.n_expert] } else { Vec::new() },
+            lcnu_freq: if lcnu { vec![0.0; c.n_layer * c.n_expert] } else { Vec::new() },
+            lcnu_visits: if lcnu { vec![0.0; c.n_layer] } else { Vec::new() },
+            lcnu_once: if lcnu { vec![false; c.n_expert] } else { Vec::new() },
             warm_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cold: 0,
             exp_sizes,
@@ -3293,6 +3416,7 @@ impl GpuModel {
             self.n_pick += all as u64;
             picked.sort_unstable();
             picked.dedup();
+            self.lcnu_visit(l, picked.iter().copied());
             self.n_uniq += picked.len() as u64;
             if n > 1 && all > 0 {
                 self.uq += 0.02 * (picked.len() as f32 / all as f32 - self.uq);
@@ -3463,10 +3587,46 @@ impl GpuModel {
         Ok(n)
     }
 
+    /// Residency priority key: raw counts when off, LCNU probability * scale when on.
+    fn weight(&self, key: usize) -> f32 {
+        if self.lcnu {
+            let ne = self.dm.ne;
+            let prior = self.dm.nu as f32 / ne as f32;
+            lcnu_prob(self.lcnu_ema[key], self.lcnu_freq[key], self.lcnu_visits[key / ne], prior) * self.lcnu_scale
+        } else {
+            self.counts[key]
+        }
+    }
+
+    fn weights(&self) -> Vec<f32> {
+        if self.lcnu {
+            let ne = self.dm.ne;
+            let prior = self.dm.nu as f32 / ne as f32;
+            (0..self.counts.len())
+                .map(|k| lcnu_prob(self.lcnu_ema[k], self.lcnu_freq[k], self.lcnu_visits[k / ne], prior) * self.lcnu_scale)
+                .collect()
+        } else {
+            self.counts.clone()
+        }
+    }
+
+    fn lcnu_visit<I: IntoIterator<Item = usize>>(&mut self, l: usize, routed: I) {
+        if !self.lcnu {
+            return;
+        }
+        let ne = self.dm.ne;
+        let GpuModel { lcnu_ema, lcnu_freq, lcnu_visits, lcnu_once, .. } = self;
+        lcnu_observe(lcnu_ema, lcnu_freq, lcnu_visits, lcnu_once, l, ne, routed);
+    }
+
     pub fn set_usage(&mut self, v: &[f32]) {
         if v.len() == self.counts.len() {
             self.counts.copy_from_slice(v);
             self.life.copy_from_slice(v);
+            if self.lcnu {
+                let (nl, ne) = (self.lcnu_visits.len(), self.dm.ne);
+                lcnu_seed(v, &mut self.lcnu_ema, &mut self.lcnu_freq, &mut self.lcnu_visits, nl, ne);
+            }
         }
     }
 
@@ -3485,7 +3645,7 @@ impl GpuModel {
             return Ok(0);
         }
         let ne = self.dm.ne;
-        let (picks, ahead) = warm_picks(&self.counts, &self.exp_sizes, ne, &self.dense, &self.layer_class, &self.slot_of, max, free);
+        let (picks, ahead) = warm_picks_w(&|k| self.weight(k), &self.exp_sizes, ne, &self.dense, &self.layer_class, &self.slot_of, max, free);
         let cpu = Arc::clone(&self.cpu);
         let bytes: Vec<&[u8]> = picks.iter().map(|p| p.0).chain(ahead.iter().copied()).flat_map(|k| cpu.expert_bytes(k / ne, k % ne)).collect();
         crate::os::prefetch(&bytes);
@@ -3594,6 +3754,7 @@ impl GpuModel {
         for c in self.counts.iter_mut() {
             *c *= decay;
         }
+        // LCNU (ema, freq, visits) is cumulative; recency comes from the EMA on each layer visit.
         if self.writing {
             let slow = 0.9995f32.powi(n_tok as i32);
             for c in self.life.iter_mut() {
@@ -3614,9 +3775,11 @@ impl GpuModel {
 
     fn trade(&mut self, sure: usize, most: usize, times: f32, plus: f32, extra: f32) -> Result<usize, String> {
         let ne = self.dm.ne;
-        let mut cand: Vec<(f32, usize)> = self.counts.iter().enumerate()
-            .filter(|(k, c)| **c > 0.5 && !self.slot_of.contains_key(k))
-            .map(|(k, _)| (expert_density(&self.counts, &self.exp_sizes, ne, k), k))
+        let weights = self.weights();
+        let w = |k| weights[k];
+        let mut cand: Vec<(f32, usize)> = (0..self.counts.len())
+            .filter(|k| w(*k) > 0.5 && !self.slot_of.contains_key(k))
+            .map(|k| (expert_density_w(&w, &self.exp_sizes, ne, k), k))
             .collect();
         cand.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         cand.truncate(most);
@@ -3629,11 +3792,11 @@ impl GpuModel {
             let slot = match (0..self.owner.len()).find(|&s| room && self.owner[s].is_none() && self.slot_class[s] == kc) {
                 Some(s) => s,
                 None => {
-                    let Some((vs, vc)) = density_victim(&self.owner, &self.counts, &self.exp_sizes, ne, |s, _| self.slot_class[s] == kc) else {
+                    let Some((vs, vc)) = density_victim_w(&self.owner, &w, &self.exp_sizes, ne, |s, _| self.slot_class[s] == kc) else {
                         continue;
                     };
                     // Victim and candidate share class kc, so multiplying by mib
-                    // keeps the hysteresis margin in counts units.
+                    // keeps the hysteresis margin in weight units (counts when off).
                     if vc * times + (if i < sure { plus } else { extra }) / mib >= cnt {
                         continue;
                     }
@@ -3689,6 +3852,14 @@ impl GpuModel {
                     self.counts[l * dm.ne + e] += 1.0;
                 }
             }
+        }
+        // One LCNU observation per layer visit from distinct routed experts (by_e also covers route_all).
+        if self.lcnu {
+            let by_e = &self.moe_by_e;
+            let ne = dm.ne;
+            let GpuModel { lcnu_ema, lcnu_freq, lcnu_visits, lcnu_once, .. } = self;
+            lcnu_observe(lcnu_ema, lcnu_freq, lcnu_visits, lcnu_once, l, ne,
+                by_e.iter().enumerate().filter(|(_, v)| !v.is_empty()).map(|(e, _)| e));
         }
         self.moe_tab.clear();
         self.moe_pairs.clear();
@@ -3911,6 +4082,7 @@ impl GpuModel {
                 }
             }
         }
+        self.lcnu_visit(l, idx.iter().copied());
         self.hits += self.moe_hit_list.len() as u64;
         self.misses += self.moe_miss_idx.len() as u64;
         if self.cold > 0 && !self.moe_miss_idx.is_empty() {
@@ -5011,6 +5183,126 @@ mod expert_cache_tests {
         let cnt = expert_density(&counts, &sz, NE, 4 * NE + 1);
         let (times, plus) = (1.5, 0.5);
         assert_eq!(vc * times + plus / mib >= cnt, counts[4 * NE] * times + plus >= counts[4 * NE + 1]);
+    }
+
+    #[test]
+    fn lcnu_env_parsing_defaults_off() {
+        assert!(!lcnu_parse(None));
+        for v in ["", "0", "false", "OFF", " no "] {
+            assert!(!lcnu_parse(Some(v)), "expected off for {v:?}");
+        }
+        for v in ["1", "true", "on", " TRUE ", "On"] {
+            assert!(lcnu_parse(Some(v)), "expected on for {v:?}");
+        }
+        assert_eq!(lcnu_scale_parse(None), 64.0);
+        assert_eq!(lcnu_scale_parse(Some(" 128 ")), 128.0);
+        for v in ["", "0", "-1", "nan", "inf", "junk"] {
+            assert_eq!(lcnu_scale_parse(Some(v)), 64.0, "expected default scale for {v:?}");
+        }
+    }
+
+    #[test]
+    fn lcnu_observation_counts_distinct_experts_once_per_visit() {
+        let mut ema = vec![0.0; NL * NE];
+        let mut freq = vec![0.0; NL * NE];
+        let mut visits = vec![0.0; NL];
+        let mut once = vec![false; NE];
+        // Duplicate routed ids within one layer visit (e.g. wide verify rows) count once.
+        for _ in 0..10 {
+            lcnu_observe(&mut ema, &mut freq, &mut visits, &mut once, 0, NE, [0, 0, 0, 0]);
+        }
+        assert_eq!(visits[0], 10.0);
+        assert_eq!(freq[0], 10.0);
+        assert!((ema[0] - (1.0 - 0.7f32.powi(10))).abs() < 1e-4);
+        assert_eq!(freq[1], 0.0);
+        assert_eq!(ema[1], 0.0);
+        assert_eq!(visits[1], 0.0);
+        // Unrouted experts decay by (1 - alpha) on every visit.
+        for _ in 0..10 {
+            lcnu_observe(&mut ema, &mut freq, &mut visits, &mut once, 0, NE, [1]);
+        }
+        assert!((ema[0] - 0.7f32.powi(10) * (1.0 - 0.7f32.powi(10))).abs() < 1e-4);
+        assert!(ema[1] > ema[0]);
+        assert_eq!(freq[1], 10.0);
+        assert_eq!(visits[0], 20.0);
+    }
+
+    #[test]
+    fn lcnu_prob_favors_frequent_recent_expert_over_rare_cold() {
+        let mut ema = vec![0.0; NL * NE];
+        let mut freq = vec![0.0; NL * NE];
+        let mut visits = vec![0.0; NL];
+        let mut once = vec![false; NE];
+        let prior = 1.0 / NE as f32;
+        let scale = lcnu_scale_parse(None);
+        for i in 0..40 {
+            if i >= 30 {
+                lcnu_observe(&mut ema, &mut freq, &mut visits, &mut once, 2, NE, [0, 3]);
+            } else {
+                lcnu_observe(&mut ema, &mut freq, &mut visits, &mut once, 2, NE, [1, 0]);
+            }
+        }
+        let hot = lcnu_prob(ema[2 * NE], freq[2 * NE], visits[2], prior);
+        let cold = lcnu_prob(ema[2 * NE + 2], freq[2 * NE + 2], visits[2], prior);
+        assert!(hot > cold);
+        assert!(hot * scale > 0.5);
+        // An expert that was hot long ago but is now cold has lower EMA than the recent one.
+        assert!(ema[2 * NE] > ema[2 * NE + 2]);
+        assert!(freq[2 * NE] > freq[2 * NE + 2]);
+    }
+
+    #[test]
+    fn lcnu_victim_warm_picks_and_hysteresis_use_probability_per_mib() {
+        let sz = sizes();
+        let (_, lc) = layout(&sz);
+        let prior = 1.0 / NE as f32;
+        let scale = lcnu_scale_parse(None);
+        let (mut ema, mut freq, mut visits, mut once) = (vec![0.0; NL * NE], vec![0.0; NL * NE], vec![0.0; NL], vec![false; NE]);
+        for _ in 0..30 {
+            lcnu_observe(&mut ema, &mut freq, &mut visits, &mut once, 0, NE, [1, 2]);
+            lcnu_observe(&mut ema, &mut freq, &mut visits, &mut once, 4, NE, [1]);
+        }
+        let w = |k| lcnu_prob(ema[k], freq[k], visits[k / NE], prior) * scale;
+        // Resident heavy slots: cold 4*NE vs hot 4*NE+1, plus a light hot slot.
+        let owner = vec![Some(1), Some(4 * NE), Some(4 * NE + 1)];
+        let victim = density_victim_w(&owner, &w, &sz, NE, |s, _| s > 0);
+        assert_eq!(victim.map(|(s, _)| s), Some(1));
+        let heavy_mib = expert_slot_bytes(&sz, 4) as f32 / ((1u64 << 20) as f32);
+        let vc = expert_density_w(&w, &sz, NE, 4 * NE);
+        let cnt = expert_density_w(&w, &sz, NE, 4 * NE + 1);
+        assert!(vc < cnt);
+        // Hysteresis in weight units: times=1.5, plus=0.5 (same class ⇒ same MiB).
+        assert_eq!(vc * 1.5 + 0.5 / heavy_mib >= cnt, w(4 * NE) * 1.5 + 0.5 >= w(4 * NE + 1));
+        // Warm picks put the high-p/MiB expert first, respecting slot class.
+        let dense = vec![false; NL];
+        let slot_of = HashMap::new();
+        let free = vec![vec![0], vec![4]];
+        let (picks, ahead) = warm_picks_w(&w, &sz, NE, &dense, &lc, &slot_of, 1, free);
+        assert_eq!(picks, vec![(1, 0)]);
+        assert!(!ahead.is_empty());
+        let (_, order) = warm_picks_w(&w, &sz, NE, &dense, &lc, &slot_of, NL * NE, vec![Vec::new(), Vec::new()]);
+        let hot_pos = order.iter().position(|&k| k == 4 * NE + 1).unwrap();
+        let cold_pos = order.iter().position(|&k| k == 4 * NE).unwrap();
+        assert!(hot_pos < cold_pos, "hot heavy expert must precede cold heavy expert");
+    }
+
+    #[test]
+    fn lcnu_set_usage_seeds_ema_freq_and_visits() {
+        let mut v = vec![0.0; NL * NE];
+        v[1] = 30.0;
+        v[2] = 10.0;
+        let (mut ema, mut freq, mut visits) = (vec![0.0; NL * NE], vec![0.0; NL * NE], vec![0.0; NL]);
+        lcnu_seed(&v, &mut ema, &mut freq, &mut visits, NL, NE);
+        assert_eq!(visits[0], 40.0);
+        assert_eq!(freq[1], 30.0);
+        assert_eq!(freq[2], 10.0);
+        assert!((ema[1] - 0.75).abs() < 1e-6);
+        assert!((ema[2] - 0.25).abs() < 1e-6);
+        assert_eq!(visits[4], 1.0);
+        let prior = 1.0 / NE as f32;
+        assert!(lcnu_prob(ema[1], freq[1], visits[0], prior) > lcnu_prob(ema[3], freq[3], visits[0], prior));
+        // Zero-usage layer still gets a positive prior-backed probability.
+        assert!(lcnu_prob(ema[4 * NE], freq[4 * NE], visits[4], prior) > 0.0);
     }
 }
 
