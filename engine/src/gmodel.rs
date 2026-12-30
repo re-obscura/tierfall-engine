@@ -385,6 +385,33 @@ fn kvc_blocks_spec(v: Option<&str>) -> usize {
     v.and_then(|s| s.parse::<usize>().ok()).filter(|p| *p >= 1024 && p.is_power_of_two()).unwrap_or(8192)
 }
 
+// kvc_meta.lru holds one u32 timestamp per way. kvc_lookup.comp starts
+// best_lru = 0xFFFFFFFF (PENDING) and evicts only when `lr < best_lru`, so
+// 0xFFFFFFFF means "infinite recency" and a written step must stay below it.
+// Low bits encode the (layer id, sub-chunk index) ordinal: without them, every
+// layer of a forward batch shared one kvc_step, phase 1's `lr < best_lru` saw
+// ties and fell back to lowest-way eviction across the attention layers. High
+// bits hold the batch epoch, preserving recency order across batches.
+const KVC_LRU_ORD_BITS: u32 = 16;
+const KVC_LRU_SUB_BITS: u32 = 6; // 2*NB / ZT = 64 sub-chunks per layer
+const KVC_LRU_EPOCH_MAX: u32 = (u32::MAX >> KVC_LRU_ORD_BITS) - 1; // 0xFFFE
+
+/// Monotonic LRU timestamp for one kvc_lookup call (all three phases).
+/// Earlier layers/sub-chunks in a batch get smaller values, so a way touched
+/// earlier in the pass is evicted before one touched later.
+fn kvc_step_for(kvc_step: u32, lid: u32, sub: u32) -> u32 {
+    let ord = (lid << KVC_LRU_SUB_BITS) | sub;
+    debug_assert!((1..=KVC_LRU_EPOCH_MAX).contains(&kvc_step));
+    debug_assert!(sub < (1 << KVC_LRU_SUB_BITS) && ord <= (u32::MAX >> KVC_LRU_ORD_BITS));
+    (kvc_step << KVC_LRU_ORD_BITS) | ord
+}
+
+/// Advance the per-batch epoch; signals when stored lru must be zeroed before
+/// restarting at epoch 1, so packed timestamps never wrap back below old ones.
+fn kvc_step_next(kvc_step: u32) -> (u32, bool) {
+    if kvc_step >= KVC_LRU_EPOCH_MAX { (1, true) } else { (kvc_step + 1, false) }
+}
+
 static KVC_COPY_CFG: std::sync::OnceLock<(bool, u32, u32)> = std::sync::OnceLock::new();
 
 /// kvc_copy dispatch tuning: LMX_KVC_OLD=1 restores the original 512-WG shader;
@@ -2993,7 +3020,9 @@ impl GpuModel {
                 self.g.barrier();
                 self.kvc_pin = self.kvc_pin.wrapping_add(1).max(1);
                 let pin = self.kvc_pin;
-                let step = self.kvc_step;
+                // Unique, chronologically ordered timestamp for this layer/sub-chunk
+                // within the forward batch, shared by all three lookup phases.
+                let step = kvc_step_for(self.kvc_step, lid, (t0 / ZT) as u32);
                 for phase in 0..3u32 {
                     let ip = Push::new()
                         .addr(sel_a).addr(meta.a).addr(blkver.a).addr(tasks.a).addr(cnt.a).addr(remap.a)
@@ -4130,7 +4159,17 @@ impl GpuModel {
     pub fn forward_batch(&mut self, sess: &mut GSession, toks: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>, String> {
         let t0 = Instant::now();
         if self.kv_cache {
-            self.kvc_step = self.kvc_step.wrapping_add(1);
+            let (step, reset_lru) = kvc_step_next(self.kvc_step);
+            self.kvc_step = step;
+            if reset_lru {
+                // Cannot wrap the packed epoch: small new steps would sort older than
+                // resident timestamps. Zero only the lru array (tag/ver/pin and pin
+                // dedup untouched) so all existing ways read as oldest in the new epoch.
+                let meta = self.kvc_meta.expect("kvc meta");
+                let zeros = vec![0u32; self.kvc_p];
+                self.g.update_u32(meta.b, (2 * self.kvc_p) as u64 * 4, &zeros);
+                self.g.barrier();
+            }
         }
         let r = self.forward_inner(sess, toks, want_logits);
         self.t_fwd += t0.elapsed().as_secs_f64();
@@ -5817,6 +5856,32 @@ mod kvc_tests {
                 assert!(b - b0 < ZT);
             }
         }
+    }
+
+    #[test]
+    fn kvc_step_monotonic_within_batch_and_no_wrap() {
+        let nattn = 10u32;
+        let subs = ((2 * NB) / ZT) as u32;
+        // Unique, ordered timestamps across every lookup of one forward batch.
+        let mut prev = 0u32;
+        let mut seen = std::collections::HashSet::new();
+        for lid in 0..nattn {
+            for sub in 0..subs {
+                let s = kvc_step_for(1, lid, sub);
+                assert!(s > prev, "lid={lid} sub={sub}");
+                assert!(seen.insert(s));
+                prev = s;
+            }
+        }
+        // Every lookup of the next batch is newer than every lookup of this one.
+        assert!(kvc_step_for(2, 0, 0) > kvc_step_for(1, nattn - 1, subs - 1));
+        // Max packed step stays below the shader's 0xFFFFFFFF best_lru sentinel.
+        assert_eq!(kvc_step_for(KVC_LRU_EPOCH_MAX, 1023, (1 << KVC_LRU_SUB_BITS) - 1), 0xFFFE_FFFF);
+        // Epoch advance signals an LRU clear instead of wrapping u32.
+        assert_eq!(kvc_step_next(0), (1, false));
+        assert_eq!(kvc_step_next(KVC_LRU_EPOCH_MAX - 1), (KVC_LRU_EPOCH_MAX, false));
+        assert_eq!(kvc_step_next(KVC_LRU_EPOCH_MAX), (1, true));
+        assert!(kvc_step_for(1, 0, 0) > 0);
     }
 
     #[test]

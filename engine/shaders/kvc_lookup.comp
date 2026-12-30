@@ -24,7 +24,7 @@ layout(push_constant) uniform P {
     uint P;      // cache slots (power of two, multiple of 4)
     uint S;      // scratch/overflow slots = ZT * (NSEL + 1)
     uint pin;    // unique id of this lookup call
-    uint step;   // forward-batch timestamp for LRU
+    uint step;   // monotonic LRU timestamp (epoch, layer, sub-chunk)
     uint phase;
 } p;
 
