@@ -301,7 +301,6 @@ macro_rules! iq_dot {
             let p = row.as_ptr();
             for sb in 0..nsb {
                 let $b = p.add(sb * $bsz);
-                _mm_prefetch($b.add(512) as *const i8, _MM_HINT_T0);
                 let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(rd16p($b) as i32))) * $dmul;
                 let mut sumi = [_mm256_setzero_si256(); N];
                 for $ib in 0..8usize {
@@ -360,7 +359,6 @@ macro_rules! iq1_dot {
             let one = _mm_set1_epi16(1);
             for sb in 0..row.len() / 50 {
                 let $b = row.as_ptr().add(sb * 50);
-                _mm_prefetch($b.add(512) as *const i8, _MM_HINT_T0);
                 let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(rd16p($b) as i32)));
                 let qh = _mm_loadu_si128($b.add(34) as *const __m128i);
                 let s = _mm_and_si128(_mm_srli_epi16(qh, 12), seven);
@@ -477,7 +475,6 @@ unsafe fn dot_iq1m_n<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
     let xd: [*const f32; N] = std::array::from_fn(|t| qx[t].d.as_ptr());
     let mut acc = [_mm256_setzero_ps(); N];
     for (sb, b) in row.chunks_exact(56).enumerate() {
-        _mm_prefetch(b.as_ptr().add(512) as *const i8, _MM_HINT_T0);
         let hs = (0..4).fold(0u32, |v, i| v | ((b[49 + 2 * i] >> 4) as u32) << (4 * i));
         let d = 0.125 * _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(hs as i32)));
         let mut sumi = [_mm256_setzero_si256(); N];
@@ -616,7 +613,6 @@ unsafe fn dot_q5k_q8k_n<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
     let mut sarr = [0i16; 8];
     for sb in 0..nsb {
         let b = p.add(sb * 176);
-        _mm_prefetch(b.add(512) as *const i8, _MM_HINT_T0);
         let dd = _mm_cvtph_ps(_mm_cvtsi32_si128(rd32(b) as i32));
         let d = _mm_cvtss_f32(dd);
         let dmin = _mm_cvtss_f32(_mm_shuffle_ps(dd, dd, 1));
@@ -674,7 +670,6 @@ unsafe fn dot_q6k_q8k_n<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
     let p = row.as_ptr();
     for sb in 0..nsb {
         let b = p.add(sb * 210);
-        _mm_prefetch(b.add(512) as *const i8, _MM_HINT_T0);
         let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(rd16p(b.add(208)) as i32)));
         let sc = b.add(192) as *const i8;
         let mut sumi = [_mm256_setzero_si256(); N];
@@ -721,7 +716,6 @@ unsafe fn dot_q4k_q8k_n<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
     let mut sarr = [0i16; 8];
     for sb in 0..nsb {
         let b = p.add(sb * 144);
-        _mm_prefetch(b.add(512) as *const i8, _MM_HINT_T0);
         let dd = _mm_cvtph_ps(_mm_cvtsi32_si128(rd32(b) as i32));
         let d = _mm_cvtss_f32(dd);
         let dmin = _mm_cvtss_f32(_mm_shuffle_ps(dd, dd, 1));
@@ -1191,5 +1185,33 @@ mod tests {
         let tbl = bench_ns(200, || std::hint::black_box(unsafe { signs_sum(&samples, false) }));
         let reg = bench_ns(200, || std::hint::black_box(unsafe { signs_sum(&samples, true) }));
         eprintln!("signs_r: table {tbl:.1} ns / 2048 words, register {reg:.1} ns");
+    }
+
+    /// Decode-shaped benchmark: gate/up rows are 512 elements (2 superblocks),
+    /// down rows 2048 elements (8 superblocks); verify uses 3-5 tokens.
+    #[test]
+    fn bench_decode_shapes() {
+        if !has_avx2() {
+            return;
+        }
+        let xs: Vec<Vec<f32>> = (0..8).map(|t| floats(2048, 700 + t)).collect();
+        let qs: Vec<Q8K> = xs.iter().map(|x| quantize_k(x)).collect();
+        let refs: Vec<&Q8K> = qs.iter().collect();
+        eprintln!("type   gate N=1    N=3    N=5    N=8 (ns/row) | down N=1    N=5");
+        for ty in K_TYPES {
+            let row2 = rows(ty, 2, 31);
+            let row8 = rows(ty, 8, 37);
+            let mut out = [0f32; 8];
+            let gate: Vec<f64> = [1, 3, 5, 8].iter().map(|&n| bench_ns(20000, || {
+                dot_k_multi(ty, &row2, &refs[..n], &mut out[..n]);
+                std::hint::black_box(out[..n].iter().sum::<f32>())
+            })).collect();
+            let down1 = bench_ns(4000, || std::hint::black_box(dot_k(ty, &row8, &qs[0])));
+            let down5 = bench_ns(2000, || {
+                dot_k_multi(ty, &row8, &refs[..5], &mut out[..5]);
+                std::hint::black_box(out[..5].iter().sum::<f32>())
+            });
+            eprintln!("{ty:>4}  {:8.1} {:6.1} {:6.1} {:6.1} | {:8.1} {:7.1}", gate[0], gate[1], gate[2], gate[3], down1, down5);
+        }
     }
 }
