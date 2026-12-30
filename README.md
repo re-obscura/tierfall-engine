@@ -17,7 +17,7 @@
 Tierfall runs **Qwen4-35B-A3B** (`qwen4exp` — 30 Gated DeltaNet + 10 QSA full-attention layers, native `blk.40` MTP head) with a **512K-token context** on a **6–8 GB GPU**. It keeps hot experts and attention metadata in VRAM, executes cold experts on the CPU in parallel, and stores the long-context KV cache in host RAM — exposed through an OpenAI-compatible HTTP API with no CUDA, no ROCm, and no Python runtime.
 
 > [!NOTE]
-> **Status:** experimental research engine, actively tuned for Qwen4-35B-A3B on RTX 2060/3070-class hardware. The primary target is **50 tok/s decode at 200–256K context on RTX 2060 6 GB** — not reached yet (**42.8 tok/s at 252K** with the env-gated zero-stall path; see [Performance](#performance)). 384–512K remains supported as a stretch mode.
+> **Status:** experimental research engine, tuned for Qwen4-35B-A3B on RTX 2060/3070-class hardware. The primary target of **50 tok/s decode at 200–256K context on RTX 2060 6 GB** is **achieved**: **55.2 tok/s warm decode at 252K** (**62.1 tok/s at 36.5K**, **68.9 tok/s at 11.7K**) with `--profile 256k-zs`. 384–512K remains supported via `--profile 512k`.
 
 <br />
 
@@ -97,11 +97,11 @@ Measured on the development box: **Ryzen 7 5700G (8C/16T, AVX2), 30 GiB RAM, RTX
 
 | Context | Warm decode | Cold prefill | Notes |
 |---:|---:|---:|---|
-| 11.7K | 51.6 tok/s | ~226 tok/s | 128-token completion, 2 334 slots, 2.23 tok/verify |
-| 36.5K | 52.2 tok/s | ~285 tok/s | 128-token completion, 2 334 slots, 93.5% hit rate, 2.17 tok/verify |
-| 252K | 42.8 tok/s | 248.5 tok/s | 252 368 prompt tokens, 128-token completion, 2 366 slots, 94.8% hit rate, 2.13 tok/verify |
+| 11.7K | **68.9 tok/s** (rep1: 69.3) | ~265 tok/s | 128-token completion, 2 420 slots, 94.7% hit, 2.27 tok/verify, verify 27.98 ms |
+| 36.5K | **62.1 tok/s** (rep1: 64.4) | ~279 tok/s | 128-token completion, 2 420 slots, 94.9% hit, 2.17 tok/verify, verify 29.86 ms |
+| 252K | **55.2 tok/s** | 215.1 tok/s | 252 368 prompt tokens, 128-token completion, 2 420 slots, 95.4% hit, 2.27 tok/verify, verify 34.09 ms |
 
-At 252 368 prompt tokens the cold prefill takes 1 015.6 s (248.5 tok/s), warm decode is 42.8 tok/s (forward 20.0 ms/token: fence 2.6, GPU wait 12.4, CPU experts 4.8, host/other 2.9), cold decode is 38.2 tok/s. Native-MTP stats on the warm run: 2.13 tokens/verify (68 accepted / 119 drafted), draft 6.24 ms/verify (3.14 ms per draft), verify 42.71 ms/verify, maintain 0.42 ms. The decode bottleneck is now the GPU itself (12.4 ms wait vs 4.8 ms CPU experts). Same-profile history: 38.9 tok/s at 253K on 1 951 slots pre-reboot → 42.8 tok/s on 2 366 slots after freeing the dGPU from the display/streamer (+10%). On the synchronous path (`LMX_NOZS=1`, default in `run-api.sh`) the earlier 1 951-slot profile gave 31.4 tok/s at 220–253K and 44.6 / 34.3 tok/s at 12.7K / 37.5K; the zero-stall path adds +24–35% warm decode there. Run-to-run variance is a few tok/s. Full harness: [`scripts/bench_opencode.py`](scripts/bench_opencode.py).
+At 252 368 prompt tokens (`--profile 256k-zs`, clean un-profiled run, RTX 2060 6 GB with display on AMD iGPU): warm decode reaches **55.2 tok/s** (128 tokens in 2.49 s, TTFT 170.6 ms, forward 14.9 ms/token: fence 2.4, GPU wait 10.8, CPU experts 2.9, host/other 1.2, 0 redone). Native-MTP stats: 2.27 tok/verify (71 accepted / 112 drafted), draft 6.46 ms/verify (2.85 ms/tok), verify 34.09 ms/verify (down from 42.71 ms/verify baseline!), maintain 0.43 ms. Key wins over the 42.8 tok/s baseline (+29.0% at 252K): `HOST_CACHED` `zsm` readback + routing header packing (`wait2` 29.9 → 0.17 ms/ver), `sg` fusion into `route1` + fused `moe_fin_late`, GPU `dmax` for greedy MTP draft, `LMX_ZS_NOGUARD=1` (+51 VRAM slots), `LMX_IDX_DP4A=1`, and custom INT8 DP4A IQ3_S MoE kernels (`moen_gu_dp4a` / `moen_down_dp4a`). Full harness: [`scripts/bench_opencode.py`](scripts/bench_opencode.py).
 
 <p align="center">
   <img src="assets/divider-cloud.svg" width="100%" alt="" />
@@ -122,12 +122,21 @@ LMX_GLSLANG=/usr/bin/glslang cargo build --release
 #    Default variant: sc117-gsq-iq3_s
 #    Example download script: ./scripts/download-model.sh (UD-IQ4_XS; set VARIANT=sc117-ud-iq4_xs)
 
-# 3. Run the headless API (default: port 8789, context 524288)
-cd ..
-LMX_MODELS="$HOME/.local/share/tierfall/models" ./scripts/run-api.sh
+# 3. Run the headless API with a built-in profile (port 8789)
+./scripts/run-api.sh --profile 256k-zs   # 256K zero-stall + DP4A (fastest: 55.2 tok/s @ 252K)
+./scripts/run-api.sh --profile 256k      # 256K synchronous path
+./scripts/run-api.sh --profile 512k      # 512K safe synchronous path
 ```
 
-For the 256K working profile set `CTX=262144 LMX_IDX_CTX=262144 LMX_MARGIN_MB=160 LMX_KVC_BLOCKS=16384 LMX_PREFILL_SWAPS=0.5` (use `LMX_MARGIN_MB=120` when the dGPU is free of display/other GPU apps — 2 366 slots on a clean RTX 2060); for native MTP also set `LMX_MTP_API=1 LMX_MTP=<path-to-main-GGUF> LMX_MTP_N=2 LMX_TOPK_COMPACT=1 LMX_KBLK_SOA=1` (the Turbo drafter is skipped automatically when `LMX_MTP` is set). For the experimental zero-stall CPU-expert overlap add `LMX_NOZS=0 LMX_ZS_BAR=1 LMX_LATE_SHARE=0.2` (plus `LMX_ZS_BATCH=1 LMX_DECAY=0.98` for the best measured profile; off by default).
+**Built-in profiles** (`--profile` / `TIERFALL_PROFILE` / `PROFILE`; explicit `LMX_*` env vars always override preset defaults):
+
+| Profile | Context | Mode | Key defaults |
+|---|---:|---|---|
+| `512k` | 524 288 | sync | `LMX_NOZS=1`, `LMX_MARGIN_MB=200`, `LMX_KVC_BLOCKS=32768` |
+| `256k` | 262 144 | sync + MTP | `LMX_NOZS=1`, `LMX_MARGIN_MB=160`, `LMX_MTP_API=1`, `LMX_MTP_N=2`, `LMX_KBLK_SOA=1`, `LMX_TOPK_COMPACT=1` |
+| `256k-zs` | 262 144 | ZS + MTP + DP4A | `LMX_NOZS=0`, `LMX_ZS_BAR=1`, `LMX_ZS_NOGUARD=1`, `LMX_ZS_BATCH=1`, `LMX_IDX_DP4A=1`, `LMX_MOE_DP4A=1`, `LMX_LATE_SHARE=0.2`, `LMX_DECAY=0.98`, `LMX_MARGIN_MB=120` |
+
+**Safety (Linux OOM protection):** on startup, `api` and `generate` call `os::install_oom_guard()`, setting `/proc/self/oom_score_adj = 1000` and launching a 500 ms `MemAvailable`/`VmRSS+VmSwap` watchdog thread (`LMX_MEM_GUARD=0` disables; `LMX_MEM_GUARD_MIN_AVAIL_MB=2048`, `LMX_MEM_GUARD_MAX_MB=24576`) that cleanly exits the engine process with code `137` before the kernel OOM-killer can target desktop/system processes.
 
 Verify the endpoint with a standard OpenAI-compatible request (streaming, non-streaming, tool calls, `/v1/models`, `/stats`, and idle-load control are built in):
 
@@ -229,6 +238,11 @@ All environment variables keep the `LMX_` prefix for compatibility with existing
 | `LMX_MTP_STATS` | off | `1` = per-phase native-MTP timing stats |
 | `LMX_LCNU` | off | Experimental LCNU expert residency priority; not recommended yet |
 | `LMX_LCNU_SCALE` | `64.0` | LCNU probability scale (when `LMX_LCNU=1`) |
+| `LMX_IDX_DP4A` | off (`1` in `256k-zs`) | `1` = INT8 DP4A (`dotPacked4x8EXT`) QSA indexer scoring |
+| `LMX_MOE_DP4A` | off (`1` in `256k-zs`) | `1` = INT8 DP4A IQ3_S MoE kernels (`moen_gu_dp4a` / `moen_down_dp4a`) |
+| `LMX_ZS_NOGUARD` | off (`1` in `256k-zs`) | `1` = omit ZS VRAM guard snapshots (+51 expert slots; API replays via `again()`) |
+| `LMX_MTP_SLOTS` | `0` | Opt-in dedicated GPU expert slots for `blk.40` MTP head (useful on 8 GB+ GPUs) |
+| `LMX_MEM_GUARD` | `1` | Linux `MemAvailable`/RSS watchdog (`0` disables; `LMX_MEM_GUARD_MIN_AVAIL_MB`, `LMX_MEM_GUARD_MAX_MB`) |
 
 </details>
 
@@ -259,16 +273,20 @@ The scripts are stdlib-only Python 3.
 
 ```text
 engine/
+  build.rs             Parallel mtime-cached glslang shader compiler
   src/
-    gmodel.rs        GPU model, KV cache, expert slots, MTP, sampling, QSA indexer
-    gpu.rs           Vulkan device, memory arena, compute pipelines
-    runtime.rs       API request loop, prompt building, sampling/spec decode
-    tokenizer.rs     GGUF tokenizer + chat templates (Qwen4, Qwen3, Harmony, ...)
+    config.rs          Profile presets (512k/256k/256k-zs) & cached OnceLock env flags
+    cli_bench.rs       CLI benchmark/diagnostic subcommands
+    gmodel/            mod, config, state, layers, kv, indexer, cache, moe, zs, mtp, turbo, tests
+    gpu.rs             Vulkan 1.3 device, memory arena, compute pipelines
+    runtime/           mod, gpu_state, turn, out, tool_parse
+    posix.rs           Linux OOM guard (oom_score_adj=1000 + MemAvailable/RSS watchdog)
+    tokenizer.rs       GGUF tokenizer + chat templates (Qwen4, Qwen3, Harmony, ...)
     kq.rs, kernels.rs, quant.rs, simd.rs   quantization + CPU/GPU kernels
-    main.rs          CLI: api, generate, inspect, tokenize, download, ...
-  shaders/           GLSL compute shaders (Vulkan 1.3)
-scripts/             Headless launcher, model downloader, benchmark tools
-docs/                Engineering log and dated research notes
+    main.rs            CLI: api, generate, inspect, tokenize, download, ...
+  shaders/             GLSL compute shaders (Vulkan 1.3, incl. iq3s_dp4a & moe_fin_late)
+scripts/               Headless launcher, model downloader, benchmark tools
+docs/                  Engineering log and dated research notes
 ```
 
 See [`docs/notes-headless.md`](docs/notes-headless.md) for the long-context/Qwen4 engineering log and [`docs/research/`](docs/research/) for dated investigations of llama.cpp, Strata, Qwen4 forks, and MoE caching ideas.

@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Headless OpenAI-compatible API for OpenCode (Tierfall engine).
 #
-#   ./scripts/run-api.sh
+#   ./scripts/run-api.sh                      # legacy 512K safe defaults
+#   ./scripts/run-api.sh --profile 256k-zs    # fastest 256K profile (55.2 tok/s @ 252K on RTX 2060)
+#   ./scripts/run-api.sh --profile 256k       # synchronous 256K profile
+#   ./scripts/run-api.sh --profile 512k       # safe 512K synchronous profile
+#
+# Built-in Linux OOM protection (os::install_oom_guard): sets oom_score_adj=1000
+# and runs a 500ms MemAvailable/RSS watchdog inside tierfall-engine (LMX_MEM_GUARD=0 to disable).
 # Env:
 #   PORT=8789        listen port (8787 is taken by limitesd on this box)
 #   CTX=524288       context window (host-KV memory grows with real context use)

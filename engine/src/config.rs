@@ -120,6 +120,9 @@ impl Profile {
                 set_default("LMX_LCNU", "0");
                 set_default("LMX_NOZS", "0");
                 set_default("LMX_ZS_BAR", "1");
+                set_default("LMX_ZS_NOGUARD", "1");
+                set_default("LMX_IDX_DP4A", "1");
+                set_default("LMX_MOE_DP4A", "1");
                 set_default("LMX_LATE_SHARE", "0.2");
                 set_default("LMX_ZS_BATCH", "1");
                 set_default("LMX_DECAY", "0.98");
