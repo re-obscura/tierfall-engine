@@ -1301,6 +1301,42 @@ pub fn upload_weight_q8(g: &mut Gpu, t: u32, rows: usize, cols: usize, row_bytes
     }
 }
 
+/// True when the fast `q4kg` GEMV pipeline can handle a matrix with `cols` columns.
+pub fn q4kg_ok(cols: usize) -> bool {
+    q4kg_lpr(cols).is_some()
+}
+
+/// Quantize BF16/F32 rows into Q4_K blocks and upload as `mv_q4k`.
+pub fn upload_weight_q4k(g: &mut Gpu, t: u32, rows: usize, cols: usize, row_bytes: usize, data: &[u8]) -> Result<GpuWeight, String> {
+    if !q4kg_ok(cols) || cols % 256 != 0 {
+        return Err(format!("q4k needs cols % 256 == 0 and q4kg_lpr(cols), got cols={cols}"));
+    }
+    let rb = cols / 256 * 144;
+    if data.len() < rows * row_bytes {
+        return Err(format!("q4k data too short: {} < {}", data.len(), rows * row_bytes));
+    }
+    let mut qs = vec![0u8; rows * rb];
+    let qp = RawOut(qs.as_mut_ptr());
+    let per = 64usize;
+    crate::pool::get().run(rows.div_ceil(per), |task| {
+        for r in task * per..((task + 1) * per).min(rows) {
+            let src = &data[r * row_bytes..(r + 1) * row_bytes];
+            let mut block = [0u8; 144];
+            for bi in 0..cols / 256 {
+                if crate::quant::quantize_q4k(t, &src[bi * 256 * (if t == 30 { 2 } else { 4 })..], 256, &mut block).is_err() {
+                    return;
+                }
+                for k in 0..144 {
+                    qp.put(r * rb + bi * 144 + k, block[k]);
+                }
+            }
+        }
+    });
+    let (a, b, o) = g.arena_alloc(qs.len() as u64)?;
+    g.upload(b, o, &qs)?;
+    Ok(GpuWeight { kind: "mv_q4k", qs: a, sc: 0, rows, cols })
+}
+
 struct RawOut(*mut u8);
 unsafe impl Send for RawOut {}
 unsafe impl Sync for RawOut {}

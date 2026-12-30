@@ -1,3 +1,4 @@
+use crate::json::Json;
 use crate::quant;
 
 fn noise(n: usize, mut s: u32) -> Vec<u32> {
@@ -115,4 +116,56 @@ fn q4kg_int8_activation_stays_within_quant_error() {
         let l1: f32 = (0..cols).map(|i| w[i] * x[t * cols + i].abs()).sum();
         assert!((got[t] - want).abs() <= 0.01 * (1.0 + l1), "token {t}: {} vs {}", got[t], want);
     }
+}
+
+#[test]
+fn q4k_quantizer_roundtrip_synthetic() {
+    let n = 2048usize;
+    let mut src = vec![0u8; n * 2]; // BF16
+    let mut want = vec![0f32; n];
+    let rnd = noise(n, 77);
+    for i in 0..n {
+        let v = (rnd[i] as f32 / 16777215.0 * 2.0 - 1.0) * (0.25 + 0.75 * ((i / 256) as f32 / 8.0));
+        want[i] = v;
+        let h = ((v.to_bits() >> 16) as u16).to_le_bytes();
+        src[2 * i..2 * i + 2].copy_from_slice(&h);
+    }
+    let mut q = vec![0u8; n / 256 * 144];
+    quant::quantize_q4k(30, &src, n, &mut q).unwrap();
+    let mut got = vec![0f32; n];
+    quant::dequantize(12, &q, n, &mut got).unwrap();
+    let nmse: f64 = (0..n).map(|i| ((got[i] - want[i]) as f64).powi(2)).sum::<f64>()
+        / (0..n).map(|i| (want[i] as f64).powi(2)).sum::<f64>();
+    assert!(nmse.sqrt() < 0.08, "synthetic relative L2 error {}", nmse.sqrt());
+    // q4kg_dot must agree with dequantize on the quantized block
+    let xq = vec![1i8; n];
+    let dd = vec![1f32; n / 32];
+    let dot = q4kg_dot(&q[..144], 256, &vec![1f32; 256], &xq[..256], &dd[..8], 1);
+    let exact: f32 = got[..256].iter().sum();
+    assert!((dot[0] - exact).abs() <= 1e-3 * (1.0 + exact.abs()), "{} vs {}", dot[0], exact);
+}
+
+#[test]
+fn q4k_quantizer_roundtrip_real_tensor() {
+    let path = std::path::PathBuf::from("/home/reobscura/.local/share/LocalMaxxer/models/qwen4-35b-a3b/turbo-universal/model.safetensors");
+    let Ok(bytes) = std::fs::read(&path) else { return };
+    if bytes.len() < 8 { return }
+    let hlen = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
+    let Ok(header) = std::str::from_utf8(&bytes[8..8 + hlen]) else { return };
+    let Ok(j) = crate::json::parse(header) else { return };
+    let Json::Obj(entries) = j else { return };
+    let Some((_, t)) = entries.iter().find(|(k, _)| k == "layers.0.mlp.gate_proj.weight") else { return };
+    let shape: Vec<usize> = t.get("shape").and_then(|s| s.as_arr()).map(|a| a.iter().filter_map(|x| x.as_f64()).map(|x| x as usize).collect()).unwrap_or_default();
+    let offs: Vec<usize> = t.get("data_offsets").and_then(|s| s.as_arr()).map(|a| a.iter().filter_map(|x| x.as_f64()).map(|x| x as usize).collect()).unwrap_or_default();
+    let (n, base) = (shape.iter().product::<usize>(), 8 + hlen);
+    if offs.len() != 2 || base + offs[1] > bytes.len() || n % 256 != 0 { return }
+    let src = &bytes[base + offs[0]..base + offs[1]];
+    let mut q = vec![0u8; n / 256 * 144];
+    quant::quantize_q4k(30, src, n, &mut q).unwrap();
+    let (mut want, mut got) = (vec![0f32; n], vec![0f32; n]);
+    quant::dequantize(30, src, n, &mut want).unwrap();
+    quant::dequantize(12, &q, n, &mut got).unwrap();
+    let nmse: f64 = (0..n).map(|i| ((got[i] - want[i]) as f64).powi(2)).sum::<f64>()
+        / (0..n).map(|i| (want[i] as f64).powi(2)).sum::<f64>();
+    assert!(nmse.sqrt() < 0.08, "real tensor relative L2 error {}", nmse.sqrt());
 }

@@ -28,6 +28,35 @@ pub fn bf16_to_f32(b: u16) -> f32 {
     f32::from_bits((b as u32) << 16)
 }
 
+/// Round-to-nearest f32 -> half, clamping overflow to the largest finite half.
+pub fn f32_to_f16(v: f32) -> u16 {
+    let b = v.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32;
+    let man = b & 0x7fffff;
+    if exp == 255 {
+        return sign | 0x7c00;
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7bff;
+    }
+    if e <= 0 {
+        if e < -9 {
+            return sign;
+        }
+        let full = man | 0x800000;
+        let shift = (14 - e) as u32;
+        let m = (full >> shift) + ((full >> (shift - 1)) & 1);
+        return sign | (m as u16);
+    }
+    let m = (man + 0x1000) >> 13;
+    if m == 0x400 {
+        return sign | (((e + 1) as u16) << 10);
+    }
+    sign | ((e as u16) << 10) | (m as u16)
+}
+
 #[inline]
 fn rd16(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
@@ -406,6 +435,106 @@ pub fn dequantize(ty: u32, src: &[u8], n: usize, out: &mut [f32]) -> Result<(), 
                 block(ty, chunk, &mut out[bi * blk..(bi + 1) * blk]);
             }
         }
+    }
+    Ok(())
+}
+
+/// Quantize one 256-float block into a GGML-compatible Q4_K block (144 bytes):
+/// 2x f16 d/dmin, 12 bytes of packed 6-bit scales/mins, 128 bytes of 4-bit qs.
+/// Layout matches `block(12)` above and `q4kg.glsl`.
+pub fn quantize_q4k_block(v: &[f32], out: &mut [u8]) {
+    let v = &v[..256];
+    let out = &mut out[..144];
+    out[4..144].fill(0);
+    let (mut a, mut b) = ([0f32; 8], [0f32; 8]);
+    let mut q = [[0u8; 32]; 8];
+    for s in 0..8 {
+        let vals = &v[32 * s..32 * (s + 1)];
+        let mut mn = f32::INFINITY;
+        let mut mx = f32::NEG_INFINITY;
+        for &x in vals {
+            mn = mn.min(x);
+            mx = mx.max(x);
+        }
+        let mut sc = (mx - mn) / 15.0;
+        let mut dm = -mn;
+        if sc <= 0.0 {
+            sc = 1e-12;
+            dm = 0.0;
+        }
+        let mut qi = [0f32; 32];
+        for i in 0..32 {
+            qi[i] = ((vals[i] + dm) / sc).round().clamp(0.0, 15.0);
+        }
+        // One least-squares pass on (sc, dm) with the integer codes fixed.
+        let (mut qm, mut vm) = (0f64, 0f64);
+        for i in 0..32 {
+            qm += qi[i] as f64;
+            vm += vals[i] as f64;
+        }
+        qm /= 32.0;
+        vm /= 32.0;
+        let (mut num, mut den) = (0f64, 0f64);
+        for i in 0..32 {
+            let dq = qi[i] as f64 - qm;
+            num += dq * (vals[i] as f64 - vm);
+            den += dq * dq;
+        }
+        if den > 1e-12 && num > 0.0 {
+            let sc2 = (num / den) as f32;
+            let dm2 = ((num / den) * qm - vm) as f32;
+            if sc2 > 0.0 && dm2 >= 0.0 {
+                sc = sc2;
+                dm = dm2;
+                for i in 0..32 {
+                    qi[i] = ((vals[i] + dm) / sc).round().clamp(0.0, 15.0);
+                }
+            }
+        }
+        a[s] = sc;
+        b[s] = dm;
+        for i in 0..32 {
+            q[s][i] = qi[i] as u8;
+        }
+    }
+    let amax = a.iter().copied().fold(0f32, f32::max);
+    let bmax = b.iter().copied().fold(0f32, f32::max);
+    let d = f16_to_f32(f32_to_f16(amax / 63.0));
+    let dmin = f16_to_f32(f32_to_f16(bmax / 63.0));
+    let d = if d > 0.0 { d } else { 5.9604645e-8 };
+    let dmin = if dmin > 0.0 { dmin } else { 5.9604645e-8 };
+    out[0..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+    out[2..4].copy_from_slice(&f32_to_f16(dmin).to_le_bytes());
+    let mut sc = [0u8; 8];
+    let mut mn = [0u8; 8];
+    for s in 0..8 {
+        sc[s] = (a[s] / d).round().clamp(0.0, 63.0) as u8;
+        mn[s] = (b[s] / dmin).round().clamp(0.0, 63.0) as u8;
+        for i in 0..32 {
+            let o = 16 + (s / 2) * 32 + i;
+            out[o] |= q[s][i] << ((s & 1) * 4);
+        }
+    }
+    for s in 0..4 {
+        out[4 + s] = sc[s] & 0x3f;
+        out[8 + s] = mn[s] & 0x3f;
+    }
+    for s in 4..8 {
+        out[8 + s] = (sc[s] & 0x0f) | ((mn[s] & 0x0f) << 4);
+        out[s] |= ((sc[s] >> 4) & 3) << 6;
+        out[4 + s] |= ((mn[s] >> 4) & 3) << 6;
+    }
+}
+
+/// Quantize BF16 (ty=30) or F32 (ty=0) floats into Q4_K (ty=12) blocks.
+pub fn quantize_q4k(ty: u32, src: &[u8], n: usize, out: &mut [u8]) -> Result<(), String> {
+    if !matches!(ty, 0 | 30) || n % 256 != 0 || out.len() < n / 256 * 144 {
+        return Err(format!("quantize_q4k: bad args (ty={ty}, n={n}, out={})", out.len()));
+    }
+    let mut f = vec![0f32; 256];
+    for bi in 0..n / 256 {
+        dequantize(ty, &src[bi * 256 * (if ty == 30 { 2 } else { 4 })..], 256, &mut f)?;
+        quantize_q4k_block(&f, &mut out[bi * 144..(bi + 1) * 144]);
     }
     Ok(())
 }
