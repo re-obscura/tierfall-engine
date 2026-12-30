@@ -408,6 +408,9 @@ impl Gpu {
             for (n, spv) in MVI_PIPES {
                 g.add_pipeline(n, spv)?;
             }
+            for (n, spv) in Q4KG_PIPES {
+                g.add_pipeline(n, spv)?;
+            }
             g.mvi_q = g.buffer(MVI_RING * MVI_SLOT)?.0;
             g.mvi_d = g.buffer(MVI_RING * 8 * 256 * 4)?.0;
             g.mvi_s = g.buffer(MVI_RING * 8 * 256 * 4)?.0;
@@ -1369,6 +1372,86 @@ fn mvi_pipe(cols: usize, n: usize) -> Option<&'static str> {
     MVI_PIPES.get(li * 8 + n - 1).map(|(name, _)| *name)
 }
 
+const Q4KG_PIPES: [(&str, &[u8]); 48] = [
+    ("q4kg_l8_n1", Q4KG_L8_N1),
+    ("q4kg_l8_n2", Q4KG_L8_N2),
+    ("q4kg_l8_n3", Q4KG_L8_N3),
+    ("q4kg_l8_n4", Q4KG_L8_N4),
+    ("q4kg_l8_n5", Q4KG_L8_N5),
+    ("q4kg_l8_n6", Q4KG_L8_N6),
+    ("q4kg_l8_n7", Q4KG_L8_N7),
+    ("q4kg_l8_n8", Q4KG_L8_N8),
+    ("q4kg_l16_n1", Q4KG_L16_N1),
+    ("q4kg_l16_n2", Q4KG_L16_N2),
+    ("q4kg_l16_n3", Q4KG_L16_N3),
+    ("q4kg_l16_n4", Q4KG_L16_N4),
+    ("q4kg_l16_n5", Q4KG_L16_N5),
+    ("q4kg_l16_n6", Q4KG_L16_N6),
+    ("q4kg_l16_n7", Q4KG_L16_N7),
+    ("q4kg_l16_n8", Q4KG_L16_N8),
+    ("q4kg_l32_n1", Q4KG_L32_N1),
+    ("q4kg_l32_n2", Q4KG_L32_N2),
+    ("q4kg_l32_n3", Q4KG_L32_N3),
+    ("q4kg_l32_n4", Q4KG_L32_N4),
+    ("q4kg_l32_n5", Q4KG_L32_N5),
+    ("q4kg_l32_n6", Q4KG_L32_N6),
+    ("q4kg_l32_n7", Q4KG_L32_N7),
+    ("q4kg_l32_n8", Q4KG_L32_N8),
+    ("q4kg_l64_n1", Q4KG_L64_N1),
+    ("q4kg_l64_n2", Q4KG_L64_N2),
+    ("q4kg_l64_n3", Q4KG_L64_N3),
+    ("q4kg_l64_n4", Q4KG_L64_N4),
+    ("q4kg_l64_n5", Q4KG_L64_N5),
+    ("q4kg_l64_n6", Q4KG_L64_N6),
+    ("q4kg_l64_n7", Q4KG_L64_N7),
+    ("q4kg_l64_n8", Q4KG_L64_N8),
+    ("q4kg_l128_n1", Q4KG_L128_N1),
+    ("q4kg_l128_n2", Q4KG_L128_N2),
+    ("q4kg_l128_n3", Q4KG_L128_N3),
+    ("q4kg_l128_n4", Q4KG_L128_N4),
+    ("q4kg_l128_n5", Q4KG_L128_N5),
+    ("q4kg_l128_n6", Q4KG_L128_N6),
+    ("q4kg_l128_n7", Q4KG_L128_N7),
+    ("q4kg_l128_n8", Q4KG_L128_N8),
+    ("q4kg_l256_n1", Q4KG_L256_N1),
+    ("q4kg_l256_n2", Q4KG_L256_N2),
+    ("q4kg_l256_n3", Q4KG_L256_N3),
+    ("q4kg_l256_n4", Q4KG_L256_N4),
+    ("q4kg_l256_n5", Q4KG_L256_N5),
+    ("q4kg_l256_n6", Q4KG_L256_N6),
+    ("q4kg_l256_n7", Q4KG_L256_N7),
+    ("q4kg_l256_n8", Q4KG_L256_N8),
+];
+
+fn q4kg_lpr(cols: usize) -> Option<usize> {
+    let nb = cols / 32;
+    if nb == 0 || nb % 8 != 0 || nb > 256 {
+        return None;
+    }
+    let mut lpr = 8usize;
+    while lpr * 2 <= 256 && nb % (lpr * 2) == 0 {
+        lpr *= 2;
+    }
+    Some(lpr)
+}
+
+fn q4kg_pipe(cols: usize, n: usize) -> Option<(&'static str, usize)> {
+    if n == 0 || n > 8 {
+        return None;
+    }
+    let lpr = q4kg_lpr(cols)?;
+    let li = match lpr {
+        8 => 0,
+        16 => 1,
+        32 => 2,
+        64 => 3,
+        128 => 4,
+        256 => 5,
+        _ => return None,
+    };
+    Q4KG_PIPES.get(li * 8 + n - 1).map(|(name, _)| (*name, lpr))
+}
+
 pub fn mm_int8(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize) -> bool {
     let pipe = match mvi_pipe(w.cols, n) {
         Some(p) => p,
@@ -1399,6 +1482,42 @@ pub fn mm_int8(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: u
     g.tag_shape(pipe, w.rows, w.cols);
     static MVIG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let cap = *MVIG.get_or_init(|| std::env::var("LMX_MVIG").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(224).max(1));
+    g.dispatch(pipe, &p, w.rows.div_ceil(rps).min(cap as usize) as u32);
+    true
+}
+
+pub fn mm_q4k(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize) -> bool {
+    let (pipe, lpr) = match q4kg_pipe(w.cols, n) {
+        Some(v) => v,
+        None => return false,
+    };
+    if g.mvi_q == 0 || w.kind != "mv_q4k" || x % 16 != 0 || x_stride % 4 != 0 {
+        return false;
+    }
+    let nb = w.cols / 32;
+    let rps = 256 / lpr;
+    let use_cache = std::env::var("LMX_NOQ8C").is_err();
+    let hit = if use_cache { g.mvi_cache.filter(|c| c.0 == x && c.1 == x_stride && c.2 == w.cols && c.3 == n) } else { None };
+    let (q, d, s) = if let Some(c) = hit {
+        let k = (c.4 - g.mvi_q) / MVI_SLOT;
+        (c.4, c.5, g.mvi_s + k * 8 * 256 * 4)
+    } else {
+        let k = g.mvi_next % MVI_RING;
+        g.mvi_next += 1;
+        let (q, d, s) = (g.mvi_q + k * MVI_SLOT, g.mvi_d + k * 8 * 256 * 4, g.mvi_s + k * 8 * 256 * 4);
+        let p = Push::new().addr(x).addr(q).addr(d).addr(s).u32(w.cols as u32).u32((n * nb) as u32).u32(x_stride as u32);
+        g.dispatch("q8rows", &p, (n * nb).div_ceil(32) as u32);
+        g.barrier();
+        if use_cache {
+            g.mvi_cache = Some((x, x_stride, w.cols, n, q, d));
+        }
+        (q, d, s)
+    };
+    let p = Push::new().addr(w.qs).addr(0).addr(q).addr(d).addr(s).addr(y)
+        .u32(w.cols as u32).u32(w.rows as u32).u32(n as u32).u32(w.rows as u32);
+    g.tag_shape(pipe, w.rows, w.cols);
+    static Q4KG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let cap = *Q4KG.get_or_init(|| std::env::var("LMX_MVIG").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(224).max(1));
     g.dispatch(pipe, &p, w.rows.div_ceil(rps).min(cap as usize) as u32);
     true
 }
@@ -1445,12 +1564,22 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
         mm_tiled(g, w, x, y, n, x_stride, w.rows, false);
         return;
     }
+    static OLDN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static OLDB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static Q4KOLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static OLDMV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if w.kind == "mv_q4k"
+        && !*Q4KOLD.get_or_init(|| std::env::var("LMX_Q4K_OLD").is_ok())
+        && !(n == 1 && *OLDMV.get_or_init(|| std::env::var("LMX_OLDMV").is_ok()))
+        && !(n <= 8 && *OLDB.get_or_init(|| std::env::var("LMX_OLDMVB").is_ok()))
+        && mm_q4k(g, w, x, y, n, x_stride)
+    {
+        return;
+    }
     if n == 1 {
         mv(g, w, x, y, 0, w.rows, false, 1.0);
         return;
     }
-    static OLDN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    static OLDB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let kid = kind_id(w.kind);
     if kid == 0 && mm_int8(g, w, x, y, n, x_stride) {
         return;
@@ -1596,4 +1725,24 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
         .f32(1.0);
     g.tag_shape("mm", w.rows, w.cols);
     g.dispatch2("mm", &push, w.rows.div_ceil(64) as u32, n.div_ceil(64) as u32);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q4kg_selects_valid_pipes() {
+        for (cols, lpr) in [(256, 8), (512, 16), (1024, 32), (2048, 64), (4096, 128), (8192, 256)] {
+            assert_eq!(q4kg_lpr(cols), Some(lpr));
+            for n in 1..=8 {
+                let (name, got) = q4kg_pipe(cols, n).unwrap();
+                assert_eq!(got, lpr);
+                assert_eq!(name, format!("q4kg_l{lpr}_n{n}"));
+            }
+        }
+        assert_eq!(q4kg_lpr(12288), None);
+        assert_eq!(q4kg_lpr(384), None);
+        assert!(q4kg_pipe(2048, 9).is_none());
+    }
 }
