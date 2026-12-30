@@ -826,6 +826,11 @@ impl GpuState {
         }
         let q = s.pos;
         let mut drafts: Vec<u32> = Vec::with_capacity(reach);
+        let mut qdists: Vec<Vec<(u32, f32)>> = Vec::new();
+        let greedy = params.temp <= 0.0;
+        if !greedy {
+            qdists.reserve(reach);
+        }
         let mut tok = anchor;
         for i in 0..reach {
             let r = if i == 0 { self.model.mtp_draft_prev(tok, q) } else { self.model.mtp_draft_chain(tok, q + i) };
@@ -839,7 +844,17 @@ impl GpuState {
                     return Ok(None);
                 }
             };
-            let Some(d) = argmax_but(&lg, bans) else { break };
+            let d = if greedy {
+                match argmax_but(&lg, bans) { Some(d) => d, None => break }
+            } else {
+                let qd = dist_but(&lg, bans, params.temp, params.top_k, params.top_p);
+                if qd.is_empty() {
+                    break;
+                }
+                let d = model::draw(&qd, rng);
+                qdists.push(qd);
+                d
+            };
             drafts.push(d);
             tok = d;
             if stops.contains(&d) {
@@ -864,14 +879,31 @@ impl GpuState {
         };
         let vocab = self.model.cpu.cfg.vocab;
         let mut acc = 0usize;
-        let next = loop {
-            let row = &lg[acc * vocab..(acc + 1) * vocab];
-            let t = draw_but(row, bans, params.temp, params.top_k, params.top_p, rng);
-            if acc < drafts.len() && t == drafts[acc] {
-                acc += 1;
-                continue;
+        let next = if greedy {
+            loop {
+                let row = &lg[acc * vocab..(acc + 1) * vocab];
+                let t = draw_but(row, bans, params.temp, params.top_k, params.top_p, rng);
+                if acc < drafts.len() && t == drafts[acc] {
+                    acc += 1;
+                    continue;
+                }
+                break t;
             }
-            break t;
+        } else {
+            loop {
+                let row = &lg[acc * vocab..(acc + 1) * vocab];
+                if acc == drafts.len() {
+                    break draw_but(row, bans, params.temp, params.top_k, params.top_p, rng);
+                }
+                let p = dist_but(row, bans, params.temp, params.top_k, params.top_p);
+                match crate::ngpool::mix_accept(&p, &qdists[acc], None, 0.0, drafts[acc], rng) {
+                    None => {
+                        acc += 1;
+                        continue;
+                    }
+                    Some(t) => break t,
+                }
+            }
         };
         if acc < drafts.len() {
             if let Err(e) = self.model.rollback_to(s, &before, &toks, acc) {
@@ -2484,7 +2516,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     }
     let has_df = gpu_guard.as_ref().map(|st| st.model.drafter.is_some()).unwrap_or(false);
     let has_mtp = gpu_guard.as_ref().map(|st| st.model.mtp).unwrap_or(false);
-    let (mut ema, mut cool) = (3.0f32, if has_df { cool0() } else { 0 });
+    let (mut ema, mut cool) = (3.0f32, if has_df || (has_mtp && params.temp > 0.0) { cool0() } else { 0 });
     let (mut rate_s, mut rate_p, mut tries) = (0f64, 0f64, 0usize);
     // One probe step halfway through a cooldown: if spec recovered while the
     // plain steps were running, leave the cooldown instead of serving it out.
@@ -2607,17 +2639,42 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
                 continue;
             }
         }
-        if has_mtp && params.temp <= 0.0 && written.is_empty() {
+        if has_mtp && written.is_empty() && (params.temp <= 0.0 || cool == 0 || probe) {
             let st = gpu_guard.as_mut().unwrap();
             if !st.mtp_broken {
                 let k = left.min(st.model.ck_cap);
+                let was_probe = probe;
+                probe = false;
                 let ts = Instant::now();
-                match st.spec_mtp(t, k, params, &stops, &bans, &mut rng) {
+                let done = st.spec_mtp(t, k, params, &stops, &bans, &mut rng);
+                let dt = ts.elapsed().as_secs_f64();
+                match done {
                     Ok(Some((acc, nt))) => {
                         spec_n += 1;
                         spec_tok += acc.len() as u32 + 1;
                         crate::telemetry::spec_progress(spec_n, spec_tok);
-                        let _ = ts.elapsed();
+                        if params.temp > 0.0 {
+                            let r = (acc.len() + 1) as f64 / dt.max(1e-6);
+                            rate_s = if tries == 0 { 0.5 * r + 0.6 * rate_p } else { 0.8 * rate_s + 0.2 * r };
+                            tries += 1;
+                            if was_probe {
+                                probes += 1;
+                                if rate_p == 0.0 || r >= rate_p * (1.0 - margin) {
+                                    probe_ok += 1;
+                                    cool = 0;
+                                    rest = cool_rest;
+                                    tries = 0;
+                                }
+                            } else if cool_on && tries >= 3 && rate_p > 0.0 && rate_s < rate_p * (1.0 - margin) {
+                                cool_trig += 1;
+                                cool = rest;
+                                probe_in = rest / 2;
+                                rest = (rest * 2).min(coolmax);
+                                tries = 0;
+                            } else if tries >= 6 {
+                                rest = cool_rest;
+                            }
+                        }
                         for &a in &acc {
                             if stops.contains(&a) {
                                 break 'gen;
