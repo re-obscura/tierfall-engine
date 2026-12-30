@@ -76,11 +76,18 @@ if [ "$HAS_PROFILE" = "0" ]; then
   export LMX_KVC_BLOCKS="${LMX_KVC_BLOCKS:-32768}"
 fi
 PORT="${PORT:-8789}"
-CTX="${CTX:-524288}"
+# Only pass --context explicitly when CTX is set (or no profile is used):
+# otherwise let --profile pick its own default context (256k* -> 262144).
+CONTEXT_ARGS=()
+if [ -n "${CTX:-}" ]; then
+  CONTEXT_ARGS=(--context "$CTX")
+elif [ "$HAS_PROFILE" = "0" ]; then
+  CONTEXT_ARGS=(--context 524288)
+fi
 MODEL="${MODEL:-qwen4-35b-a3b}"
 if [ -z "${LMX_DRAFTER:-}" ] && [ -z "${LMX_NOTURBO:-}" ]; then
   for d in turbo-universal turbo-dari turbo; do
     if [ -f "$LMX_MODELS/$MODEL/$d/model.safetensors" ]; then export LMX_DRAFTER="$d"; break; fi
   done
 fi
-exec "$HERE/engine/target/release/tierfall-engine" api --port "$PORT" --model "$MODEL" --variant "${VARIANT:-sc117-gsq-iq3_s}" --context "$CTX" --idle-mins 0 "$@"
+exec "$HERE/engine/target/release/tierfall-engine" api --port "$PORT" --model "$MODEL" --variant "${VARIANT:-sc117-gsq-iq3_s}" ${CONTEXT_ARGS[@]+"${CONTEXT_ARGS[@]}"} --idle-mins 0 "$@"
