@@ -1,0 +1,108 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+
+// Persistent KV-block copy with multiple small copy groups per workgroup.
+// KVC_TPG threads cooperate on one task (32 or 64), so all 256 threads of the
+// workgroup are active even for small tasks, and each thread keeps two uvec4
+// loads per buffer (K and V) in flight via the 2x unrolled inner loop.
+layout(local_size_x = 256) in;
+
+#ifndef KVC_TPG
+#define KVC_TPG 64u
+#endif
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { uvec4 v[]; };
+
+#include "kvpage.glsl"
+
+layout(push_constant) uniform P {
+    U32 kc;
+    U32 vc;
+    U32 kg;
+    U32 vg;
+    U32 tasks; // u32[4*S] (slot, block) pairs
+    U32 cnt;   // u32[3]: tasks count, overflow next, hits
+    uint pt;
+    uint n_kv;
+    uint hw;
+} p;
+
+// Same capacity as the task ring: 2 * KV_DEDUP_SLOTS = 2 * 8 * (512 + 1).
+const uint MAX_TASKS = 8208u;
+const uint TPG = KVC_TPG;
+const uint GROUPS = 256u / TPG;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint gi = tid / TPG;
+    uint lane = tid - gi * TPG;
+    uint n = min(p.cnt.v[0], MAX_TASKS);
+    uint rw = p.n_kv * p.hw;
+    uint total = 4u * rw;
+    uint task_stride = gl_NumWorkGroups.x * GROUPS;
+    if ((rw & 3u) == 0u) {
+        // rw%4==0: all buffer bases are 16B-aligned, and both
+        // src0=(kpos%pt)*rw and dst0=slot*total are 16B-aligned,
+        // so the whole copy can be done as uvec4.
+        uint nv = total >> 2u;
+        V4 kdst = V4(uvec2(p.kg));
+        V4 vdst = V4(uvec2(p.vg));
+        for (uint t = gl_WorkGroupID.x * GROUPS + gi; t < n; t += task_stride) {
+            uint slot = p.tasks.v[2u * t];
+            uint b = p.tasks.v[2u * t + 1u];
+            // kv_pt is a multiple of 4, so all 4 rows of block b share one page
+            // for K and one for V; hoist the page-table lookup out of the copy.
+            uint kpos = b * 4u;
+            uint pg = kpos / p.pt;
+            V4 ks = V4(uvec2(p.kc.v[2u * pg], p.kc.v[2u * pg + 1u]));
+            V4 vs = V4(uvec2(p.vc.v[2u * pg], p.vc.v[2u * pg + 1u]));
+            uint s4 = ((kpos % p.pt) * rw) >> 2u;
+            uint d4 = (slot * total) >> 2u;
+            uint i = lane;
+            for (; i + TPG < nv; i += 2u * TPG) {
+                uvec4 k0 = ks.v[s4 + i];
+                uvec4 v0 = vs.v[s4 + i];
+                uvec4 k1 = ks.v[s4 + i + TPG];
+                uvec4 v1 = vs.v[s4 + i + TPG];
+                kdst.v[d4 + i] = k0;
+                vdst.v[d4 + i] = v0;
+                kdst.v[d4 + i + TPG] = k1;
+                vdst.v[d4 + i + TPG] = v1;
+            }
+            for (; i < nv; i += TPG) {
+                kdst.v[d4 + i] = ks.v[s4 + i];
+                vdst.v[d4 + i] = vs.v[s4 + i];
+            }
+        }
+    } else {
+        for (uint t = gl_WorkGroupID.x * GROUPS + gi; t < n; t += task_stride) {
+            uint slot = p.tasks.v[2u * t];
+            uint b = p.tasks.v[2u * t + 1u];
+            // kv_pt is a multiple of 4, so all 4 rows of block b share one page
+            // for K and one for V; hoist the page-table lookup out of the copy.
+            uint kpos = b * 4u;
+            KVP sk = kv_page(p.kc, kpos, p.pt);
+            KVP sv = kv_page(p.vc, kpos, p.pt);
+            uint src0 = (kpos % p.pt) * rw;
+            uint dst0 = slot * total;
+            uint i = lane;
+            for (; i + TPG < total; i += 2u * TPG) {
+                uint k0 = sk.v[src0 + i];
+                uint v0 = sv.v[src0 + i];
+                uint k1 = sk.v[src0 + i + TPG];
+                uint v1 = sv.v[src0 + i + TPG];
+                p.kg.v[dst0 + i] = k0;
+                p.vg.v[dst0 + i] = v0;
+                p.kg.v[dst0 + i + TPG] = k1;
+                p.vg.v[dst0 + i + TPG] = v1;
+            }
+            for (; i < total; i += TPG) {
+                p.kg.v[dst0 + i] = sk.v[src0 + i];
+                p.vg.v[dst0 + i] = sv.v[src0 + i];
+            }
+        }
+    }
+}
