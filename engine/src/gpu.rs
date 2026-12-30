@@ -1380,8 +1380,7 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
     if kid == 0
         && n > 8
         && g.dot8
-        && x_stride % 4 == 0
-        && (x_stride == w.cols || std::env::var("LMX_MM8X").is_ok())
+        && (x_stride % 4 == 0 || std::env::var("LMX_MM8X").is_ok())
         && w.cols % 128 == 0
         && x % 16 == 0
         && *MM8ON.get_or_init(|| {
@@ -1396,7 +1395,7 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
             let hit = if use_cache { g.mm8_cache == Some((x, x_stride, w.cols, n)) } else { false };
             if !hit {
                 let p = Push::new().addr(x).addr(q1).addr(d1).addr(q2).addr(d2).u32(w.cols as u32).u32((n * nb) as u32).u32(x_stride as u32);
-                g.dispatch("q8rows2", &p, (n * nb).div_ceil(32) as u32);
+                g.dispatch("q8rows2", &p, (n * nb).div_ceil(64) as u32);
                 g.barrier();
                 if use_cache {
                     g.mm8_cache = Some((x, x_stride, w.cols, n));
