@@ -1,3 +1,21 @@
+// KIND_FIXED turns every runtime `kind` check into a compile-time constant so
+// the optimizer can drop all other decoders (generic builds leave it undefined).
+#ifdef KIND_FIXED
+#define KIND_IS(x) (KIND_FIXED == (x))
+#define KIND_NE(x) (KIND_FIXED != (x))
+#define KIND_GE(x) (KIND_FIXED >= (x))
+#define KIND_RANGE(lo, hi) (KIND_FIXED >= (lo) && KIND_FIXED <= (hi))
+#define KIND_OR(a, b) ((KIND_FIXED == (a)) || (KIND_FIXED == (b)))
+#define PKIND_IS(x) (KIND_FIXED == (x))
+#else
+#define KIND_IS(x) (kind == (x))
+#define KIND_NE(x) (kind != (x))
+#define KIND_GE(x) (kind >= (x))
+#define KIND_RANGE(lo, hi) (kind >= (lo) && kind <= (hi))
+#define KIND_OR(a, b) ((kind == (a)) || (kind == (b)))
+#define PKIND_IS(x) (p.kind == (x))
+#endif
+
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
 
@@ -43,7 +61,7 @@ void dec8_q4k(U32 w, uint cols, uint row, uint k0, uint part, out float v[8]);
 
 void dec8(U32 w, F32 sc, uint kind, uint cols, uint row, uint k0, uint part, out float v[8]) {
 #ifdef DS
-    if (kind == 16u) {
+    if (KIND_IS(16u)) {
         uint nb = cols >> 5;
         uint b = k0 >> 5;
         uint lane = row & 63u;
@@ -57,9 +75,9 @@ void dec8(U32 w, F32 sc, uint kind, uint cols, uint row, uint k0, uint part, out
             v[e] = s * (float((a >> (8u * e)) & 15u) - z);
             v[e + 4u] = s * (float((a >> (8u * e + 4u)) & 15u) - z);
         }
-    } else if (kind == 0u) {
+    } else if (KIND_IS(0u)) {
 #else
-    if (kind == 0u) {
+    if (KIND_IS(0u)) {
 #endif
         uint base = row * (cols >> 2) + (k0 >> 2) + part * 2u;
         float d = sc.v[row * (cols >> 5) + (k0 >> 5)];
@@ -69,17 +87,17 @@ void dec8(U32 w, F32 sc, uint kind, uint cols, uint row, uint k0, uint part, out
             v[e] = s8(a, e) * d;
             v[e + 4u] = s8(b, e) * d;
         }
-    } else if (kind == 1u) {
+    } else if (KIND_IS(1u)) {
         uint base = row * (cols >> 1) + (k0 >> 1) + part * 4u;
         for (uint e = 0u; e < 4u; e++) {
             uint x = w.v[base + e];
             v[2u * e] = uintBitsToFloat(x << 16);
             v[2u * e + 1u] = uintBitsToFloat(x & 0xFFFF0000u);
         }
-    } else if (kind == 2u) {
+    } else if (KIND_IS(2u)) {
         uint base = row * cols + k0 + part * 8u;
         for (uint e = 0u; e < 8u; e++) v[e] = uintBitsToFloat(w.v[base + e]);
-    } else if (kind == 4u) {
+    } else if (KIND_IS(4u)) {
         uint bo = (row * (cols >> 5) + (k0 >> 5)) * 18u;
         uint dw = w.v[bo >> 2];
         float d = unpackHalf2x16((bo & 2u) != 0u ? (dw >> 16) : (dw & 0xFFFFu)).x;
@@ -168,7 +186,7 @@ float half_at(U32 w, uint bo) {
 }
 
 void kq8(uint kind, U32 w, uint row, uint cols, uint j, uint part, out float sc, out float mn, out uint q0, out uint q1, out uint hb0, out uint hb1) {
-    if (kind == 12u) {
+    if (KIND_IS(12u)) {
         uint bo = (row * (cols >> 5) + j) * 34u;
         sc = half_at(w, bo);
         mn = 0.0;
@@ -179,7 +197,7 @@ void kq8(uint kind, U32 w, uint row, uint cols, uint j, uint part, out float sc,
         return;
     }
     uint s = j & 7u;
-    if (kind == 11u) {
+    if (KIND_IS(11u)) {
         uint base = row * ((cols >> 8) * 44u) + (j >> 3) * 44u;
         vec2 dm = unpackHalf2x16(w.v[base]);
         uint a;
@@ -223,7 +241,7 @@ void kq8(uint kind, U32 w, uint row, uint cols, uint j, uint part, out float sc,
 
 float kq_unpack(uint kind, uint q, uint e) {
     uint b = (q >> (8u * e)) & 0xFFu;
-    return kind == 12u ? float(int(b << 24) >> 24) : float(b);
+    return KIND_IS(12u) ? float(int(b << 24) >> 24) : float(b);
 }
 
 float oai_act(float g, float u) {
@@ -241,30 +259,30 @@ float e8m0_half(uint e) {
 }
 
 uint kq_blk(uint kind, uint row, uint cols, uint j) {
-    if (kind == 12u) return row * ((cols >> 5) * 34u) + j * 34u;
-    if (kind == 13u) return row * ((cols >> 5) * 17u) + j * 17u;
-    if (kind == 14u) return row * ((cols >> 5) * 18u) + j * 18u;
-    uint bsz = kind == 10u ? 210u : 176u;
+    if (KIND_IS(12u)) return row * ((cols >> 5) * 34u) + j * 34u;
+    if (KIND_IS(13u)) return row * ((cols >> 5) * 17u) + j * 17u;
+    if (KIND_IS(14u)) return row * ((cols >> 5) * 18u) + j * 18u;
+    uint bsz = KIND_IS(10u) ? 210u : 176u;
     return row * ((cols >> 8) * bsz) + (j >> 3) * bsz;
 }
 
 float kq_val(uint kind, U32 w, uint blk, uint j8, uint l) {
-    if (kind == 12u) {
+    if (KIND_IS(12u)) {
         return hf(w, blk) * float(int(rb(w, blk + 2u + l) << 24) >> 24);
     }
-    if (kind == 14u) {
+    if (KIND_IS(14u)) {
         uint qb = rb(w, blk + 2u + (l & 15u));
         uint nib = l < 16u ? (qb & 15u) : (qb >> 4);
         return hf(w, blk) * (float(nib) - 8.0);
     }
-    if (kind == 13u) {
+    if (KIND_IS(13u)) {
         uint qb = rb(w, blk + 1u + (l & 15u));
         uint nib = l < 16u ? (qb & 15u) : (qb >> 4);
         float mag = float(nib & 7u);
         mag = (nib & 7u) == 5u ? 6.0 : (nib & 7u) == 6u ? 8.0 : (nib & 7u) == 7u ? 12.0 : mag;
         return e8m0_half(rb(w, blk)) * ((nib & 8u) != 0u ? -mag : mag);
     }
-    if (kind == 10u) {
+    if (KIND_IS(10u)) {
         uint hs = j8 >> 2;
         uint qd = j8 & 3u;
         uint qlb = rb(w, blk + 64u * hs + (qd & 1u) * 32u + l);
@@ -298,15 +316,15 @@ uint ks(uint v) {
 uint iq_bsz(uint kind) {
 #if defined(DS) || defined(IQ1)
 #ifdef IQ1
-    if (kind == 17u) return 56u;
+    if (KIND_IS(17u)) return 56u;
 #endif
-    return kind == 15u ? 50u : kind == 4u ? 66u : kind == 5u ? 74u : kind == 6u ? 82u : kind == 7u ? 98u : kind == 8u ? 110u : 136u;
+    return KIND_IS(15u) ? 50u : KIND_IS(4u) ? 66u : KIND_IS(5u) ? 74u : KIND_IS(6u) ? 82u : KIND_IS(7u) ? 98u : KIND_IS(8u) ? 110u : 136u;
 }
 
 uint g1s(U32 grid, uint i) {
     return (grid.v[G1S + (i >> 1)] >> (16u * (i & 1u))) & 0xFFFFu;
 #else
-    return kind == 4u ? 66u : kind == 5u ? 74u : kind == 6u ? 82u : kind == 7u ? 98u : kind == 8u ? 110u : 136u;
+    return KIND_IS(4u) ? 66u : KIND_IS(5u) ? 74u : KIND_IS(6u) ? 82u : KIND_IS(7u) ? 98u : KIND_IS(8u) ? 110u : 136u;
 #endif
 }
 
@@ -324,7 +342,7 @@ uint iq1m_sc(U32 w, uint blk, uint ib) {
 
 void iq8(uint kind, U32 w, U32 grid, uint blk, uint ib, uint l, out float v[8]) {
 #ifdef IQ1
-    if (kind == 17u) {
+    if (KIND_IS(17u)) {
         uint h = rb(w, blk + 32u + 2u * ib + (l >> 1)) >> (4u * (l & 1u));
         uint g = g1s(grid, rb(w, blk + 4u * ib + l) | ((h & 7u) << 8));
         float dl = iq1m_d(w, blk) * float(2u * ((iq1m_sc(w, blk, ib) >> (3u * (l >> 1))) & 7u) + 1u);
@@ -335,7 +353,7 @@ void iq8(uint kind, U32 w, U32 grid, uint blk, uint ib, uint l, out float v[8]) 
 #endif
     float d = unpackHalf2x16(rh(w, blk)).x;
 #if defined(DS) || defined(IQ1)
-    if (kind == 15u) {
+    if (KIND_IS(15u)) {
         uint h = rh(w, blk + 34u + 2u * ib);
         uint g = g1s(grid, rb(w, blk + 2u + 4u * ib + l) | (((h >> (3u * l)) & 7u) << 8));
         float dl = d * float(2u * ((h >> 12) & 7u) + 1u);
@@ -348,7 +366,7 @@ void iq8(uint kind, U32 w, U32 grid, uint blk, uint ib, uint l, out float v[8]) 
     uint hi;
     uint s;
     float db;
-    if (kind == 4u) {
+    if (KIND_IS(4u)) {
         uint q = blk + 2u + 8u * ib;
         uint ss = rw(w, q + 4u);
         uint gi = 2u * rb(w, q + l);
@@ -356,7 +374,7 @@ void iq8(uint kind, U32 w, U32 grid, uint blk, uint ib, uint l, out float v[8]) 
         hi = grid.v[gi + 1u];
         s = ks((ss >> (7u * l)) & 127u);
         db = d * (0.5 + float(ss >> 28)) * 0.25;
-    } else if (kind == 5u) {
+    } else if (KIND_IS(5u)) {
         uint q = rh(w, blk + 2u + 2u * (4u * ib + l));
         uint gi = G2XS + 2u * (q & 511u);
         lo = grid.v[gi];
@@ -364,7 +382,7 @@ void iq8(uint kind, U32 w, U32 grid, uint blk, uint ib, uint l, out float v[8]) 
         s = ks(q >> 9);
         uint sc = rb(w, blk + 66u + ib);
         db = d * (0.5 + float(l < 2u ? (sc & 15u) : (sc >> 4))) * 0.25;
-    } else if (kind == 6u) {
+    } else if (KIND_IS(6u)) {
         uint h = rb(w, blk + 66u + ib);
         uint gi = G2S + 2u * (rb(w, blk + 2u + 4u * ib + l) | ((h << (8u - 2u * l)) & 0x300u));
         lo = grid.v[gi];
@@ -372,13 +390,13 @@ void iq8(uint kind, U32 w, U32 grid, uint blk, uint ib, uint l, out float v[8]) 
         s = rb(w, blk + 34u + 4u * ib + l);
         uint sc = rb(w, blk + 74u + ib);
         db = d * (0.5 + float(l < 2u ? (sc & 15u) : (sc >> 4))) * 0.25;
-    } else if (kind == 7u) {
+    } else if (KIND_IS(7u)) {
         uint aux = rw(w, blk + 66u + 4u * ib);
         lo = grid.v[G3XXS + rb(w, blk + 2u + 8u * ib + 2u * l)];
         hi = grid.v[G3XXS + rb(w, blk + 3u + 8u * ib + 2u * l)];
         s = ks((aux >> (7u * l)) & 127u);
         db = d * (0.5 + float(aux >> 28)) * 0.5;
-    } else if (kind == 8u) {
+    } else if (KIND_IS(8u)) {
         uint h = rb(w, blk + 66u + ib);
         lo = grid.v[G3S + (rb(w, blk + 2u + 8u * ib + 2u * l) | ((h << (8u - 2u * l)) & 256u))];
         hi = grid.v[G3S + (rb(w, blk + 3u + 8u * ib + 2u * l) | ((h << (7u - 2u * l)) & 256u))];
@@ -411,11 +429,11 @@ void iq8(uint kind, U32 w, U32 grid, uint blk, uint ib, uint l, out float v[8]) 
 }
 
 void dec8x(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, out float v[8]) {
-    if (kind == 3u) {
+    if (KIND_IS(3u)) {
         dec8_q4k(w, cols, row, k0, part, v);
         return;
     }
-    if (kind >= 10u && kind <= 12u) {
+    if (KIND_RANGE(10u, 12u)) {
         float sc;
         float mn;
         uint q0;
@@ -430,11 +448,11 @@ void dec8x(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
         return;
     }
 #if defined(IQ1)
-    if (kind >= 10u && kind != 15u && kind != 17u) {
+    if (KIND_GE(10u) && KIND_NE(15u) && KIND_NE(17u)) {
 #elif defined(DS)
-    if (kind >= 10u && kind != 15u) {
+    if (KIND_GE(10u) && KIND_NE(15u)) {
 #else
-    if (kind >= 10u) {
+    if (KIND_GE(10u)) {
 #endif
         uint jj = k0 >> 5;
         uint kb = kq_blk(kind, row, cols, jj);
@@ -461,7 +479,7 @@ float dot8s(uint lo, uint hi, uint s, F32 x, uint xo) {
 float iq_dot32(uint kind, U32 w, U32 grid, uint blk, uint ib, F32 x, uint xb) {
     float d = unpackHalf2x16(rh(w, blk)).x;
     float sum = 0.0;
-    if (kind == 4u) {
+    if (KIND_IS(4u)) {
         uint q = blk + 2u + 8u * ib;
         uint idx = rw(w, q);
         uint ss = rw(w, q + 4u);
@@ -470,7 +488,7 @@ float iq_dot32(uint kind, U32 w, U32 grid, uint blk, uint ib, F32 x, uint xb) {
             sum += dot8s(grid.v[gi], grid.v[gi + 1u], ks((ss >> (7u * l)) & 127u), x, xb + 8u * l);
         }
         return sum * d * (0.5 + float(ss >> 28)) * 0.25;
-    } else if (kind == 5u) {
+    } else if (KIND_IS(5u)) {
         uint q01 = rw(w, blk + 2u + 8u * ib);
         uint q23 = rw(w, blk + 6u + 8u * ib);
         uint sc = rb(w, blk + 66u + ib);
@@ -483,7 +501,7 @@ float iq_dot32(uint kind, U32 w, U32 grid, uint blk, uint ib, F32 x, uint xb) {
             if (l < 2u) s0 += r; else s1 += r;
         }
         return d * 0.25 * ((0.5 + float(sc & 15u)) * s0 + (0.5 + float(sc >> 4)) * s1);
-    } else if (kind == 6u) {
+    } else if (KIND_IS(6u)) {
         uint qs4 = rw(w, blk + 2u + 4u * ib);
         uint sg4 = rw(w, blk + 34u + 4u * ib);
         uint h = rb(w, blk + 66u + ib);
@@ -496,7 +514,7 @@ float iq_dot32(uint kind, U32 w, U32 grid, uint blk, uint ib, F32 x, uint xb) {
             if (l < 2u) s0 += r; else s1 += r;
         }
         return d * 0.25 * ((0.5 + float(sc & 15u)) * s0 + (0.5 + float(sc >> 4)) * s1);
-    } else if (kind == 7u) {
+    } else if (KIND_IS(7u)) {
         uint qa = rw(w, blk + 2u + 8u * ib);
         uint qb = rw(w, blk + 6u + 8u * ib);
         uint aux = rw(w, blk + 66u + 4u * ib);
@@ -508,7 +526,7 @@ float iq_dot32(uint kind, U32 w, U32 grid, uint blk, uint ib, F32 x, uint xb) {
             sum += dot8s(lo, hi, ks((aux >> (7u * l)) & 127u), x, xb + 8u * l);
         }
         return sum * d * (0.5 + float(aux >> 28)) * 0.5;
-    } else if (kind == 8u) {
+    } else if (KIND_IS(8u)) {
         uint qa = rw(w, blk + 2u + 8u * ib);
         uint qb = rw(w, blk + 6u + 8u * ib);
         uint h = rb(w, blk + 66u + ib);
@@ -539,8 +557,8 @@ float iq_dot32(uint kind, U32 w, U32 grid, uint blk, uint ib, F32 x, uint xb) {
 }
 
 float xsub(uint kind, U32 w, U32 grid, uint row, uint cols, uint j, F32 x, uint xoff) {
-    if (kind == 3u) return q4k_sub(w, row, cols, j, x, xoff);
-    if (kind >= 10u && kind <= 12u) {
+    if (KIND_IS(3u)) return q4k_sub(w, row, cols, j, x, xoff);
+    if (KIND_RANGE(10u, 12u)) {
         float tot = 0.0;
         for (uint part = 0u; part < 4u; part++) {
             float sc;
@@ -565,10 +583,10 @@ float xsub(uint kind, U32 w, U32 grid, uint row, uint cols, uint j, F32 x, uint 
     }
 #if defined(DS) || defined(IQ1)
 #ifdef IQ1
-    if (kind == 15u || kind == 17u) {
+    if (KIND_OR(15u, 17u)) {
         uint bk = (row * (cols >> 8) + (j >> 3)) * iq_bsz(kind);
 #else
-    if (kind == 15u) {
+    if (KIND_IS(15u)) {
         uint bk = row * ((cols >> 8) * 50u) + (j >> 3) * 50u;
 #endif
         float s = 0.0;
@@ -580,7 +598,7 @@ float xsub(uint kind, U32 w, U32 grid, uint row, uint cols, uint j, F32 x, uint 
         return s;
     }
 #endif
-    if (kind >= 10u) {
+    if (KIND_GE(10u)) {
         uint kb = kq_blk(kind, row, cols, j);
         float s = 0.0;
         for (uint l = 0u; l < 32u; l++) s += kq_val(kind, w, kb, j & 7u, l) * x.v[xoff + j * 32u + l];

@@ -320,14 +320,54 @@ pub fn gpu_kind(ty: u32) -> Option<u32> {
     }
 }
 
-pub fn expert_pipe(name: &'static str, kind: u32) -> &'static str {
+static EXPEC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn expec_parse(v: Option<&str>) -> bool {
+    !matches!(v.unwrap_or_default().to_ascii_lowercase().as_str(), "0" | "false" | "off")
+}
+
+fn expec_on() -> bool {
+    *EXPEC.get_or_init(|| expec_parse(std::env::var("LMX_EXPEC").ok().as_deref()))
+}
+
+pub fn expert_pipe_for(name: &'static str, kind: u32, spec_on: bool) -> &'static str {
     if name == "moen_down" && kind == 3 {
         return "moen_down_k3";
+    }
+    if spec_on {
+        let s = match (name, kind) {
+            ("moen_gu", 4) => "moen_gu_k4",
+            ("moen_gu", 5) => "moen_gu_k5",
+            ("moen_gu", 6) => "moen_gu_k6",
+            ("moen_gu", 7) => "moen_gu_k7",
+            ("moen_gu", 8) => "moen_gu_k8",
+            ("moen_gu", 17) => "moen_gu_k17",
+            ("moe_gu", 4) => "moe_gu_k4",
+            ("moe_gu", 5) => "moe_gu_k5",
+            ("moe_gu", 6) => "moe_gu_k6",
+            ("moe_gu", 7) => "moe_gu_k7",
+            ("moe_gu", 8) => "moe_gu_k8",
+            ("moe_gu", 17) => "moe_gu_k17",
+            ("moen_down", 6) => "moen_down_k6",
+            ("moen_down", 7) => "moen_down_k7",
+            ("moen_down", 8) => "moen_down_k8",
+            ("moe_down", 6) => "moe_down_k6",
+            ("moe_down", 7) => "moe_down_k7",
+            ("moe_down", 8) => "moe_down_k8",
+            _ => "",
+        };
+        if !s.is_empty() {
+            return s;
+        }
     }
     if !matches!(kind, 15 | 17) {
         return name;
     }
     gpu::IQ1.iter().map(|p| p.0).find(|n| n[4..] == *name).expect("expert shader without an IQ1 build")
+}
+
+pub fn expert_pipe(name: &'static str, kind: u32) -> &'static str {
+    expert_pipe_for(name, kind, expec_on())
 }
 
 pub fn expert_grid() -> Vec<u32> {
@@ -4658,5 +4698,66 @@ mod df_ck_tests {
         assert_eq!(df_ck_parse(Some("7")), 7);
         assert_eq!(df_ck_parse(Some("8")), 7);
         assert_eq!(df_ck_parse(Some("bogus")), 7);
+    }
+}
+
+#[cfg(test)]
+mod expec_tests {
+    use super::*;
+
+    #[test]
+    fn expert_pipe_for_specializes_only_the_four_main_kernels() {
+        for k in [4u32, 5, 6, 7, 8, 17] {
+            for name in ["moen_gu", "moe_gu"] {
+                let generic = if k == 17 { format!("iq1_{name}") } else { name.to_string() };
+                assert_eq!(expert_pipe_for(name, k, false), generic);
+                assert_eq!(expert_pipe_for(name, k, true), format!("{name}_k{k}"));
+            }
+        }
+        for k in [6u32, 7, 8] {
+            for name in ["moen_down", "moe_down"] {
+                assert_eq!(expert_pipe_for(name, k, false), name);
+                assert_eq!(expert_pipe_for(name, k, true), format!("{name}_k{k}"));
+            }
+        }
+        // Every specialized name must have a compiled SPIR-V pipeline.
+        assert_eq!(gpu::SPEC.len(), 18);
+        for &(name, k, want) in &[
+            ("moen_gu", 4u32, "moen_gu_k4"),
+            ("moe_gu", 17u32, "moe_gu_k17"),
+            ("moen_down", 6u32, "moen_down_k6"),
+            ("moe_down", 8u32, "moe_down_k8"),
+        ] {
+            assert_eq!(expert_pipe_for(name, k, true), want);
+            assert!(gpu::SPEC.iter().any(|&(p, _)| p == want));
+        }
+        for (name, k, want) in [
+            ("moen_gu", 3u32, "moen_gu"),
+            ("moen_gu", 9, "moen_gu"),
+            ("moen_gu", 15, "iq1_moen_gu"),
+            ("moen_down", 3, "moen_down_k3"),
+            ("moen_down", 4, "moen_down"),
+            ("moen_down", 17, "iq1_moen_down"),
+            ("moe_down", 3, "moe_down"),
+            ("moe_down", 15, "iq1_moe_down"),
+            ("moe1_gu", 4, "moe1_gu"),
+            ("moe1_gu", 17, "iq1_moe1_gu"),
+            ("moe1_gux", 8, "moe1_gux"),
+            ("moe1_down", 6, "moe1_down"),
+            ("moe1_dnx", 17, "iq1_moe1_dnx"),
+        ] {
+            assert_eq!(expert_pipe_for(name, k, true), want, "{name} kind {k}");
+            assert_eq!(expert_pipe_for(name, k, false), want, "{name} kind {k} generic");
+        }
+    }
+
+    #[test]
+    fn lmx_expec_switch_parsing() {
+        assert!(expec_parse(None));
+        assert!(expec_parse(Some("1")));
+        assert!(expec_parse(Some("true")));
+        assert!(!expec_parse(Some("0")));
+        assert!(!expec_parse(Some("false")));
+        assert!(!expec_parse(Some("OFF")));
     }
 }

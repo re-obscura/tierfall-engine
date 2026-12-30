@@ -385,6 +385,9 @@ impl Gpu {
             }
             g.add_pipeline(n, spv)?;
         }
+        for (n, spv) in SPEC.iter().copied() {
+            g.add_pipeline(n, spv)?;
+        }
         if g.dot8 && g.add_pipeline("mm8", MM8).is_err() {
             g.dot8 = false;
         }
