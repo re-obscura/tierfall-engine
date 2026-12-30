@@ -51,6 +51,12 @@ fn main() {
         compile_defs(&glslang, &src, &shaders, &dst, &["K3ONLY"]);
         list.push_str(&format!("pub const MOEN_DOWN_K3: &[u8] = include_bytes!(r\"{}\");\n", dst.display()));
     }
+    for name in ["idx_blk", "idx_score", "idx_score2", "idx_score4", "idx_score8"] {
+        let dst = out.join(format!("{name}_q8.spv"));
+        let src = shaders.join(format!("{name}.comp"));
+        compile_defs(&glslang, &src, &shaders, &dst, &["KBLK_Q8=1"]);
+        list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", format!("{name}_q8").to_uppercase(), dst.display()));
+    }
     for (base, kinds) in [("moen_gu", &SPEC_GU[..]), ("moe_gu", &SPEC_GU[..]), ("moen_down", &SPEC_DOWN[..]), ("moe_down", &SPEC_DOWN[..])] {
         for &k in kinds {
             let name = format!("{base}_k{k}");

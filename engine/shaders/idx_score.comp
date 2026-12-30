@@ -20,6 +20,13 @@ layout(push_constant) uniform P {
 
 shared float q[512];
 
+#ifdef KBLK_Q8
+float kblk_q8_val(uint kb, uint qw, uint d) {
+    uint w = p.kblk.v[kb + (d >> 2u)];
+    return float(int(w << (24u - 8u * (d & 3u))) >> 24) * uintBitsToFloat(p.kblk.v[kb + qw + (d >> 5u)]);
+}
+#endif
+
 void main() {
     uint tk = gl_WorkGroupID.y;
     uint pos = p.pos0 + tk;
@@ -33,12 +40,20 @@ void main() {
     uint b = b0 + lid;
     if (b >= cb) return;
     uint hw = p.hd / 2u;
+#ifdef KBLK_Q8
+    uint qw = p.hd / 4u;
+    uint kb = b * (qw + p.hd / 32u);
+#endif
     float s = 0.0;
     for (uint h = 0u; h < p.heads; h++) {
         float dot = 0.0;
         uint qo = h * p.hd;
         for (uint i = 0u; i < hw; i++) {
+#ifdef KBLK_Q8
+            vec2 k = vec2(kblk_q8_val(kb, qw, 2u * i), kblk_q8_val(kb, qw, 2u * i + 1u));
+#else
             vec2 k = unpackHalf2x16(p.kblk.v[b * hw + i]);
+#endif
             dot += q[qo + 2u * i] * k.x + q[qo + 2u * i + 1u] * k.y;
         }
         s += max(dot, 0.0);
