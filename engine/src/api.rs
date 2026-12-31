@@ -607,7 +607,12 @@ fn finish_of(done: &Json, max_tokens: usize) -> Result<&'static str, Fail> {
 fn usage_of(done: &Json) -> Json {
     let num = |key: &str| done.get("stats").and_then(|s| s.num_of(key)).unwrap_or(0.0) as u64;
     let (prompt, completion) = (num("prompt_tokens"), num("tokens"));
-    Json::obj().set("prompt_tokens", prompt).set("completion_tokens", completion).set("total_tokens", prompt + completion)
+    let cached = num("prefilled_tokens").min(prompt);
+    Json::obj()
+        .set("prompt_tokens", prompt)
+        .set("completion_tokens", completion)
+        .set("total_tokens", prompt + completion)
+        .set("prompt_tokens_details", Json::obj().set("cached_tokens", cached))
 }
 
 /// One answer, built from the engine's events: `take` each event, then `chunks`
@@ -680,7 +685,12 @@ impl Reply {
 
     fn chunk(&self, delta: Json, finish: Option<&str>) -> String {
         let choice = Json::obj().set("index", 0).set("delta", delta).set("finish_reason", finish);
-        let body = Json::obj().set("id", &self.id).set("object", "chat.completion.chunk").set("created", self.created).set("model", &self.model).set("choices", vec![choice]);
+        let mut body = Json::obj().set("id", &self.id).set("object", "chat.completion.chunk").set("created", self.created).set("model", &self.model).set("choices", vec![choice]);
+        // OpenAI streaming: report usage on the final chunk (with finish_reason) so clients
+        // such as OpenCode can account prompt/completion/cache tokens without a second call.
+        if finish.is_some() && !matches!(self.usage, Json::Null) {
+            body = body.set("usage", self.usage.clone());
+        }
         format!("data: {body}\n\n")
     }
 
@@ -1205,6 +1215,38 @@ mod tests {
         let out = r.chunks();
         assert_eq!(text_of(&out), "all");
         assert!(out.contains(r#""finish_reason":"stop""#) && out.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn stream_final_chunk_reports_usage_and_cache() {
+        let mut r = Reply::new("id", "m", 1000, 0);
+        r.take(&Json::obj().set("type", "gen_start")).unwrap();
+        r.take(&tokens("hi", 1)).unwrap();
+        r.take(&ev(r#"{"type":"done","stats":{"prompt_tokens":112798,"prefilled_tokens":111828,"tokens":615}}"#)).unwrap();
+        let out = r.chunks();
+        let chunks: Vec<Json> = out
+            .split("\n\n")
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter(|l| *l != "[DONE]")
+            .map(ev)
+            .collect();
+        let last = chunks.last().unwrap();
+        assert_eq!(last.get("choices").unwrap().as_arr().unwrap()[0].str_of("finish_reason"), Some("stop"));
+        let usage = last.get("usage").unwrap();
+        assert_eq!(usage.num_of("prompt_tokens"), Some(112798.0));
+        assert_eq!(usage.num_of("completion_tokens"), Some(615.0));
+        assert_eq!(usage.num_of("total_tokens"), Some(113413.0));
+        assert_eq!(usage.get("prompt_tokens_details").unwrap().num_of("cached_tokens"), Some(111828.0));
+        // No usage on plain delta chunks, and non-stream responses keep the same details.
+        assert!(chunks[..chunks.len() - 1].iter().all(|c| c.get("usage").is_none()));
+        let whole = ev(&r.whole());
+        assert_eq!(whole.get("usage").unwrap().get("prompt_tokens_details").unwrap().num_of("cached_tokens"), Some(111828.0));
+    }
+
+    #[test]
+    fn usage_cache_is_clamped_to_prompt() {
+        let u = usage_of(&ev(r#"{"type":"done","stats":{"prompt_tokens":10,"prefilled_tokens":99,"tokens":2}}"#));
+        assert_eq!(u.get("prompt_tokens_details").unwrap().num_of("cached_tokens"), Some(10.0));
     }
 
     #[test]
